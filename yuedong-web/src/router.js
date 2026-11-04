@@ -7,6 +7,11 @@ import Points from './views/Points.vue'
 import Board from './views/Board.vue'
 import AdminRules from './views/AdminRules.vue'
 import AdminRecords from './views/AdminRecords.vue'
+import Mall from './views/Mall.vue'
+import Orders from './views/Orders.vue'
+import MyCoupons from './views/MyCoupons.vue'
+import AdminProducts from './views/AdminProducts.vue'
+import AdminCoupons from './views/AdminCoupons.vue'
 
 const routes = [
   { path: '/login', component: Login },
@@ -18,6 +23,11 @@ const routes = [
       { path: 'sport', component: SportRecords, meta: { auth: true } },
       { path: 'points', component: Points, meta: { auth: true } },
       { path: 'board', component: Board },
+      { path: 'mall', component: Mall, meta: { auth: true } },
+      { path: 'orders', component: Orders, meta: { auth: true } },
+      { path: 'coupons', component: MyCoupons, meta: { auth: true } },
+      { path: 'admin/products', component: AdminProducts, meta: { auth: true, admin: true } },
+      { path: 'admin/coupons', component: AdminCoupons, meta: { auth: true, admin: true } },
       { path: 'admin/rules', component: AdminRules, meta: { auth: true, admin: true } },
       { path: 'admin/records', component: AdminRecords, meta: { auth: true, admin: true } }
     ]

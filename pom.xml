@@ -25,6 +25,7 @@
         <module>yuedong-user</module>
         <module>yuedong-sport</module>
         <module>yuedong-points</module>
+        <module>yuedong-product</module>
     </modules>
 
     <properties>

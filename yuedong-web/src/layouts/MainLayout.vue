@@ -13,10 +13,15 @@
         <el-menu-item index="/sport">运动记录</el-menu-item>
         <el-menu-item index="/points">积分与签到</el-menu-item>
         <el-menu-item index="/board">赛季总榜</el-menu-item>
+        <el-menu-item index="/mall">运动商城</el-menu-item>
+        <el-menu-item index="/orders">我的订单</el-menu-item>
+        <el-menu-item index="/coupons">我的优惠券</el-menu-item>
         <template v-if="auth.isAdmin">
           <div class="menu-group">管理员</div>
           <el-menu-item index="/admin/rules">积分规则</el-menu-item>
           <el-menu-item index="/admin/records">记录审核</el-menu-item>
+          <el-menu-item index="/admin/products">商品管理</el-menu-item>
+          <el-menu-item index="/admin/coupons">优惠券管理</el-menu-item>
         </template>
       </el-menu>
     </el-aside>

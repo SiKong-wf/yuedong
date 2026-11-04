@@ -340,6 +340,7 @@ CREATE TABLE IF NOT EXISTS `sport_order`
 (
     `id`              bigint      NOT NULL COMMENT '订单id',
     `order_no`        varchar(32) NOT NULL COMMENT '订单号',
+    `request_id`      varchar(64) DEFAULT NULL COMMENT '下单请求id，用于幂等',
     `user_id`         bigint      NOT NULL COMMENT '用户id',
     `total_amount`    int         NOT NULL COMMENT '商品总额，分',
     `discount_amount` int         NOT NULL DEFAULT 0 COMMENT '优惠金额，分',
@@ -352,6 +353,7 @@ CREATE TABLE IF NOT EXISTS `sport_order`
     `update_time`     datetime    NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
     PRIMARY KEY (`id`),
     UNIQUE KEY `uk_order_no` (`order_no`),
+    UNIQUE KEY `uk_request_id` (`request_id`),
     KEY `idx_user_status` (`user_id`, `status`),
     KEY `idx_create_time` (`create_time`)
 ) ENGINE = InnoDB

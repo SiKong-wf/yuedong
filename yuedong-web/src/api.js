@@ -24,3 +24,26 @@ export const saveRule = (data) => request.post('/admin/sport/rules', data)
 export const updateRule = (id, data) => request.put(`/admin/sport/rules/${id}`, data)
 export const getAdminRecords = (params) => request.get('/admin/records/page', { params })
 export const auditRecord = (id, data) => request.put(`/admin/records/${id}/audit`, data)
+
+export const getProducts = (params) => request.get('/products/page', { params })
+export const getProduct = (id) => request.get(`/products/${id}`)
+export const getProductCategories = () => request.get('/products/categories')
+
+export const getAvailableCoupons = () => request.get('/user-coupons/available')
+export const receiveCoupon = (couponId) => request.post(`/user-coupons/${couponId}/receive`)
+export const getMyCoupons = (params) => request.get('/user-coupons/page', { params })
+
+export const createOrder = (data) => request.post('/orders', data)
+export const payOrder = (orderId) => request.post(`/orders/${orderId}/pay`)
+export const getOrders = (params) => request.get('/orders/page', { params })
+export const getOrder = (orderId) => request.get(`/orders/${orderId}`)
+
+export const getAdminProducts = (params) => request.get('/admin/products/page', { params })
+export const saveProduct = (data) => request.post('/admin/products', data)
+export const updateProduct = (id, data) => request.put(`/admin/products/${id}`, data)
+export const changeProductStatus = (id, status) => request.put(`/admin/products/${id}/status`, null, { params: { status } })
+
+export const getAdminCoupons = () => request.get('/admin/coupons/list')
+export const saveCoupon = (data) => request.post('/admin/coupons', data)
+export const issueCoupon = (id) => request.put(`/admin/coupons/${id}/issue`)
+export const pauseCoupon = (id) => request.put(`/admin/coupons/${id}/pause`)

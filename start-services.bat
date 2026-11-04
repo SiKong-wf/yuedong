@@ -7,6 +7,8 @@ start "yuedong-sport" java -jar %BASE%\yuedong-sport\target\yuedong-sport-1.0.0.
 timeout /t 6 /nobreak >nul
 start "yuedong-points" java -jar %BASE%\yuedong-points\target\yuedong-points-1.0.0.jar
 timeout /t 6 /nobreak >nul
+start "yuedong-product" java -jar %BASE%\yuedong-product\target\yuedong-product-1.0.0.jar
+timeout /t 6 /nobreak >nul
 start "yuedong-gateway" java -jar %BASE%\yuedong-gateway\target\yuedong-gateway-1.0.0.jar
 timeout /t 8 /nobreak >nul
 start "yuedong-web" cmd /c "cd /d %BASE%\yuedong-web && npm run dev"

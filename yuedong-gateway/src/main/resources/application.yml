@@ -34,6 +34,12 @@ spring:
             - Path=/api/points/**,/api/sign-records/**,/api/boards/**,/api/admin/points/**,/api/admin/seasons/**
           filters:
             - StripPrefix=1
+        - id: yuedong-product
+          uri: lb://yuedong-product
+          predicates:
+            - Path=/api/products/**,/api/user-coupons/**,/api/orders/**,/api/admin/products/**,/api/admin/coupons/**
+          filters:
+            - StripPrefix=1
       globalcors:
         add-to-simple-url-handler-mapping: true
         cors-configurations:

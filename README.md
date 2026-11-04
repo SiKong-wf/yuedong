@@ -22,7 +22,7 @@
 | `yuedong-user` | 8081 | 用户、登录、注册、内部用户查询 |
 | `yuedong-sport` | 8082 | 运动类型、积分规则、运动记录、审核 |
 | `yuedong-points` | 8083 | 积分、签到、赛季总榜、榜单重建 |
-| `yuedong-product` | 8084 | 运动产品、优惠券、订单（第二期，暂未实现） |
+| `yuedong-product` | 8084 | 运动产品、优惠券、订单、模拟支付 |
 | `yuedong-web` | 5173 | Vue 3 + Element Plus 前端 |
 
 ## 本地中间件
@@ -79,6 +79,7 @@ D:\DevTools\middleware\start-all.bat
 ```bash
 mysql --default-character-set=utf8mb4 -uroot -p < docs/sql/yuedong-schema.sql
 mysql --default-character-set=utf8mb4 -uroot -p < docs/sql/fix-encoding.sql
+mysql --default-character-set=utf8mb4 -uroot -p < docs/sql/phase2-seed.sql
 ```
 
 ### 3. 后端
@@ -95,6 +96,7 @@ mvn -DskipTests package
 java -jar yuedong-user/target/yuedong-user-1.0.0.jar
 java -jar yuedong-sport/target/yuedong-sport-1.0.0.jar
 java -jar yuedong-points/target/yuedong-points-1.0.0.jar
+java -jar yuedong-product/target/yuedong-product-1.0.0.jar
 java -jar yuedong-gateway/target/yuedong-gateway-1.0.0.jar
 ```
 
@@ -130,7 +132,9 @@ npm run dev
 - [x] 管理端积分规则 + 记录审核
 - [x] Vue 3 前端
 - [x] 本地联调
-- [ ] 商品/优惠券/订单（第二期）
+- [x] 商品/优惠券/订单
+- [x] 模拟支付
+- [x] 商品和优惠券管理端
 
 ## Gitee
 
