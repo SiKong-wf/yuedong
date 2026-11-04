@@ -2,7 +2,7 @@
 
 面向运动爱好者的运动打卡与积分平台：记录运动、获得积分、每日签到、赛季总榜、运动产品与优惠券。
 
-## 技术栈（规划）
+## 技术栈
 
 - Java 17 + Spring Boot 3.2
 - Spring Cloud 2023 + Spring Cloud Alibaba 2023
@@ -24,6 +24,34 @@
 | `yuedong-points` | 8083 | 积分、签到、赛季总榜、榜单重建 |
 | `yuedong-product` | 8084 | 运动产品、优惠券、订单、模拟支付 |
 | `yuedong-web` | 5173 | Vue 3 + Element Plus 前端 |
+
+## 架构
+
+```text
+Browser
+  |
+  v
+yuedong-gateway :8080
+  |-- /api/auth, /api/user       -> yuedong-user   :8081 -> yuedong_user
+  |-- /api/sport, /api/admin/... -> yuedong-sport  :8082 -> yuedong_sport
+  |-- /api/points, /api/boards   -> yuedong-points :8083 -> yuedong_points
+  |-- /api/products, /api/orders -> yuedong-product:8084 -> yuedong_product
+
+Nacos：服务注册发现
+RabbitMQ：运动记录 -> 积分异步链路
+Redis：登录限流、积分日上限、签到 BitMap、赛季总榜 ZSet
+MySQL：一服务一库
+```
+
+## 页面预览
+
+| 登录 | 首页 |
+|---|---|
+| ![登录](docs/images/login.png) | ![首页](docs/images/dashboard.png) |
+
+| 运动记录 | 运动商城 |
+|---|---|
+| ![运动记录](docs/images/sport-records.png) | ![商城](docs/images/mall.png) |
 
 ## 本地中间件
 
@@ -110,7 +138,22 @@ npm run dev
 
 访问 http://127.0.0.1:5173
 
-也可以直接双击根目录 `start-services.bat` 启动四个后端服务和前端。
+也可以直接双击根目录 `start-services.bat` 启动五个后端服务和前端。
+
+### Swagger
+
+各服务启动后可直接访问：
+
+- 用户：http://127.0.0.1:8081/swagger-ui/index.html
+- 运动：http://127.0.0.1:8082/swagger-ui/index.html
+- 积分：http://127.0.0.1:8083/swagger-ui/index.html
+- 商品：http://127.0.0.1:8084/swagger-ui/index.html
+
+### 冒烟测试
+
+```bash
+bash scripts/smoke-test.sh
+```
 
 ### 本地账号
 
@@ -135,6 +178,24 @@ npm run dev
 - [x] 商品/优惠券/订单
 - [x] 模拟支付
 - [x] 商品和优惠券管理端
+- [x] 订单取消与超时回补
+- [x] 内部接口 token 保护
+- [x] Gateway Redis 简单限流
+- [x] 榜单重建分布式锁
+- [x] 管理端赛季页面
+- [x] Swagger 与冒烟测试脚本
+
+## P0/P1 工程边界
+
+- 网关 JWT 校验、ADMIN 角色校验
+- 内部 `/internal/**` 接口使用 `X-Internal-Token`
+- 登录接口按 IP 5 次/分钟限流，普通 API 120 次/分钟
+- 订单支持取消，取消后回补库存、退还优惠券
+- 超过 30 分钟未支付订单自动取消
+- 积分日上限 Redis Lua 原子扣减
+- RabbitMQ 消费重试 + 死信队列
+- 榜单重建 Redis 分布式锁
+- 运动记录/积分/优惠券/订单唯一索引兜底幂等
 
 ## Gitee
 

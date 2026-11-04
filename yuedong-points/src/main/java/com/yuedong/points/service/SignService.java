@@ -9,6 +9,7 @@ import com.yuedong.points.domain.entity.SignRecord;
 import com.yuedong.points.domain.vo.SignRecordVO;
 import com.yuedong.points.domain.vo.SignResultVO;
 import com.yuedong.points.mapper.SignRecordMapper;
+import com.yuedong.points.util.SignBitUtils;
 import lombok.RequiredArgsConstructor;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.data.redis.connection.BitFieldSubCommands;
@@ -75,13 +76,7 @@ public class SignService extends ServiceImpl<SignRecordMapper, SignRecord> {
         List<Integer> signedDays = new ArrayList<>();
         if (result != null && !result.isEmpty() && result.get(0) != null) {
             int num = result.get(0).intValue();
-            // BITFIELD unsigned(days) 的第 0 个 bit 是字段最高位，day=1 对应最高位
-            for (int day = 1; day <= days; day++) {
-                int bitPos = days - day;
-                if (((num >>> bitPos) & 1) == 1) {
-                    signedDays.add(day);
-                }
-            }
+            signedDays.addAll(SignBitUtils.signedDays(num, days));
         }
         int continuous = latestContinuous(userId, yearMonth);
         return new SignRecordVO(yearMonth.toString(), signedDays, continuous);
@@ -111,12 +106,7 @@ public class SignService extends ServiceImpl<SignRecordMapper, SignRecord> {
             return 0;
         }
         int num = result.get(0).intValue();
-        int count = 0;
-        while ((num & 1) == 1) {
-            count++;
-            num >>>= 1;
-        }
-        return count;
+        return SignBitUtils.continuousDays(num);
     }
 
     private int reward(int signDays) {

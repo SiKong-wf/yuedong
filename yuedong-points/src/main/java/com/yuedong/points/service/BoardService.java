@@ -14,6 +14,7 @@ import com.yuedong.points.domain.vo.SeasonVO;
 import com.yuedong.points.mapper.PointsRecordMapper;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.ZSetOperations;
 import org.springframework.scheduling.annotation.Scheduled;
@@ -25,6 +26,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.stream.Collectors;
+import java.time.Duration;
 
 @Slf4j
 @Service
@@ -35,6 +37,9 @@ public class BoardService {
     private final SeasonService seasonService;
     private final UserClient userClient;
     private final PointsRecordMapper pointsRecordMapper;
+
+    @Value("${yuedong.internal.token:}")
+    private String internalToken;
 
     public BoardVO query(BoardQuery query) {
         Season season = seasonService.getSeason(query.getSeasonId());
@@ -57,7 +62,7 @@ public class BoardService {
                     .toList();
             Map<Long, UserBriefDTO> userMap = new HashMap<>();
             try {
-                List<UserBriefDTO> users = userClient.listByIds(userIds);
+                List<UserBriefDTO> users = userClient.listByIds(userIds, internalToken);
                 if (users != null) {
                     userMap = users.stream().collect(Collectors.toMap(UserBriefDTO::getId, u -> u));
                 }
@@ -139,6 +144,21 @@ public class BoardService {
      */
     @Scheduled(cron = "0 0 3 * * ?")
     public void rebuildCurrentSeason() {
+        String lockKey = RedisKeys.PREFIX + "lock:board:rebuild";
+        Boolean locked = redisTemplate.opsForValue()
+                .setIfAbsent(lockKey, "1", Duration.ofMinutes(5));
+        if (!Boolean.TRUE.equals(locked)) {
+            log.info("榜单重建任务已被其他实例执行，跳过");
+            return;
+        }
+        try {
+            doRebuildCurrentSeason();
+        } finally {
+            redisTemplate.delete(lockKey);
+        }
+    }
+
+    private void doRebuildCurrentSeason() {
         Season season = seasonService.currentSeason();
         String key = RedisKeys.BOARD_TOTAL + season.getId();
         List<PointsRecord> records = pointsRecordMapper.selectList(

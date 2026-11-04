@@ -47,6 +47,8 @@ mybatis-plus:
 yuedong:
   points:
     daily-total-cap: 100
+  internal:
+    token: ${YUDONG_INTERNAL_TOKEN:}
 
 management:
   endpoints:

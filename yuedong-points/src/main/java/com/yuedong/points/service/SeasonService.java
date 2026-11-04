@@ -4,10 +4,12 @@ import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.extension.service.impl.ServiceImpl;
 import com.yuedong.common.exception.BizException;
 import com.yuedong.common.exception.ErrorCode;
+import com.yuedong.points.domain.dto.SeasonFormDTO;
 import com.yuedong.points.domain.entity.Season;
 import com.yuedong.points.mapper.SeasonMapper;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 
 import java.time.LocalDate;
 import java.time.format.DateTimeFormatter;
@@ -66,5 +68,31 @@ public class SeasonService extends ServiceImpl<SeasonMapper, Season> {
 
     public List<Season> listAll() {
         return getBaseMapper().selectList(new LambdaQueryWrapper<>());
+    }
+
+    @Transactional
+    public void createSeason(SeasonFormDTO dto) {
+        if (dto.getEndDate().isBefore(dto.getBeginDate())) {
+            throw new BizException(ErrorCode.BAD_REQUEST, "赛季结束日期不能早于开始日期");
+        }
+        Season season = new Season();
+        season.setName(dto.getName());
+        season.setBeginDate(dto.getBeginDate());
+        season.setEndDate(dto.getEndDate());
+        season.setStatus(1);
+        try {
+            save(season);
+        } catch (DuplicateKeyException e) {
+            throw new BizException(ErrorCode.CONFLICT, "赛季名称已存在");
+        }
+    }
+
+    @Transactional
+    public void closeSeason(Integer id) {
+        Season season = getById(id);
+        if (season == null) {
+            throw new BizException(ErrorCode.SEASON_NOT_FOUND, "赛季不存在");
+        }
+        lambdaUpdate().set(Season::getStatus, 2).eq(Season::getId, id).update();
     }
 }

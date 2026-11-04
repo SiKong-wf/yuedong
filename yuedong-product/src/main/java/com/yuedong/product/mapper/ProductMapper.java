@@ -10,4 +10,8 @@ public interface ProductMapper extends BaseMapper<Product> {
     @Update("UPDATE product SET stock = stock - #{quantity}, sold = sold + #{quantity} " +
             "WHERE id = #{id} AND status = 1 AND stock >= #{quantity}")
     int decrStock(@Param("id") Long id, @Param("quantity") int quantity);
+
+    @Update("UPDATE product SET stock = stock + #{quantity}, sold = GREATEST(sold - #{quantity}, 0) " +
+            "WHERE id = #{id}")
+    int incrStock(@Param("id") Long id, @Param("quantity") int quantity);
 }

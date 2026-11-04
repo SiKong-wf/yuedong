@@ -26,7 +26,9 @@ mybatis-plus:
 
 yuedong:
   jwt:
-    secret: ${YUDONG_JWT_SECRET:yuedong-local-dev-secret-key-change-in-production-2026}
+    secret: ${YUDONG_JWT_SECRET:}
+  internal:
+    token: ${YUDONG_INTERNAL_TOKEN:}
     expire-minutes: 10080
 
 management:

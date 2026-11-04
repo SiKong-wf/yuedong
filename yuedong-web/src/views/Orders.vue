@@ -35,9 +35,12 @@
           </template>
         </el-table-column>
         <el-table-column prop="createTime" label="创建时间" min-width="170" />
-        <el-table-column label="操作" width="110">
+        <el-table-column label="操作" width="170">
           <template #default="{ row }">
-            <el-button v-if="row.status === 0" text type="success" @click="pay(row)">模拟支付</el-button>
+            <template v-if="row.status === 0">
+              <el-button text type="success" @click="pay(row)">模拟支付</el-button>
+              <el-button text type="danger" @click="cancel(row)">取消</el-button>
+            </template>
             <span v-else style="color: #94a3b8">-</span>
           </template>
         </el-table-column>
@@ -58,7 +61,7 @@
 <script setup>
 import { onMounted, reactive, ref } from 'vue'
 import { ElMessage } from 'element-plus'
-import { getOrders, payOrder } from '../api'
+import { cancelOrder, getOrders, payOrder } from '../api'
 
 const orders = ref([])
 const status = ref(null)
@@ -89,6 +92,12 @@ async function load() {
 async function pay(row) {
   await payOrder(row.id)
   ElMessage.success('模拟支付成功')
+  await load()
+}
+
+async function cancel(row) {
+  await cancelOrder(row.id)
+  ElMessage.success('订单已取消，库存和优惠券已退回')
   await load()
 }
 

@@ -1,6 +1,7 @@
 package com.yuedong.product.service;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import com.baomidou.mybatisplus.core.toolkit.IdWorker;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.yuedong.common.context.UserContext;
@@ -22,15 +23,19 @@ import com.yuedong.product.mapper.SportOrderItemMapper;
 import com.yuedong.product.mapper.SportOrderMapper;
 import com.yuedong.product.mapper.UserCouponMapper;
 import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.time.Duration;
 import java.time.LocalDateTime;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.stream.Collectors;
 
+@Slf4j
 @Service
 @RequiredArgsConstructor
 public class OrderService {
@@ -124,6 +129,71 @@ public class OrderService {
         return toVO(order, List.of(item));
     }
 
+    @Transactional
+    public void cancel(Long orderId) {
+        Long userId = requireUser();
+        SportOrder order = orderMapper.selectById(orderId);
+        if (order == null || !userId.equals(order.getUserId())) {
+            throw new BizException(ErrorCode.NOT_FOUND, "订单不存在");
+        }
+        if (order.getStatus() != null && order.getStatus() == 2) {
+            return;
+        }
+        if (order.getStatus() == null || order.getStatus() != 0) {
+            throw new BizException(ErrorCode.CONFLICT, "当前订单状态不允许取消");
+        }
+        cancelInternal(order);
+    }
+
+    /**
+     * 每 5 分钟清理超过 30 分钟未支付的订单。
+     */
+    @Scheduled(fixedDelay = 300_000)
+    public void cancelTimeoutOrders() {
+        LocalDateTime deadline = LocalDateTime.now().minusMinutes(30);
+        List<SportOrder> orders = orderMapper.selectList(new LambdaQueryWrapper<SportOrder>()
+                .eq(SportOrder::getStatus, 0)
+                .lt(SportOrder::getCreateTime, deadline)
+                .last("limit 100"));
+        for (SportOrder order : orders) {
+            try {
+                cancelInternal(order);
+            } catch (Exception e) {
+                log.error("超时订单取消失败，orderId={}", order.getId(), e);
+            }
+        }
+    }
+
+    private void cancelInternal(SportOrder order) {
+        if (order == null || order.getStatus() == null || order.getStatus() != 0) {
+            return;
+        }
+        LocalDateTime now = LocalDateTime.now();
+        orderMapper.update(null, new LambdaUpdateWrapper<SportOrder>()
+                .set(SportOrder::getStatus, 2)
+                .set(SportOrder::getCloseTime, now)
+                .eq(SportOrder::getId, order.getId())
+                .eq(SportOrder::getStatus, 0));
+        for (SportOrderItem item : itemsOf(order.getId())) {
+            productMapper.incrStock(item.getProductId(), item.getQuantity() == null ? 1 : item.getQuantity());
+        }
+        if (org.springframework.util.StringUtils.hasText(order.getCouponIds())) {
+            try {
+                Long userCouponId = Long.valueOf(order.getCouponIds());
+                UserCoupon uc = userCouponMapper.selectById(userCouponId);
+                if (uc != null && uc.getStatus() != null && uc.getStatus() == 2) {
+                    userCouponMapper.update(null, new LambdaUpdateWrapper<UserCoupon>()
+                            .set(UserCoupon::getStatus, 1)
+                            .set(UserCoupon::getUsedTime, null)
+                            .eq(UserCoupon::getId, userCouponId));
+                    couponMapper.decrUsedNum(uc.getCouponId(), 1);
+                }
+            } catch (Exception e) {
+                log.warn("取消订单退还优惠券失败，orderId={}, couponIds={}", order.getId(), order.getCouponIds(), e);
+            }
+        }
+    }
+
     public OrderVO pay(Long orderId) {
         Long userId = requireUser();
         SportOrder order = orderMapper.selectById(orderId);
@@ -140,6 +210,7 @@ public class OrderService {
         update.setId(orderId);
         update.setStatus(1);
         update.setPayTime(LocalDateTime.now());
+        update.setUpdateTime(LocalDateTime.now());
         orderMapper.updateById(update);
         order.setStatus(1);
         order.setPayTime(update.getPayTime());

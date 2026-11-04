@@ -35,6 +35,7 @@ export const getMyCoupons = (params) => request.get('/user-coupons/page', { para
 
 export const createOrder = (data) => request.post('/orders', data)
 export const payOrder = (orderId) => request.post(`/orders/${orderId}/pay`)
+export const cancelOrder = (orderId) => request.post(`/orders/${orderId}/cancel`)
 export const getOrders = (params) => request.get('/orders/page', { params })
 export const getOrder = (orderId) => request.get(`/orders/${orderId}`)
 
@@ -47,3 +48,7 @@ export const getAdminCoupons = () => request.get('/admin/coupons/list')
 export const saveCoupon = (data) => request.post('/admin/coupons', data)
 export const issueCoupon = (id) => request.put(`/admin/coupons/${id}/issue`)
 export const pauseCoupon = (id) => request.put(`/admin/coupons/${id}/pause`)
+
+export const getAdminSeasons = () => request.get('/admin/seasons')
+export const createSeason = (data) => request.post('/admin/seasons', data)
+export const closeSeason = (id) => request.put(`/admin/seasons/${id}/close`)

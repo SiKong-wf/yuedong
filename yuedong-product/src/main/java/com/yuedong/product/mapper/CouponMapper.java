@@ -13,4 +13,7 @@ public interface CouponMapper extends BaseMapper<Coupon> {
 
     @Update("UPDATE coupon SET used_num = used_num + #{amount} WHERE id = #{id}")
     int incrUsedNum(@Param("id") Long id, @Param("amount") int amount);
+
+    @Update("UPDATE coupon SET used_num = used_num - #{amount} WHERE id = #{id} AND used_num >= #{amount}")
+    int decrUsedNum(@Param("id") Long id, @Param("amount") int amount);
 }

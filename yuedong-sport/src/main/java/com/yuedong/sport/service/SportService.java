@@ -238,25 +238,7 @@ public class SportService extends ServiceImpl<SportRecordMapper, SportRecord> {
     }
 
     private int calculateRawPoints(SportRecordFormDTO dto, SportPointsRule rule) {
-        double units;
-        if ("KM".equalsIgnoreCase(rule.getUnit())) {
-            if (dto.getDistance() == null || dto.getDistance() <= 0) {
-                throw new BizException(ErrorCode.SPORT_DATA_INVALID, "距离必须大于0");
-            }
-            units = dto.getDistance() / 1000.0 / Math.max(rule.getUnitValue(), 1);
-        } else if ("MIN".equalsIgnoreCase(rule.getUnit())) {
-            if (dto.getDuration() == null || dto.getDuration() <= 0) {
-                throw new BizException(ErrorCode.SPORT_DATA_INVALID, "时长必须大于0");
-            }
-            units = dto.getDuration() / 60.0 / Math.max(rule.getUnitValue(), 1);
-        } else {
-            throw new BizException(ErrorCode.SPORT_DATA_INVALID, "积分规则单位错误");
-        }
-        int points = (int) Math.floor(units) * Math.max(rule.getPointsPerUnit(), 0);
-        if (rule.getSingleCap() != null && rule.getSingleCap() > 0) {
-            points = Math.min(points, rule.getSingleCap());
-        }
-        return Math.max(points, 0);
+        return PointsCalculator.calculate(dto.getDistance(), dto.getDuration(), rule);
     }
 
     private void validateTime(SportRecordFormDTO dto) {

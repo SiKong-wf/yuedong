@@ -32,6 +32,12 @@ public class OrderController {
         return R.ok(orderService.pay(orderId));
     }
 
+    @PostMapping("/{orderId}/cancel")
+    public R<Void> cancel(@PathVariable("orderId") Long orderId) {
+        orderService.cancel(orderId);
+        return R.ok();
+    }
+
     @GetMapping("/page")
     public R<PageDTO<OrderVO>> page(OrderQuery query) {
         return R.ok(orderService.page(query));

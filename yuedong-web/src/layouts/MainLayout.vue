@@ -22,6 +22,7 @@
           <el-menu-item index="/admin/records">记录审核</el-menu-item>
           <el-menu-item index="/admin/products">商品管理</el-menu-item>
           <el-menu-item index="/admin/coupons">优惠券管理</el-menu-item>
+          <el-menu-item index="/admin/seasons">赛季管理</el-menu-item>
         </template>
       </el-menu>
     </el-aside>

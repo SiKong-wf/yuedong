@@ -17,10 +17,14 @@ import com.yuedong.product.mapper.CouponMapper;
 import com.yuedong.product.mapper.UserCouponMapper;
 import lombok.RequiredArgsConstructor;
 import org.springframework.beans.BeanUtils;
+import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.util.StringUtils;
 
+import java.time.Duration;
 import java.time.LocalDateTime;
 import java.util.List;
 import java.util.Map;
@@ -32,6 +36,7 @@ import java.util.stream.Collectors;
 public class CouponService extends ServiceImpl<CouponMapper, Coupon> {
 
     private final UserCouponMapper userCouponMapper;
+    private final StringRedisTemplate redisTemplate;
 
     public List<CouponVO> available() {
         LocalDateTime now = LocalDateTime.now();
@@ -63,33 +68,57 @@ public class CouponService extends ServiceImpl<CouponMapper, Coupon> {
     @Transactional
     public CouponReceiveVO receive(Long couponId) {
         Long userId = requireUser();
-        Coupon coupon = getById(couponId);
-        validateIssue(coupon);
-        long count = userCouponMapper.selectCount(
-                new com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper<UserCoupon>()
-                        .eq(UserCoupon::getUserId, userId)
-                        .eq(UserCoupon::getCouponId, couponId));
-        if (coupon.getUserLimit() != null && count >= coupon.getUserLimit()) {
-            throw new BizException(ErrorCode.CONFLICT, "超出每人限领数量");
+        String lockKey = "yuedong:lock:coupon:receive:" + couponId + ":" + userId;
+        Boolean locked = redisTemplate.opsForValue()
+                .setIfAbsent(lockKey, "1", Duration.ofSeconds(5));
+        if (!Boolean.TRUE.equals(locked)) {
+            throw new BizException(ErrorCode.SERVER_BUSY, "领取过于频繁，请稍后再试");
         }
-        int issued = getBaseMapper().incrIssueNum(couponId);
-        if (issued == 0) {
-            throw new BizException(ErrorCode.CONFLICT, "优惠券已领完");
+        releaseLockAfterTransaction(lockKey);
+        try {
+            Coupon coupon = getById(couponId);
+            validateIssue(coupon);
+            long count = userCouponMapper.selectCount(
+                    new com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper<UserCoupon>()
+                            .eq(UserCoupon::getUserId, userId)
+                            .eq(UserCoupon::getCouponId, couponId));
+            if (coupon.getUserLimit() != null && count >= coupon.getUserLimit()) {
+                throw new BizException(ErrorCode.CONFLICT, "超出每人限领数量");
+            }
+            int issued = getBaseMapper().incrIssueNum(couponId);
+            if (issued == 0) {
+                throw new BizException(ErrorCode.CONFLICT, "优惠券已领完");
+            }
+            LocalDateTime now = LocalDateTime.now();
+            LocalDateTime termBegin = coupon.getTermBeginTime() == null ? now : coupon.getTermBeginTime();
+            LocalDateTime termEnd = coupon.getTermEndTime() == null
+                    ? termBegin.plusDays(coupon.getTermDays() == null || coupon.getTermDays() <= 0 ? 30 : coupon.getTermDays())
+                    : coupon.getTermEndTime();
+            UserCoupon uc = new UserCoupon();
+            uc.setUserId(userId);
+            uc.setCouponId(couponId);
+            uc.setRequestId(UUID.randomUUID().toString());
+            uc.setTermBeginTime(termBegin);
+            uc.setTermEndTime(termEnd);
+            uc.setStatus(1);
+            userCouponMapper.insert(uc);
+            return new CouponReceiveVO(uc.getId(), couponId);
+        } finally {
+            if (!TransactionSynchronizationManager.isSynchronizationActive()) {
+                redisTemplate.delete(lockKey);
+            }
         }
-        LocalDateTime now = LocalDateTime.now();
-        LocalDateTime termBegin = coupon.getTermBeginTime() == null ? now : coupon.getTermBeginTime();
-        LocalDateTime termEnd = coupon.getTermEndTime() == null
-                ? termBegin.plusDays(coupon.getTermDays() == null || coupon.getTermDays() <= 0 ? 30 : coupon.getTermDays())
-                : coupon.getTermEndTime();
-        UserCoupon uc = new UserCoupon();
-        uc.setUserId(userId);
-        uc.setCouponId(couponId);
-        uc.setRequestId(UUID.randomUUID().toString());
-        uc.setTermBeginTime(termBegin);
-        uc.setTermEndTime(termEnd);
-        uc.setStatus(1);
-        userCouponMapper.insert(uc);
-        return new CouponReceiveVO(uc.getId(), couponId);
+    }
+
+    private void releaseLockAfterTransaction(String lockKey) {
+        if (TransactionSynchronizationManager.isSynchronizationActive()) {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCompletion(int status) {
+                    redisTemplate.delete(lockKey);
+                }
+            });
+        }
     }
 
     public PageDTO<UserCouponVO> myCoupons(UserCouponQuery query) {

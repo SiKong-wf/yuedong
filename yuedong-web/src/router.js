@@ -12,6 +12,7 @@ import Orders from './views/Orders.vue'
 import MyCoupons from './views/MyCoupons.vue'
 import AdminProducts from './views/AdminProducts.vue'
 import AdminCoupons from './views/AdminCoupons.vue'
+import AdminSeasons from './views/AdminSeasons.vue'
 
 const routes = [
   { path: '/login', component: Login },
@@ -28,6 +29,7 @@ const routes = [
       { path: 'coupons', component: MyCoupons, meta: { auth: true } },
       { path: 'admin/products', component: AdminProducts, meta: { auth: true, admin: true } },
       { path: 'admin/coupons', component: AdminCoupons, meta: { auth: true, admin: true } },
+      { path: 'admin/seasons', component: AdminSeasons, meta: { auth: true, admin: true } },
       { path: 'admin/rules', component: AdminRules, meta: { auth: true, admin: true } },
       { path: 'admin/records', component: AdminRecords, meta: { auth: true, admin: true } }
     ]

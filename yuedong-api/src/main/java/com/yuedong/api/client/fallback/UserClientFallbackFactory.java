@@ -15,6 +15,6 @@ public class UserClientFallbackFactory implements FallbackFactory<UserClient> {
     @Override
     public UserClient create(Throwable cause) {
         log.error("查询用户服务失败", cause);
-        return ids -> Collections.emptyList();
+        return (ids, internalToken) -> Collections.emptyList();
     }
 }

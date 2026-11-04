@@ -4,6 +4,7 @@ import com.yuedong.api.client.fallback.UserClientFallbackFactory;
 import com.yuedong.api.dto.UserBriefDTO;
 import org.springframework.cloud.openfeign.FeignClient;
 import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RequestParam;
 
 import java.util.List;
@@ -13,5 +14,6 @@ import java.util.List;
 public interface UserClient {
 
     @GetMapping("/internal/users")
-    List<UserBriefDTO> listByIds(@RequestParam("ids") List<Long> ids);
+    List<UserBriefDTO> listByIds(@RequestParam("ids") List<Long> ids,
+                                 @RequestHeader("X-Internal-Token") String internalToken);
 }
