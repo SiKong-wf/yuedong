@@ -22,6 +22,9 @@ class Settings(BaseSettings):
     embedding_model: str = "BAAI/bge-small-zh-v1.5"
     # 国内网络访问 huggingface 容易超时，默认走镜像
     hf_endpoint: str = "https://hf-mirror.com"
+    mcp_host: str = "127.0.0.1"
+    mcp_port: int = 8091
+    mcp_url: str = "http://127.0.0.1:8091/mcp"
     agent_max_steps: int = 5
     request_timeout: float = 30.0
 

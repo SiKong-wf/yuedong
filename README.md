@@ -14,6 +14,7 @@
 - Spring Security + JWT
 - Vue 3 + Vite + Element Plus
 - FastAPI + DeepSeek OpenAI 兼容接口 + Chroma（AI 教练）
+- MCP Python SDK（工具服务，Streamable HTTP）
 
 ## 服务
 
@@ -24,6 +25,8 @@
 | `yuedong-sport` | 8082 | 运动类型、积分规则、运动记录、审核 |
 | `yuedong-points` | 8083 | 积分、签到、赛季总榜、榜单重建 |
 | `yuedong-product` | 8084 | 运动产品、优惠券、订单、模拟支付 |
+| `yuedong-agent` | 8090 | FastAPI AI 教练、DeepSeek、SSE |
+| `yuedong-mcp` | 8091 | MCP 只读工具服务、Chroma 检索 |
 | `yuedong-web` | 5173 | Vue 3 + Element Plus 前端 |
 
 ## 架构
@@ -39,9 +42,11 @@ yuedong-gateway :8080
   |-- /api/products, /api/orders -> yuedong-product:8084 -> yuedong_product
 
 yuedong-agent :8090（FastAPI）
-  |-- DeepSeek OpenAI 兼容接口
-  |-- Chroma 知识库
-  |-- Tools -> 悦动 Gateway（积分/排名/运动记录/规则/商品）
+  |-- DeepSeek OpenAI 兼容接口（SSE 流式）
+  |-- MCP Client --(Streamable HTTP)--> yuedong-mcp :8091
+  |                                        |-- 只读工具
+  |                                        |-- Chroma 中文知识库
+  |                                        |-- httpx -> Gateway
 
 Nacos：服务注册发现
 RabbitMQ：运动记录 -> 积分异步链路
@@ -175,8 +180,15 @@ copy .env.example .env
 # 当前 DeepSeek 兼容接口使用 DEEPSEEK_MODEL=deepseek-flash
 uv sync
 uv run python scripts/ingest.py
+
+# 终端 1：MCP 工具服务 :8091
+uv run python -m app.mcp_server
+
+# 终端 2：Agent :8090
 uv run uvicorn app.main:app --host 127.0.0.1 --port 8090
 ```
+
+也可以直接执行 `agent\start-agent.bat`，会同时启动 MCP 与 Agent。
 
 前端入口：http://127.0.0.1:5173/assistant
 
@@ -193,9 +205,9 @@ uv run python eval/run_eval.py
 
 - `POST /agent/chat`：同步返回完整回答（兜底/调试用）
 - `POST /agent/chat/stream`：SSE 流式返回，事件依次为 `start -> tool -> delta -> done`
-- `GET /agent/health`：模型、LLM key、知识库分块数
+- `GET /agent/health`：模型、LLM key、MCP 地址
 
-Agent 首期只读工具：
+Agent 首期只读工具（全部由 MCP Server 提供）：
 
 - 今日积分
 - 当前排名
@@ -242,6 +254,7 @@ RAG 使用 `BAAI/bge-small-zh-v1.5` 中文向量模型（fastembed ONNX，无需
 - [x] bge-small-zh 中文向量检索
 - [x] DeepSeek OpenAI 兼容工具调用
 - [x] SSE 流式输出 + 前端逐字渲染
+- [x] MCP Server 工具化，Agent 通过 MCP Client 调用
 - [x] Agent 工具选择评测 6/6
 
 ## P0/P1 工程边界

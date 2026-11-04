@@ -9,7 +9,6 @@ from pydantic import BaseModel, Field
 
 from .agent import AgentError, run_agent, stream_agent
 from .config import settings
-from .rag import rag_service
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -31,11 +30,7 @@ class ChatRequest(BaseModel):
 
 @app.on_event("startup")
 def startup() -> None:
-    try:
-        count = rag_service.ingest()
-        logger.info("RAG knowledge chunks: %s", count)
-    except Exception as exc:
-        logger.exception("RAG 初始化失败：%s", exc)
+    logger.info("Agent 使用 MCP 工具服务：%s", settings.mcp_url)
 
 
 @app.get("/agent/health")
@@ -44,7 +39,7 @@ def health() -> dict:
         "status": "UP",
         "model": settings.deepseek_model,
         "llm_configured": bool(settings.deepseek_api_key),
-        "knowledge_chunks": rag_service.collection.count(),
+        "tools_source": settings.mcp_url,
     }
 
 

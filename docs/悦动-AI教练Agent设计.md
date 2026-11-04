@@ -33,15 +33,20 @@ Vue /assistant
   |
   v
 yuedong-agent :8090 (FastAPI)
-  |-- DeepSeek Chat Completions
-  |     |-- tools: get_today_points / get_my_rank / get_leaderboard
-  |     |-- list_sport_records / get_sport_rules
-  |     |-- search_products / search_knowledge
-  |-- Chroma 知识库
+  |-- DeepSeek Chat Completions（SSE 流式）
+  |-- MCP Client
+        |
+        v
+yuedong-mcp :8091 (MCP Server, Streamable HTTP)
+  |-- tools: get_today_points / get_my_rank / get_leaderboard
+  |--        list_sport_records / get_sport_rules
+  |--        search_products / search_knowledge
+  |-- Chroma 中文知识库
   |-- httpx -> yuedong Gateway :8080（使用当前用户 JWT）
 ```
 
 Agent 使用用户登录 token 调用 Gateway，不直接访问数据库，权限边界与前端一致。
+token 通过 MCP 请求的 `Authorization` 头透传，不进入 LLM 上下文。
 
 ## 4. Agent Loop
 
@@ -135,9 +140,28 @@ uv run python scripts/ingest.py
 
 `POST /agent/chat` 保留为同步入口，内部复用同一套 Agent 循环，便于脚本和评测调用。
 
-## 10. 当前限制与下一步
+## 10. MCP 工具服务
 
-1. 当前工具直接在 FastAPI 内实现，后续可抽成独立 `yuedong-mcp`。
+`yuedong-mcp` 独立运行在 8091，使用 Streamable HTTP，路径 `/mcp`。
+
+- 工具列表通过 `tools/list` 动态发现，Agent 不再硬编码工具 schema
+- 用户身份从 `Authorization: Bearer <token>` 请求头读取
+- Agent 每次会话建立独立的 MCP ClientSession，会话结束自动释放
+- 工具异常转成 JSON 错误返回给 LLM，由模型向用户解释
+
+```text
+Agent 启动一次对话
+  -> streamable_http_client(headers=Authorization)
+  -> ClientSession.initialize()
+  -> tools/list
+  -> LLM 决定调用
+  -> tools/call
+  -> 把结果作为 tool message 回填
+```
+
+## 11. 当前限制与下一步
+
+1. MCP Server 目前未接入 OAuth，依赖网关 JWT 透传。
 2. 写工具（创建训练计划、下单）需要二次确认和审计日志。
 3. 需要补充真实用户问题集和更完整的评测指标。
 4. 多轮会话暂未做服务端持久化，前端只保留当前页面上下文。

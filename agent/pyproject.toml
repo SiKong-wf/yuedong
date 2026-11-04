@@ -12,6 +12,7 @@ dependencies = [
     "pydantic-settings>=2.4.0",
     "python-dotenv>=1.0.0",
     "fastembed>=0.9.1",
+    "mcp>=2.3,<3",
 ]
 
 [tool.uv]

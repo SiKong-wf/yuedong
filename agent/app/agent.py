@@ -1,11 +1,12 @@
 import json
 from collections.abc import AsyncIterator
+from contextlib import AsyncExitStack
 from typing import Any
 
 from openai import AsyncOpenAI
 
 from .config import settings
-from .tools import TOOLS, ToolContext, execute_tool
+from .mcp_client import call_tool, list_openai_tools, open_session
 
 
 class AgentError(RuntimeError):
@@ -36,6 +37,8 @@ def _client() -> AsyncOpenAI:
 async def stream_agent(message: str, token: str) -> AsyncIterator[dict[str, Any]]:
     """执行带工具调用的 Agent 循环，并以事件流的形式产出结果。
 
+    工具由独立的 MCP Server 提供，Agent 只负责 LLM 编排。
+
     事件类型：
     - start: 开始
     - delta: 回答文本增量
@@ -44,96 +47,109 @@ async def stream_agent(message: str, token: str) -> AsyncIterator[dict[str, Any]
     - error: 失败
     """
     client = _client()
-    ctx = ToolContext(token=token)
-    messages: list[dict[str, Any]] = [
-        {"role": "system", "content": SYSTEM_PROMPT},
-        {"role": "user", "content": message},
-    ]
-    steps: list[dict[str, Any]] = []
 
-    yield {"event": "start", "data": {"model": settings.deepseek_model}}
+    async with AsyncExitStack() as stack:
+        try:
+            session = await open_session(stack, token)
+            tools = await list_openai_tools(session)
+        except Exception as exc:
+            raise AgentError(f"MCP 工具服务不可用（{settings.mcp_url}）：{exc}") from exc
 
-    for step_index in range(max(1, settings.agent_max_steps)):
-        stream = await client.chat.completions.create(
-            model=settings.deepseek_model,
-            messages=messages,
-            tools=TOOLS,
-            tool_choice="auto",
-            temperature=0.2,
-            stream=True,
-        )
+        messages: list[dict[str, Any]] = [
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": message},
+        ]
+        steps: list[dict[str, Any]] = []
 
-        content_parts: list[str] = []
-        tool_calls: dict[int, dict[str, Any]] = {}
+        yield {"event": "start", "data": {"model": settings.deepseek_model, "tools": len(tools)}}
 
-        async for chunk in stream:
-            if not chunk.choices:
-                continue
-            delta = chunk.choices[0].delta
-            if delta.content:
-                content_parts.append(delta.content)
-                yield {"event": "delta", "data": {"content": delta.content}}
-            for call in delta.tool_calls or []:
-                slot = tool_calls.setdefault(
-                    call.index,
-                    {"id": "", "name": "", "arguments": ""},
-                )
-                if call.id:
-                    slot["id"] = call.id
-                if call.function:
-                    if call.function.name:
-                        slot["name"] = call.function.name
-                    if call.function.arguments:
-                        slot["arguments"] += call.function.arguments
+        for step_index in range(max(1, settings.agent_max_steps)):
+            stream = await client.chat.completions.create(
+                model=settings.deepseek_model,
+                messages=messages,
+                tools=tools,
+                tool_choice="auto",
+                temperature=0.2,
+                stream=True,
+            )
 
-        if not tool_calls:
-            answer = "".join(content_parts).strip() or "暂时没有得到有效回答。"
-            yield {"event": "done", "data": {"answer": answer, "steps": steps}}
-            return
+            content_parts: list[str] = []
+            tool_calls: dict[int, dict[str, Any]] = {}
 
-        ordered = [tool_calls[index] for index in sorted(tool_calls)]
-        for index, call in enumerate(ordered):
-            if not call["id"]:
-                call["id"] = f"call_{step_index}_{index}"
+            async for chunk in stream:
+                if not chunk.choices:
+                    continue
+                delta = chunk.choices[0].delta
+                if delta.content:
+                    content_parts.append(delta.content)
+                    yield {"event": "delta", "data": {"content": delta.content}}
+                for call in delta.tool_calls or []:
+                    slot = tool_calls.setdefault(
+                        call.index,
+                        {"id": "", "name": "", "arguments": ""},
+                    )
+                    if call.id:
+                        slot["id"] = call.id
+                    if call.function:
+                        if call.function.name:
+                            slot["name"] = call.function.name
+                        if call.function.arguments:
+                            slot["arguments"] += call.function.arguments
 
-        messages.append({
-            "role": "assistant",
-            "content": "".join(content_parts),
-            "tool_calls": [
-                {
-                    "id": call["id"],
-                    "type": "function",
-                    "function": {
-                        "name": call["name"],
-                        "arguments": call["arguments"] or "{}",
-                    },
-                }
-                for call in ordered
-            ],
-        })
+            if not tool_calls:
+                answer = "".join(content_parts).strip() or "暂时没有得到有效回答。"
+                yield {"event": "done", "data": {"answer": answer, "steps": steps}}
+                return
 
-        for call in ordered:
-            name = call["name"]
-            try:
-                arguments = json.loads(call["arguments"] or "{}")
-            except json.JSONDecodeError:
-                arguments = {}
-            yield {"event": "tool", "data": {"tool": name, "arguments": arguments}}
-            result = await execute_tool(name, arguments, ctx)
-            steps.append({"tool": name, "arguments": arguments, "result": result})
+            ordered = [tool_calls[index] for index in sorted(tool_calls)]
+            for index, call in enumerate(ordered):
+                if not call["id"]:
+                    call["id"] = f"call_{step_index}_{index}"
+
             messages.append({
-                "role": "tool",
-                "tool_call_id": call["id"],
-                "content": result,
+                "role": "assistant",
+                "content": "".join(content_parts),
+                "tool_calls": [
+                    {
+                        "id": call["id"],
+                        "type": "function",
+                        "function": {
+                            "name": call["name"],
+                            "arguments": call["arguments"] or "{}",
+                        },
+                    }
+                    for call in ordered
+                ],
             })
 
-    yield {
-        "event": "done",
-        "data": {
-            "answer": "这个问题需要多个步骤处理，已达到最大工具调用次数。请把问题拆小一点再试。",
-            "steps": steps,
-        },
-    }
+            for call in ordered:
+                name = call["name"]
+                try:
+                    arguments = json.loads(call["arguments"] or "{}")
+                except json.JSONDecodeError:
+                    arguments = {}
+                yield {"event": "tool", "data": {"tool": name, "arguments": arguments}}
+                try:
+                    result = await call_tool(session, name, arguments)
+                except Exception as exc:
+                    result = json.dumps(
+                        {"error": f"MCP 工具调用失败：{exc}"},
+                        ensure_ascii=False,
+                    )
+                steps.append({"tool": name, "arguments": arguments, "result": result})
+                messages.append({
+                    "role": "tool",
+                    "tool_call_id": call["id"],
+                    "content": result,
+                })
+
+        yield {
+            "event": "done",
+            "data": {
+                "answer": "这个问题需要多个步骤处理，已达到最大工具调用次数。请把问题拆小一点再试。",
+                "steps": steps,
+            },
+        }
 
 
 async def run_agent(message: str, token: str) -> dict[str, Any]:
