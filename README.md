@@ -13,6 +13,7 @@
 - Redis
 - Spring Security + JWT
 - Vue 3 + Vite + Element Plus
+- FastAPI + DeepSeek OpenAI 兼容接口 + Chroma（AI 教练）
 
 ## 服务
 
@@ -37,6 +38,11 @@ yuedong-gateway :8080
   |-- /api/points, /api/boards   -> yuedong-points :8083 -> yuedong_points
   |-- /api/products, /api/orders -> yuedong-product:8084 -> yuedong_product
 
+yuedong-agent :8090（FastAPI）
+  |-- DeepSeek OpenAI 兼容接口
+  |-- Chroma 知识库
+  |-- Tools -> 悦动 Gateway（积分/排名/运动记录/规则/商品）
+
 Nacos：服务注册发现
 RabbitMQ：运动记录 -> 积分异步链路
 Redis：登录限流、积分日上限、签到 BitMap、赛季总榜 ZSet
@@ -52,6 +58,10 @@ MySQL：一服务一库
 | 运动记录 | 运动商城 |
 |---|---|
 | ![运动记录](docs/images/sport-records.png) | ![商城](docs/images/mall.png) |
+
+| AI 教练 |
+|---|
+| ![AI 教练](docs/images/assistant.png) |
 
 ## 本地中间件
 
@@ -91,6 +101,7 @@ D:\DevTools\middleware\start-all.bat
 - [接口文档](docs/悦动-接口文档.md)
 - [数据库设计](docs/悦动-数据库设计.md)
 - [前端设计](docs/悦动-前端设计.md)
+- [AI 教练 Agent 设计](docs/悦动-AI教练Agent设计.md)
 
 ## 启动
 
@@ -155,6 +166,40 @@ npm run dev
 bash scripts/smoke-test.sh
 ```
 
+### AI 教练 Agent
+
+```bash
+cd agent
+copy .env.example .env
+# 编辑 .env，填写 DEEPSEEK_API_KEY
+# 当前 DeepSeek 兼容接口使用 DEEPSEEK_MODEL=deepseek-flash
+uv sync
+uv run python scripts/ingest.py
+uv run uvicorn app.main:app --host 127.0.0.1 --port 8090
+```
+
+前端入口：http://127.0.0.1:5173/assistant
+
+工具选择评测：
+
+```bash
+cd agent
+uv run python eval/run_eval.py
+```
+
+当前评测结果：6/6 通过。
+
+Agent 首期只读工具：
+
+- 今日积分
+- 当前排名
+- 最近运动记录
+- 积分规则
+- 商品搜索
+- Chroma 知识库检索
+
+> `.env`、`.venv`、`agent/data/` 都在 `.gitignore` 中；不要把 API key 提交到 Git。
+
 ### 本地账号
 
 - 管理员：`admin / admin123`
@@ -184,6 +229,10 @@ bash scripts/smoke-test.sh
 - [x] 榜单重建分布式锁
 - [x] 管理端赛季页面
 - [x] Swagger 与冒烟测试脚本
+- [x] FastAPI AI 教练 Agent
+- [x] Chroma 知识库
+- [x] DeepSeek OpenAI 兼容工具调用
+- [x] Agent 工具选择评测 6/6
 
 ## P0/P1 工程边界
 

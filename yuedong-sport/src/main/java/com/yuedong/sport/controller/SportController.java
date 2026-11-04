@@ -31,6 +31,11 @@ public class SportController {
         return R.ok(sportService.listTypes());
     }
 
+    @GetMapping("/rules")
+    public R<List<com.yuedong.sport.domain.entity.SportPointsRule>> rules() {
+        return R.ok(sportService.listRules());
+    }
+
     @PostMapping("/records")
     public R<Long> createRecord(@Valid @RequestBody SportRecordFormDTO dto) {
         return R.ok(sportService.createRecord(dto));

@@ -1,0 +1,32 @@
+[
+  {
+    "id": "today-points",
+    "question": "我今天的积分是多少？",
+    "expect_tools": ["get_today_points"]
+  },
+  {
+    "id": "my-rank",
+    "question": "我现在的赛季排名是多少？",
+    "expect_tools": ["get_my_rank", "get_leaderboard"]
+  },
+  {
+    "id": "week-records",
+    "question": "我这周有几次运动记录？",
+    "expect_tools": ["list_sport_records"]
+  },
+  {
+    "id": "rules",
+    "question": "平台的积分规则是什么？",
+    "expect_tools": ["get_sport_rules"]
+  },
+  {
+    "id": "products",
+    "question": "商城里有什么跑鞋？",
+    "expect_tools": ["search_products"]
+  },
+  {
+    "id": "training",
+    "question": "根据我的记录给我一个下周训练建议。",
+    "expect_tools": ["list_sport_records", "search_knowledge"]
+  }
+]

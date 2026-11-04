@@ -32,3 +32,12 @@ Thumbs.db
 
 # Runtime
 *.pid
+
+# Python agent
+agent/.venv/
+agent/.env
+agent/data/
+__pycache__/
+*.pyc
+.pytest_cache/
+agent/eval/result.json

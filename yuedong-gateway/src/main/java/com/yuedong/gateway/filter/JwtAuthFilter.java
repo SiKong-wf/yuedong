@@ -70,7 +70,8 @@ public class JwtAuthFilter implements GlobalFilter, Ordered {
         if (path.startsWith("/actuator/health")) {
             return true;
         }
-        if ("GET".equals(method) && (path.equals("/api/sport/types") || path.startsWith("/api/products/"))) {
+        if ("GET".equals(method) && (path.equals("/api/sport/types")
+                || path.equals("/api/sport/rules") || path.startsWith("/api/products/"))) {
             return true;
         }
         return "GET".equals(method) && path.startsWith("/api/boards/");

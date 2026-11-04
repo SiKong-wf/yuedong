@@ -11,6 +11,8 @@ start "yuedong-product" java -jar %BASE%\yuedong-product\target\yuedong-product-
 timeout /t 6 /nobreak >nul
 start "yuedong-gateway" java -jar %BASE%\yuedong-gateway\target\yuedong-gateway-1.0.0.jar
 timeout /t 8 /nobreak >nul
+start "yuedong-agent" cmd /c "cd /d %BASE%\agent && if not exist .env copy .env.example .env && .venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8090"
+timeout /t 3 /nobreak >nul
 start "yuedong-web" cmd /c "cd /d %BASE%\yuedong-web && npm run dev"
 
 echo Services start commands issued.
