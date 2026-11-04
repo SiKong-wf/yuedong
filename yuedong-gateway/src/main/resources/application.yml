@@ -1,0 +1,58 @@
+server:
+  port: 8080
+
+spring:
+  application:
+    name: yuedong-gateway
+  profiles:
+    active: local
+  cloud:
+    nacos:
+      discovery:
+        server-addr: ${NACOS_ADDR:127.0.0.1:8848}
+        register-enabled: true
+    gateway:
+      discovery:
+        locator:
+          enabled: false
+      routes:
+        - id: yuedong-user
+          uri: lb://yuedong-user
+          predicates:
+            - Path=/api/auth/**,/api/user/**
+          filters:
+            - StripPrefix=1
+        - id: yuedong-sport
+          uri: lb://yuedong-sport
+          predicates:
+            - Path=/api/sport/**,/api/admin/sport/**,/api/admin/records/**
+          filters:
+            - StripPrefix=1
+        - id: yuedong-points
+          uri: lb://yuedong-points
+          predicates:
+            - Path=/api/points/**,/api/sign-records/**,/api/boards/**,/api/admin/points/**,/api/admin/seasons/**
+          filters:
+            - StripPrefix=1
+      globalcors:
+        add-to-simple-url-handler-mapping: true
+        cors-configurations:
+          '[/**]':
+            allowed-origin-patterns: "*"
+            allowed-methods: "GET,POST,PUT,DELETE,OPTIONS"
+            allowed-headers: "*"
+            allow-credentials: true
+
+yuedong:
+  jwt:
+    secret: ${YUDONG_JWT_SECRET:yuedong-local-dev-secret-key-change-in-production-2026}
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info
+
+logging:
+  level:
+    com.yuedong: debug

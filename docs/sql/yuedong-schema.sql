@@ -6,10 +6,43 @@
 --   2. 不建跨库外键，服务间只保存逻辑 id
 --   3. 金额统一用“分”存储
 --   4. Redis 负责实时榜单/签到/积分上限，MySQL 负责账本与归档
+--   5. 导入时请使用 UTF-8 客户端：mysql --default-character-set=utf8mb4 ...
 -- ============================================================
 
+SET NAMES utf8mb4;
+
 -- ============================================================
--- 一、运动服务库
+-- 一、用户与认证服务库
+-- ============================================================
+CREATE DATABASE IF NOT EXISTS `yuedong_user`
+    CHARACTER SET 'utf8mb4' COLLATE 'utf8mb4_general_ci';
+USE `yuedong_user`;
+
+CREATE TABLE IF NOT EXISTS `yd_user`
+(
+    `id`          bigint      NOT NULL COMMENT '用户id',
+    `username`    varchar(50) NOT NULL COMMENT '登录名',
+    `password`    varchar(100) NOT NULL COMMENT 'BCrypt密码',
+    `nickname`    varchar(50) DEFAULT NULL COMMENT '昵称',
+    `avatar`      varchar(255) DEFAULT NULL COMMENT '头像',
+    `role`        varchar(20) NOT NULL DEFAULT 'USER' COMMENT '角色：USER/ADMIN',
+    `status`      tinyint     NOT NULL DEFAULT 1 COMMENT '状态：0禁用 1启用',
+    `create_time` datetime    NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
+    `update_time` datetime    NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
+    PRIMARY KEY (`id`),
+    UNIQUE KEY `uk_username` (`username`),
+    KEY `idx_role_status` (`role`, `status`)
+) ENGINE = InnoDB
+  DEFAULT CHARSET = utf8mb4 COMMENT ='平台用户';
+
+-- 本地开发初始账号：admin/admin123、user/user123（生产环境请删除或改密）
+INSERT IGNORE INTO `yd_user` (`id`, `username`, `password`, `nickname`, `role`, `status`)
+VALUES (1, 'admin', '$2b$12$XkIdOS9OYOeBYeY/NUuO/eRbyh6R6Hkyw57xxWjbbrlwxyYi8jWPu', '管理员', 'ADMIN', 1),
+       (2, 'user',  '$2b$12$IjVVxvuMIZa/SazGvDwGhuKU5nEB8X.Z4utsutF8t/slTuE22iOoa', '运动达人', 'USER', 1);
+
+
+-- ============================================================
+-- 二、运动服务库
 -- ============================================================
 CREATE DATABASE IF NOT EXISTS `yuedong_sport`
     CHARACTER SET 'utf8mb4' COLLATE 'utf8mb4_general_ci';
@@ -57,6 +90,7 @@ CREATE TABLE IF NOT EXISTS `sport_record`
     `distance_m`        int      NOT NULL DEFAULT 0 COMMENT '距离，米',
     `duration_sec`      int      NOT NULL DEFAULT 0 COMMENT '时长，秒',
     `calories`          int      NOT NULL DEFAULT 0 COMMENT '卡路里',
+    `raw_points`        int      NOT NULL DEFAULT 0 COMMENT '按规则计算出的原始积分',
     `start_time`        datetime NOT NULL COMMENT '运动开始时间',
     `end_time`          datetime NOT NULL COMMENT '运动结束时间',
     `source`            tinyint  NOT NULL DEFAULT 1 COMMENT '来源：1手动 2设备 3第三方',
@@ -139,7 +173,7 @@ VALUES (1, 1, 1, 'KM', 2, 20, 50, 1, '每1km+2分'),
 
 
 -- ============================================================
--- 二、积分与榜单服务库
+-- 三、积分与榜单服务库
 -- ============================================================
 CREATE DATABASE IF NOT EXISTS `yuedong_points`
     CHARACTER SET 'utf8mb4' COLLATE 'utf8mb4_general_ci';
@@ -150,6 +184,7 @@ CREATE TABLE IF NOT EXISTS `sport_points_record`
     `id`              bigint   NOT NULL AUTO_INCREMENT COMMENT '积分流水id',
     `user_id`         bigint   NOT NULL COMMENT '用户id',
     `sport_record_id` bigint   DEFAULT NULL COMMENT '运动记录id，签到等可为空',
+    `sport_type`      int      NOT NULL DEFAULT 0 COMMENT '运动类型id，签到为0',
     `biz_key`         varchar(80) NOT NULL COMMENT '业务幂等键：sport:{id}/sign:{date}/streak:{date}/adjust:{uuid}',
     `points_type`     tinyint  NOT NULL COMMENT '类型：1运动 2签到 3连续签到奖励 4调整',
     `points`          int      NOT NULL COMMENT '积分，负数表示扣回',
@@ -160,6 +195,7 @@ CREATE TABLE IF NOT EXISTS `sport_points_record`
     PRIMARY KEY (`id`),
     UNIQUE KEY `uk_user_biz` (`user_id`, `biz_key`),
     KEY `idx_user_date` (`user_id`, `biz_date`),
+    KEY `idx_user_type_date` (`user_id`, `sport_type`, `biz_date`),
     KEY `idx_season_type` (`season_id`, `points_type`),
     KEY `idx_sport_record` (`sport_record_id`)
 ) ENGINE = InnoDB
@@ -216,7 +252,7 @@ VALUES (1, '2026年11月赛季', '2026-11-01', '2026-11-30', 1);
 
 
 -- ============================================================
--- 三、商品、优惠券与订单服务库
+-- 四、商品、优惠券与订单服务库
 -- ============================================================
 CREATE DATABASE IF NOT EXISTS `yuedong_product`
     CHARACTER SET 'utf8mb4' COLLATE 'utf8mb4_general_ci';
@@ -340,8 +376,12 @@ CREATE TABLE IF NOT EXISTS `sport_order_item`
   DEFAULT CHARSET = utf8mb4 COMMENT ='运动产品订单明细';
 
 -- ============================================================
--- 四、初始化检查
+-- 五、初始化检查
 -- ============================================================
 -- 1. 商品和优惠券示例数据按实际运营配置，不在这里写死。
 -- 2. 赛季日期请按实际运行时间调整，否则榜单归档任务可能找不到赛季。
 -- 3. 积分流水 sport_points_record 是账本；sport_board 是归档，Redis ZSet 是实时榜。
+-- 4. 如果 sport_record 表已经存在，需要补列：
+--    ALTER TABLE yuedong_sport.sport_record
+--        ADD COLUMN raw_points INT NOT NULL DEFAULT 0 COMMENT '按规则计算出的原始积分' AFTER calories;
+-- 5. 本地开发账号：admin/admin123、user/user123，生产环境请删除或改密。

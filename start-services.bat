@@ -1,0 +1,16 @@
+@echo off
+set BASE=C:\Users\86189\Desktop\yuedong
+
+start "yuedong-user" java -jar %BASE%\yuedong-user\target\yuedong-user-1.0.0.jar
+timeout /t 6 /nobreak >nul
+start "yuedong-sport" java -jar %BASE%\yuedong-sport\target\yuedong-sport-1.0.0.jar
+timeout /t 6 /nobreak >nul
+start "yuedong-points" java -jar %BASE%\yuedong-points\target\yuedong-points-1.0.0.jar
+timeout /t 6 /nobreak >nul
+start "yuedong-gateway" java -jar %BASE%\yuedong-gateway\target\yuedong-gateway-1.0.0.jar
+timeout /t 8 /nobreak >nul
+start "yuedong-web" cmd /c "cd /d %BASE%\yuedong-web && npm run dev"
+
+echo Services start commands issued.
+echo Frontend: http://127.0.0.1:5173
+pause
