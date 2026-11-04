@@ -293,6 +293,11 @@ async function send() {
   background: #eef2f7;
 }
 
+.bubble-content :deep(th:first-child),
+.bubble-content :deep(td:first-child) {
+  white-space: nowrap;
+}
+
 .steps {
   margin-top: 8px;
 }
