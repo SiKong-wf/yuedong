@@ -22,8 +22,9 @@ AI 运动教练是悦动平台的只读 Agent：
 - FastAPI + Uvicorn
 - DeepSeek OpenAI 兼容接口（`deepseek-flash`）
 - Chroma 本地向量库
+- fastembed + `BAAI/bge-small-zh-v1.5` 中文 embedding（ONNX，无需 torch）
 - httpx 调用悦动 Gateway
-- Vue 3 聊天页面
+- Vue 3 聊天页面，SSE 流式渲染
 
 ## 3. 架构
 
@@ -86,6 +87,9 @@ system prompt + user message
 处理：
 
 - 按空行和标题切块，单块最多 900 字符
+- 向量模型：`BAAI/bge-small-zh-v1.5`，512 维，余弦距离
+- 文档与 query 分侧编码，query 加 BGE 中文检索指令
+- 模型缓存到 `agent/data/models`，首次下载默认走 `hf-mirror.com`
 - Chroma 持久化到 `agent/data/chroma`
 - 检索返回 `content/source/distance`
 - 回答要求引用知识库来源
@@ -117,10 +121,23 @@ uv run python scripts/ingest.py
 - 工具不接收任意 SQL/URL
 - 训练建议不替代医生或专业教练
 
-## 9. 当前限制与下一步
+## 9. 流式输出
 
-1. 当前使用 Chroma 默认英文 embedding，中文语义检索后续可切换 `bge-small-zh`。
-2. 当前是同步 JSON 返回，后续可改 SSE 流式输出。
-3. 当前工具直接在 FastAPI 内实现，后续可抽成独立 `yuedong-mcp`。
-4. 写工具（创建训练计划、下单）需要二次确认和审计日志。
-5. 需要补充真实用户问题集和更完整的评测指标。
+`POST /agent/chat/stream` 使用 SSE，前端通过 `fetch + ReadableStream` 消费：
+
+| 事件 | 内容 |
+|---|---|
+| `start` | 模型名 |
+| `tool` | 即将调用的工具与参数 |
+| `delta` | 回答文本增量 |
+| `done` | 完整回答与全部工具步骤 |
+| `error` | 失败信息 |
+
+`POST /agent/chat` 保留为同步入口，内部复用同一套 Agent 循环，便于脚本和评测调用。
+
+## 10. 当前限制与下一步
+
+1. 当前工具直接在 FastAPI 内实现，后续可抽成独立 `yuedong-mcp`。
+2. 写工具（创建训练计划、下单）需要二次确认和审计日志。
+3. 需要补充真实用户问题集和更完整的评测指标。
+4. 多轮会话暂未做服务端持久化，前端只保留当前页面上下文。

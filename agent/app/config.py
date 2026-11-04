@@ -18,6 +18,10 @@ class Settings(BaseSettings):
     gateway_base_url: str = "http://127.0.0.1:8080"
     chroma_dir: str = "data/chroma"
     knowledge_dir: str = "knowledge"
+    model_dir: str = "data/models"
+    embedding_model: str = "BAAI/bge-small-zh-v1.5"
+    # 国内网络访问 huggingface 容易超时，默认走镜像
+    hf_endpoint: str = "https://hf-mirror.com"
     agent_max_steps: int = 5
     request_timeout: float = 30.0
 
@@ -29,6 +33,11 @@ class Settings(BaseSettings):
     @property
     def knowledge_path(self) -> Path:
         path = Path(self.knowledge_dir)
+        return path if path.is_absolute() else BASE_DIR / path
+
+    @property
+    def model_path(self) -> Path:
+        path = Path(self.model_dir)
         return path if path.is_absolute() else BASE_DIR / path
 
 

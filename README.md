@@ -189,6 +189,12 @@ uv run python eval/run_eval.py
 
 当前评测结果：6/6 通过。
 
+接口：
+
+- `POST /agent/chat`：同步返回完整回答（兜底/调试用）
+- `POST /agent/chat/stream`：SSE 流式返回，事件依次为 `start -> tool -> delta -> done`
+- `GET /agent/health`：模型、LLM key、知识库分块数
+
 Agent 首期只读工具：
 
 - 今日积分
@@ -197,6 +203,8 @@ Agent 首期只读工具：
 - 积分规则
 - 商品搜索
 - Chroma 知识库检索
+
+RAG 使用 `BAAI/bge-small-zh-v1.5` 中文向量模型（fastembed ONNX，无需 torch），知识库 28 个分块。首次运行会下载约 90MB 模型到 `agent/data/models`；默认通过 `HF_ENDPOINT=https://hf-mirror.com` 走国内镜像，网络可用时可留空使用 HuggingFace 官方源。
 
 > `.env`、`.venv`、`agent/data/` 都在 `.gitignore` 中；不要把 API key 提交到 Git。
 
@@ -231,7 +239,9 @@ Agent 首期只读工具：
 - [x] Swagger 与冒烟测试脚本
 - [x] FastAPI AI 教练 Agent
 - [x] Chroma 知识库
+- [x] bge-small-zh 中文向量检索
 - [x] DeepSeek OpenAI 兼容工具调用
+- [x] SSE 流式输出 + 前端逐字渲染
 - [x] Agent 工具选择评测 6/6
 
 ## P0/P1 工程边界

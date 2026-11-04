@@ -28,7 +28,8 @@
 
         <div v-for="(msg, index) in messages" :key="index" :class="['message-row', msg.role]">
           <div class="bubble">
-            <div class="bubble-content" v-html="renderMarkdown(msg.content)"></div>
+            <div v-if="msg.content" class="bubble-content" v-html="renderMarkdown(msg.content)"></div>
+            <div v-else-if="loading" class="think">正在查询数据并思考...</div>
             <el-collapse v-if="msg.steps?.length" class="steps">
               <el-collapse-item :title="`工具调用 ${msg.steps.length} 次`">
                 <div v-for="(step, i) in msg.steps" :key="i" class="step">
@@ -38,10 +39,6 @@
               </el-collapse-item>
             </el-collapse>
           </div>
-        </div>
-
-        <div v-if="loading" class="message-row assistant">
-          <div class="bubble think">正在查询数据并思考...</div>
         </div>
       </div>
 
@@ -100,15 +97,48 @@ async function ask(text) {
   await send()
 }
 
+function handleEvent(raw, msg) {
+  let eventName = 'message'
+  const dataLines = []
+  for (const line of raw.split('\n')) {
+    const text = line.replace(/\r$/, '')
+    if (text.startsWith('event:')) {
+      eventName = text.slice(6).trim()
+    } else if (text.startsWith('data:')) {
+      dataLines.push(text.slice(5).trimStart())
+    }
+  }
+  if (!dataLines.length) return
+  let data
+  try {
+    data = JSON.parse(dataLines.join('\n'))
+  } catch {
+    return
+  }
+  if (eventName === 'delta') {
+    msg.content += data.content || ''
+  } else if (eventName === 'tool') {
+    msg.steps.push({ tool: data.tool, arguments: data.arguments })
+  } else if (eventName === 'done') {
+    msg.content = data.answer || msg.content
+    msg.steps = data.steps || msg.steps
+    msg.finished = true
+  } else if (eventName === 'error') {
+    throw new Error(data.message || 'Agent 调用失败')
+  }
+}
+
 async function send() {
   const text = input.value.trim()
   if (!text || loading.value) return
   messages.value.push({ role: 'user', content: text })
+  messages.value.push({ role: 'assistant', content: '', steps: [] })
+  const reply = messages.value[messages.value.length - 1]
   input.value = ''
   loading.value = true
   await scrollBottom()
   try {
-    const response = await fetch('/agent/chat', {
+    const response = await fetch('/agent/chat/stream', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -116,21 +146,46 @@ async function send() {
       },
       body: JSON.stringify({ message: text })
     })
-    const body = await response.json()
     if (!response.ok) {
-      throw new Error(body.detail || body.msg || 'Agent 调用失败')
+      let detail = 'Agent 调用失败'
+      try {
+        const body = await response.json()
+        detail = body.detail || body.msg || detail
+      } catch {
+        /* 非 JSON 错误响应 */
+      }
+      throw new Error(detail)
     }
-    messages.value.push({
-      role: 'assistant',
-      content: body.answer,
-      steps: body.steps || []
-    })
+    if (!response.body) {
+      throw new Error('当前浏览器不支持流式响应')
+    }
+
+    const reader = response.body.getReader()
+    const decoder = new TextDecoder('utf-8')
+    let buffer = ''
+    while (true) {
+      const { value, done } = await reader.read()
+      if (done) break
+      buffer += decoder.decode(value, { stream: true })
+      let match
+      while ((match = /\r?\n\r?\n/.exec(buffer))) {
+        const raw = buffer.slice(0, match.index)
+        buffer = buffer.slice(match.index + match[0].length)
+        handleEvent(raw, reply)
+      }
+      await scrollBottom()
+    }
+    if (buffer.trim()) {
+      handleEvent(buffer, reply)
+    }
+    if (!reply.finished && !reply.content) {
+      reply.content = '暂时没有得到有效回答。'
+    }
   } catch (e) {
     ElMessage.error(e.message)
-    messages.value.push({
-      role: 'assistant',
-      content: `抱歉，暂时无法完成：${e.message}`
-    })
+    if (!reply.content) {
+      reply.content = `抱歉，暂时无法完成：${e.message}`
+    }
   } finally {
     loading.value = false
     await scrollBottom()
@@ -203,8 +258,39 @@ async function send() {
   border-bottom-left-radius: 4px;
 }
 
-.bubble.think {
+.think {
   color: #64748b;
+}
+
+.bubble-content {
+  white-space: normal;
+}
+
+.bubble-content :deep(p) {
+  margin: 6px 0;
+}
+
+.bubble-content :deep(ul),
+.bubble-content :deep(ol) {
+  margin: 6px 0;
+  padding-left: 20px;
+}
+
+.bubble-content :deep(table) {
+  border-collapse: collapse;
+  margin: 10px 0;
+  font-size: 13px;
+}
+
+.bubble-content :deep(th),
+.bubble-content :deep(td) {
+  border: 1px solid #cbd5e1;
+  padding: 6px 10px;
+  text-align: left;
+}
+
+.bubble-content :deep(th) {
+  background: #eef2f7;
 }
 
 .steps {

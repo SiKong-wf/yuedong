@@ -1,10 +1,13 @@
+import json
 import logging
+from collections.abc import AsyncIterator
 
 from fastapi import FastAPI, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
-from .agent import AgentError, run_agent
+from .agent import AgentError, run_agent, stream_agent
 from .config import settings
 from .rag import rag_service
 
@@ -43,6 +46,40 @@ def health() -> dict:
         "llm_configured": bool(settings.deepseek_api_key),
         "knowledge_chunks": rag_service.collection.count(),
     }
+
+
+def _sse(event: dict) -> str:
+    payload = json.dumps(event["data"], ensure_ascii=False)
+    return f"event: {event['event']}\ndata: {payload}\n\n"
+
+
+@app.post("/agent/chat/stream")
+async def chat_stream(
+        request: ChatRequest,
+        authorization: str | None = Header(default=None),
+) -> StreamingResponse:
+    if not authorization or not authorization.startswith("Bearer "):
+        raise HTTPException(status_code=401, detail="缺少登录 token")
+
+    async def events() -> AsyncIterator[str]:
+        try:
+            async for event in stream_agent(request.message, authorization[7:]):
+                yield _sse(event)
+        except AgentError as exc:
+            yield _sse({"event": "error", "data": {"message": str(exc)}})
+        except Exception as exc:
+            logger.exception("Agent 流式调用失败")
+            yield _sse({"event": "error", "data": {"message": f"Agent 调用失败：{exc}"}})
+
+    return StreamingResponse(
+        events(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 
 @app.post("/agent/chat")

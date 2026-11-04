@@ -5,15 +5,23 @@ from typing import Any
 import chromadb
 
 from .config import settings
+from .embeddings import FastEmbedEmbeddingFunction
 
 logger = logging.getLogger(__name__)
+
+COLLECTION_NAME = "yuedong_knowledge_zh"
 
 
 class RagService:
     def __init__(self) -> None:
         self.client = chromadb.PersistentClient(path=str(settings.chroma_path))
-        self.collection = self.client.get_or_create_collection(
-            name="yuedong_knowledge",
+        self.embedding = FastEmbedEmbeddingFunction()
+        self.collection = self._get_collection()
+
+    def _get_collection(self):
+        return self.client.get_or_create_collection(
+            name=COLLECTION_NAME,
+            embedding_function=self.embedding,
             metadata={"hnsw:space": "cosine"},
         )
 
@@ -39,11 +47,8 @@ class RagService:
             return 0
 
         if force and self.collection.count() > 0:
-            self.client.delete_collection("yuedong_knowledge")
-            self.collection = self.client.get_or_create_collection(
-                name="yuedong_knowledge",
-                metadata={"hnsw:space": "cosine"},
-            )
+            self.client.delete_collection(COLLECTION_NAME)
+            self.collection = self._get_collection()
         self.collection.add(ids=ids, documents=documents, metadatas=metadatas)
         logger.info("ingested %s knowledge chunks", len(documents))
         return len(documents)
