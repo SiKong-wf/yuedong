@@ -1,8 +1,7 @@
 import logging
 import os
-from typing import Any, cast
+from typing import Any
 
-from chromadb.api.types import Documents, EmbeddingFunction, Embeddings
 from fastembed import TextEmbedding
 
 from .config import settings
@@ -13,7 +12,7 @@ logger = logging.getLogger(__name__)
 QUERY_INSTRUCTION = "为这个句子生成表示以用于检索相关文章："
 
 
-class FastEmbedEmbeddingFunction(EmbeddingFunction[Documents]):
+class FastEmbedEmbeddingFunction:
     """基于 fastembed(ONNX) 的中文向量化，无需 torch。"""
 
     def __init__(self, model_name: str | None = None) -> None:
@@ -32,14 +31,12 @@ class FastEmbedEmbeddingFunction(EmbeddingFunction[Documents]):
             )
         return self._model
 
-    def __call__(self, input: Documents) -> Embeddings:
-        vectors = self.model.embed(list(input))
-        return cast(Embeddings, [vector.tolist() for vector in vectors])
+    def __call__(self, input: list[str]) -> list[list[float]]:
+        return [vector.tolist() for vector in self.model.embed(list(input))]
 
-    def embed_query(self, input: Documents) -> Embeddings:
+    def embed_query(self, input: list[str]) -> list[list[float]]:
         queries = [f"{QUERY_INSTRUCTION}{text}" for text in input]
-        vectors = self.model.embed(queries)
-        return cast(Embeddings, [vector.tolist() for vector in vectors])
+        return [vector.tolist() for vector in self.model.embed(queries)]
 
     @staticmethod
     def name() -> str:
@@ -47,7 +44,3 @@ class FastEmbedEmbeddingFunction(EmbeddingFunction[Documents]):
 
     def get_config(self) -> dict[str, Any]:
         return {"model_name": self.model_name}
-
-    @staticmethod
-    def build_from_config(config: dict[str, Any]) -> "FastEmbedEmbeddingFunction":
-        return FastEmbedEmbeddingFunction(config.get("model_name"))

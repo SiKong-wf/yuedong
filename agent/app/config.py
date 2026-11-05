@@ -17,7 +17,6 @@ class Settings(BaseSettings):
     deepseek_base_url: str = "https://api.deepseek.com"
     deepseek_model: str = "deepseek-flash"
     gateway_base_url: str = "http://127.0.0.1:8080"
-    chroma_dir: str = "data/chroma"
     knowledge_dir: str = "knowledge"
     model_dir: str = "data/models"
     embedding_model: str = "BAAI/bge-small-zh-v1.5"
@@ -29,20 +28,15 @@ class Settings(BaseSettings):
     agent_max_steps: int = 5
     request_timeout: float = 30.0
 
-    mysql_host: str = "127.0.0.1"
-    mysql_port: int = 3306
-    mysql_user: str = "root"
-    mysql_password: str = ""
-    mysql_database: str = "yuedong_agent"
+    postgres_host: str = "127.0.0.1"
+    postgres_port: int = 5432
+    postgres_user: str = "yuedong"
+    postgres_password: str = ""
+    postgres_database: str = "yuedong_agent"
 
     chat_recent_messages: int = 12
     chat_max_context_chars: int = 12000
     generation_timeout_seconds: int = 120
-
-    @property
-    def chroma_path(self) -> Path:
-        path = Path(self.chroma_dir)
-        return path if path.is_absolute() else BASE_DIR / path
 
     @property
     def knowledge_path(self) -> Path:
@@ -56,11 +50,10 @@ class Settings(BaseSettings):
 
     @property
     def database_url(self) -> str:
-        password = quote_plus(self.mysql_password)
+        password = quote_plus(self.postgres_password)
         return (
-            f"mysql+aiomysql://{self.mysql_user}:{password}"
-            f"@{self.mysql_host}:{self.mysql_port}/{self.mysql_database}"
-            "?charset=utf8mb4"
+            f"postgresql+asyncpg://{self.postgres_user}:{password}"
+            f"@{self.postgres_host}:{self.postgres_port}/{self.postgres_database}"
         )
 
 

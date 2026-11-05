@@ -21,7 +21,7 @@ AI 运动教练是悦动平台的只读 Agent：
 - Python 3.11
 - FastAPI + Uvicorn
 - DeepSeek OpenAI 兼容接口（`deepseek-flash`）
-- Chroma 本地向量库
+- PostgreSQL 16 + pgvector（会话、记忆、知识库，HNSW 索引）
 - fastembed + `BAAI/bge-small-zh-v1.5` 中文 embedding（ONNX，无需 torch）
 - httpx 调用悦动 Gateway
 - Vue 3 聊天页面，SSE 流式渲染
@@ -41,7 +41,7 @@ yuedong-mcp :8091 (MCP Server, Streamable HTTP)
   |-- tools: get_today_points / get_my_rank / get_leaderboard
   |--        list_sport_records / get_sport_rules
   |--        search_products / search_knowledge
-  |-- Chroma 中文知识库
+  |-- PostgreSQL + pgvector 知识库（HNSW 余弦）
   |-- httpx -> yuedong Gateway :8080（使用当前用户 JWT）
 ```
 
@@ -79,7 +79,7 @@ system prompt + user message
 | `list_sport_records` | `/api/sport/records/page` |
 | `get_sport_rules` | `/api/sport/rules` |
 | `search_products` | `/api/products/page` |
-| `search_knowledge` | Chroma |
+| `search_knowledge` | PostgreSQL + pgvector |
 
 ## 6. RAG
 
@@ -95,7 +95,8 @@ system prompt + user message
 - 向量模型：`BAAI/bge-small-zh-v1.5`，512 维，余弦距离
 - 文档与 query 分侧编码，query 加 BGE 中文检索指令
 - 模型缓存到 `agent/data/models`，首次下载默认走 `hf-mirror.com`
-- Chroma 持久化到 `agent/data/chroma`
+- 向量存 PostgreSQL `vector(512)`，HNSW 余弦索引
+- 查询使用 `ORDER BY embedding <=> :query LIMIT k`，不用全表暴力排序
 - 检索返回 `content/source/distance`
 - 回答要求引用知识库来源
 
@@ -122,7 +123,7 @@ uv run python scripts/ingest.py
 
 - Agent 只使用只读工具
 - 用户 token 只存在请求上下文，不写日志
-- `.env`、`.venv`、Chroma 数据不提交 Git
+- `.env`、`.venv` 不提交 Git
 - 工具不接收任意 SQL/URL
 - 训练建议不替代医生或专业教练
 
@@ -164,7 +165,8 @@ Agent 启动一次对话
 P0 先做会话级记忆，默认保存所有对话：
 
 - 网关新增 `/agent/**` 路由，JWT 校验后注入 `X-User-Id`；Agent 只信任该头
-- MySQL `yuedong_agent` 存 `agent_conversation`、`agent_message`、`agent_conversation_summary`
+- PostgreSQL `yuedong_agent` 存 `agent_conversation`、`agent_message`、`agent_conversation_summary`
+- `agent_memory`、`knowledge_chunk` 使用 `vector(512)` + HNSW 余弦索引
 - 每次请求加载最近 12 条消息，按字符预算裁剪后拼进 LLM 上下文
 - 会话归属校验失败返回 404；同一会话并发生成返回 409
 - `client_message_id` 防重复提交
@@ -174,7 +176,7 @@ P0 先做会话级记忆，默认保存所有对话：
 
 - 会话和消息属于 Agent 自有数据，不写入业务库
 - 不持久化 JWT；MCP 每次仍使用当前请求 token
-- 摘要表已建，结构化摘要、长期记忆、Chroma 用户记忆放到 P1
+- 摘要表已建，结构化摘要、长期记忆抽取与记忆管理放到 P1
 
 ## 12. 当前限制与下一步
 

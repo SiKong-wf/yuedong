@@ -1,6 +1,7 @@
 import json
 import logging
 from collections.abc import AsyncIterator
+from datetime import timezone
 from typing import Any
 
 from fastapi import FastAPI, Header, HTTPException, Query
@@ -50,7 +51,7 @@ class RenameRequest(BaseModel):
 @app.on_event("startup")
 def startup() -> None:
     logger.info("Agent 使用 MCP 工具服务：%s", settings.mcp_url)
-    logger.info("Agent 会话库：%s/%s", settings.mysql_host, settings.mysql_database)
+    logger.info("Agent 会话库：%s:%s/%s", settings.postgres_host, settings.postgres_port, settings.postgres_database)
 
 
 @app.get("/agent/health")
@@ -60,7 +61,7 @@ def health() -> dict:
         "model": settings.deepseek_model,
         "llm_configured": bool(settings.deepseek_api_key),
         "tools_source": settings.mcp_url,
-        "database": settings.mysql_database,
+        "database": f"postgresql/{settings.postgres_database}",
     }
 
 
@@ -254,4 +255,6 @@ def _message_dict(message: Any) -> dict:
 def _iso(value: Any) -> str | None:
     if value is None:
         return None
-    return f"{value.isoformat()}Z"
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")

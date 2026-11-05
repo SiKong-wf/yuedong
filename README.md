@@ -13,7 +13,8 @@
 - Redis
 - Spring Security + JWT
 - Vue 3 + Vite + Element Plus
-- FastAPI + DeepSeek OpenAI 兼容接口 + Chroma（AI 教练）
+- FastAPI + DeepSeek OpenAI 兼容接口（AI 教练）
+- PostgreSQL 16 + pgvector（Agent 会话、长期记忆、知识库，HNSW 索引）
 - MCP Python SDK（工具服务，Streamable HTTP）
 
 ## 服务
@@ -26,7 +27,7 @@
 | `yuedong-points` | 8083 | 积分、签到、赛季总榜、榜单重建 |
 | `yuedong-product` | 8084 | 运动产品、优惠券、订单、模拟支付 |
 | `yuedong-agent` | 8090 | FastAPI AI 教练、DeepSeek、SSE |
-| `yuedong-mcp` | 8091 | MCP 只读工具服务、Chroma 检索 |
+| `yuedong-mcp` | 8091 | MCP 只读工具服务、pgvector 知识库检索 |
 | `yuedong-web` | 5173 | Vue 3 + Element Plus 前端 |
 
 ## 架构
@@ -45,13 +46,14 @@ yuedong-agent :8090（FastAPI）
   |-- DeepSeek OpenAI 兼容接口（SSE 流式）
   |-- MCP Client --(Streamable HTTP)--> yuedong-mcp :8091
   |                                        |-- 只读工具
-  |                                        |-- Chroma 中文知识库
+  |                                        |-- PostgreSQL + pgvector 知识库（HNSW）
   |                                        |-- httpx -> Gateway
 
 Nacos：服务注册发现
 RabbitMQ：运动记录 -> 积分异步链路
 Redis：登录限流、积分日上限、签到 BitMap、赛季总榜 ZSet
-MySQL：一服务一库
+MySQL：业务微服务一服务一库
+PostgreSQL + pgvector：Agent 会话、摘要、长期记忆与知识库
 ```
 
 ## 页面预览
@@ -79,6 +81,7 @@ MySQL：一服务一库
 | RabbitMQ 管理端 | http://127.0.0.1:15672/ |
 | Redis | 127.0.0.1:6379 |
 | MySQL | 127.0.0.1:3306 |
+| PostgreSQL + pgvector | 127.0.0.1:5432 |
 
 启动脚本：
 
@@ -116,7 +119,7 @@ D:\DevTools\middleware\start-all.bat
 D:\DevTools\middleware\start-all.bat
 ```
 
-确保 Nacos 8848、RabbitMQ 5672、Redis 6379、MySQL 3306 正常。
+确保 Nacos 8848、RabbitMQ 5672、Redis 6379、MySQL 3306、PostgreSQL 5432 正常。
 
 ### 2. 数据库
 
@@ -174,14 +177,22 @@ bash scripts/smoke-test.sh
 ### AI 教练 Agent
 
 ```bash
+# 1. 启动 PostgreSQL + pgvector（Docker Desktop 需先运行）
+docker run -d --name yuedong-postgres -p 5432:5432 \
+  -e POSTGRES_USER=yuedong \
+  -e POSTGRES_PASSWORD=yuedong123 \
+  -e POSTGRES_DB=yuedong_agent \
+  -v D:/DevTools/middleware/postgres/data:/var/lib/postgresql/data \
+  pgvector/pgvector:pg16
+
 cd agent
 copy .env.example .env
-# 编辑 .env，填写 DEEPSEEK_API_KEY 与本地 MySQL 连接
+# 编辑 .env：填写 DEEPSEEK_API_KEY 与 POSTGRES_* 连接
 # 当前 DeepSeek 兼容接口使用 DEEPSEEK_MODEL=deepseek-flash
-# 先创建 Agent 自有数据库：yuedong_agent
 uv sync
 uv run alembic upgrade head
 uv run python scripts/ingest.py
+uv run python scripts/pgvector_smoke.py
 
 # 终端 1：MCP 工具服务 :8091
 uv run python -m app.mcp_server
@@ -217,12 +228,13 @@ uv run python eval/run_eval.py
 
 ### P0 会话记忆
 
-- 对话默认保存到 MySQL `yuedong_agent`
+- 对话默认保存到 PostgreSQL `yuedong_agent`
 - 每次请求加载最近 12 条消息作为上下文，支持多轮连续对话
 - 会话归属只认网关注入的 `X-User-Id`，跨用户访问返回 404
 - 同一会话并发生成返回 409，`client_message_id` 防重复提交
 - 前端 AI 教练页支持新建、切换、重命名、删除会话，刷新后加载历史
-- 摘要表已建好，结构化摘要和长期记忆放到 P1
+- `agent_memory` 使用 `vector(512)`，HNSW 余弦索引，ANN 检索不走全表扫描
+- 摘要表已建好，结构化摘要和长期记忆抽取放到 P1
 
 Agent 首期只读工具（全部由 MCP Server 提供）：
 
@@ -231,7 +243,7 @@ Agent 首期只读工具（全部由 MCP Server 提供）：
 - 最近运动记录
 - 积分规则
 - 商品搜索
-- Chroma 知识库检索
+- pgvector 知识库检索（HNSW）
 
 RAG 使用 `BAAI/bge-small-zh-v1.5` 中文向量模型（fastembed ONNX，无需 torch），知识库 28 个分块。首次运行会下载约 90MB 模型到 `agent/data/models`；默认通过 `HF_ENDPOINT=https://hf-mirror.com` 走国内镜像，网络可用时可留空使用 HuggingFace 官方源。
 
@@ -248,7 +260,7 @@ RAG 使用 `BAAI/bge-small-zh-v1.5` 中文向量模型（fastembed ONNX，无需
 - [x] 微服务详细设计
 - [x] 接口文档
 - [x] 数据库设计与 DDL
-- [x] 本地 MySQL/Redis/Nacos/RabbitMQ 环境
+- [x] 本地 MySQL/PostgreSQL/Redis/Nacos/RabbitMQ 环境
 - [x] 微服务骨架：gateway/user/sport/points
 - [x] 登录、JWT、USER/ADMIN 权限
 - [x] 运动记录 + RabbitMQ 积分
@@ -267,12 +279,13 @@ RAG 使用 `BAAI/bge-small-zh-v1.5` 中文向量模型（fastembed ONNX，无需
 - [x] 管理端赛季页面
 - [x] Swagger 与冒烟测试脚本
 - [x] FastAPI AI 教练 Agent
-- [x] Chroma 知识库
+- [x] PostgreSQL + pgvector 知识库（HNSW）
 - [x] bge-small-zh 中文向量检索
 - [x] DeepSeek OpenAI 兼容工具调用
 - [x] SSE 流式输出 + 前端逐字渲染
 - [x] MCP Server 工具化，Agent 通过 MCP Client 调用
-- [x] Agent 会话持久化、历史加载与用户隔离（P0）
+- [x] Agent 会话持久化、历史加载与用户隔离（P0，PostgreSQL）
+- [x] pgvector HNSW 长期记忆索引与 ANN 检索验证
 - [x] Agent 会话库 Alembic 迁移
 - [x] Agent 工具选择评测 6/6
 

@@ -4,12 +4,14 @@
 用户身份从请求头 Authorization 透传，不把 token 暴露给 LLM。
 """
 
+import asyncio
 import logging
 import os
 
 from mcp.server.mcpserver import Context, MCPServer
 
 from .config import settings
+from .db import engine
 from .rag import rag_service
 from .tools import ToolContext, execute_tool
 
@@ -88,9 +90,17 @@ async def search_knowledge(ctx: Context, query: str, top_k: int = 4) -> str:
     return await _run("search_knowledge", {"query": query, "top_k": top_k}, ctx)
 
 
+async def _warmup_knowledge() -> int:
+    try:
+        return await rag_service.ingest()
+    finally:
+        # asyncio.run 会关闭本次 warmup 的事件循环，必须丢弃旧的 asyncpg 连接池
+        await engine.dispose()
+
+
 def main() -> None:
     try:
-        count = rag_service.ingest()
+        count = asyncio.run(_warmup_knowledge())
         logger.info("RAG knowledge chunks: %s", count)
     except Exception as exc:
         logger.exception("RAG 初始化失败：%s", exc)

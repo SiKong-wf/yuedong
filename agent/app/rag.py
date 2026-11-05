@@ -1,75 +1,80 @@
 import logging
-from pathlib import Path
 from typing import Any
 
-import chromadb
+from sqlalchemy import delete, func, select, text
 
 from .config import settings
+from .db import SessionLocal
 from .embeddings import FastEmbedEmbeddingFunction
+from .memory.models import KnowledgeChunk
 
 logger = logging.getLogger(__name__)
-
-COLLECTION_NAME = "yuedong_knowledge_zh"
 
 
 class RagService:
     def __init__(self) -> None:
-        self.client = chromadb.PersistentClient(path=str(settings.chroma_path))
         self.embedding = FastEmbedEmbeddingFunction()
-        self.collection = self._get_collection()
 
-    def _get_collection(self):
-        return self.client.get_or_create_collection(
-            name=COLLECTION_NAME,
-            embedding_function=self.embedding,
-            metadata={"hnsw:space": "cosine"},
-        )
+    async def ingest(self, force: bool = False) -> int:
+        async with SessionLocal() as session:
+            current = await session.scalar(select(func.count()).select_from(KnowledgeChunk))
+            if not force and current:
+                return int(current)
 
-    def ingest(self, force: bool = False) -> int:
-        if not force and self.collection.count() > 0:
-            return self.collection.count()
+            documents: list[str] = []
+            sources: list[str] = []
+            indexes: list[int] = []
+            for file in sorted(settings.knowledge_path.glob("*.md")):
+                for index, chunk in enumerate(self._chunks(file.read_text(encoding="utf-8").strip())):
+                    documents.append(chunk)
+                    sources.append(file.name)
+                    indexes.append(index)
 
-        files = sorted(settings.knowledge_path.glob("*.md"))
-        documents: list[str] = []
-        metadatas: list[dict[str, Any]] = []
-        ids: list[str] = []
+            if not documents:
+                logger.warning("knowledge dir has no markdown files: %s", settings.knowledge_path)
+                return 0
 
-        for file in files:
-            text = file.read_text(encoding="utf-8").strip()
-            chunks = self._chunks(text)
-            for index, chunk in enumerate(chunks):
-                documents.append(chunk)
-                metadatas.append({"source": file.name, "chunk": index})
-                ids.append(f"{file.stem}-{index}")
+            vectors = self.embedding(documents)
+            if force:
+                await session.execute(delete(KnowledgeChunk))
+            session.add_all([
+                KnowledgeChunk(
+                    source=source,
+                    chunk_index=index,
+                    content=document,
+                    embedding=vector,
+                )
+                for source, index, document, vector in zip(sources, indexes, documents, vectors)
+            ])
+            await session.commit()
+            logger.info("ingested %s knowledge chunks", len(documents))
+            return len(documents)
 
-        if not documents:
-            logger.warning("knowledge dir has no markdown files: %s", settings.knowledge_path)
-            return 0
-
-        if force and self.collection.count() > 0:
-            self.client.delete_collection(COLLECTION_NAME)
-            self.collection = self._get_collection()
-        self.collection.add(ids=ids, documents=documents, metadatas=metadatas)
-        logger.info("ingested %s knowledge chunks", len(documents))
-        return len(documents)
-
-    def search(self, query: str, top_k: int = 4) -> list[dict[str, Any]]:
-        if not query.strip() or self.collection.count() == 0:
+    async def search(self, query: str, top_k: int = 4) -> list[dict[str, Any]]:
+        if not query.strip():
             return []
-        result = self.collection.query(query_texts=[query], n_results=top_k)
-        documents = result.get("documents", [[]])[0]
-        metadatas = result.get("metadatas", [[]])[0]
-        distances = result.get("distances", [[]])[0]
-        items: list[dict[str, Any]] = []
-        for idx, document in enumerate(documents):
-            metadata = metadatas[idx] if idx < len(metadatas) else {}
-            distance = distances[idx] if idx < len(distances) else None
-            items.append({
-                "content": document,
-                "source": (metadata or {}).get("source", "unknown"),
-                "distance": distance,
-            })
-        return items
+
+        query_vector = self.embedding.embed_query([query])[0]
+        async with SessionLocal() as session:
+            await session.execute(text("SET LOCAL hnsw.ef_search = 40"))
+            await session.execute(text("SET LOCAL hnsw.iterative_scan = relaxed_order"))
+            await session.execute(text("SET LOCAL enable_sort = off"))
+
+            distance = KnowledgeChunk.embedding.cosine_distance(query_vector).label("distance")
+            stmt = (
+                select(KnowledgeChunk, distance)
+                .order_by(distance)
+                .limit(max(1, min(top_k, 20)))
+            )
+            rows = (await session.execute(stmt)).all()
+            return [
+                {
+                    "content": chunk.content,
+                    "source": chunk.source,
+                    "distance": float(distance_value),
+                }
+                for chunk, distance_value in rows
+            ]
 
     @staticmethod
     def _chunks(text: str, max_chars: int = 900) -> list[str]:

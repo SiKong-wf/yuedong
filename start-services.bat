@@ -1,6 +1,10 @@
 @echo off
 set BASE=C:\Users\86189\Desktop\yuedong
 
+rem Agent 使用 PostgreSQL + pgvector，容器需提前创建
+docker start yuedong-postgres >nul 2>&1
+timeout /t 4 /nobreak >nul
+
 start "yuedong-user" java -jar %BASE%\yuedong-user\target\yuedong-user-1.0.0.jar
 timeout /t 6 /nobreak >nul
 start "yuedong-sport" java -jar %BASE%\yuedong-sport\target\yuedong-sport-1.0.0.jar

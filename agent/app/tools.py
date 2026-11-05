@@ -80,7 +80,7 @@ async def search_products(
 
 
 async def search_knowledge(ctx: ToolContext, query: str, top_k: int = 4) -> Any:
-    return rag_service.search(query, top_k=top_k)
+    return await rag_service.search(query, top_k=top_k)
 
 
 async def execute_tool(name: str, arguments: dict[str, Any], ctx: ToolContext) -> str:
