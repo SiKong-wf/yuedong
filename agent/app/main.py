@@ -44,6 +44,7 @@ from .memory.repository import (
     ConversationBusy,
     ConversationNotFound,
     ConversationRepository,
+    LeaseLost,
     MessageRepository,
 )
 
@@ -338,6 +339,8 @@ async def chat_stream(
         raise HTTPException(status_code=409, detail="该会话正在生成回复，请稍后再试") from exc
     except DuplicateRequest as exc:
         raise HTTPException(status_code=409, detail="重复的消息请求") from exc
+    except LeaseLost as exc:
+        raise HTTPException(status_code=409, detail="会话生成租约已失效，请重试") from exc
 
     async def events() -> AsyncIterator[str]:
         """把 chat_events 产生的事件逐个编码为 SSE 帧。"""

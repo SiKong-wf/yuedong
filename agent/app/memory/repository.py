@@ -27,6 +27,10 @@ class ConversationBusy(Exception):
     """会话正在生成回答，拒绝并发请求。"""
 
 
+class LeaseLost(Exception):
+    """当前请求已不是会话生成租约的持有者。"""
+
+
 class ConversationRepository:
     """会话读写。"""
 
@@ -123,6 +127,7 @@ class ConversationRepository:
         conversation.updated_at = now
         conversation.status = "idle"
         conversation.generating_at = None
+        conversation.generation_token = None
         await session.commit()
 
     @staticmethod
@@ -130,15 +135,15 @@ class ConversationRepository:
             session: AsyncSession,
             user_id: int,
             conversation_id: str,
+            token: str,
     ) -> bool:
-        """抢会话生成锁，返回是否抢到。
+        """抢占会话生成租约，返回是否成功。
 
-        用一条带条件的 UPDATE 实现 compare-and-set，靠数据库行锁保证原子性；
-        status=generating 但 generating_at 已超过 generation_timeout_seconds 的视为
-        陈旧锁（进程崩溃未释放），允许抢占。
+        `status=generating` 但 `generating_at` 超过租约时间才允许接管；
+        生成期间由 heartbeat 持续续租，因此慢请求不会被误判为僵尸。
         """
         now = utcnow()
-        stale_before = now - timedelta(seconds=settings.generation_timeout_seconds)
+        stale_before = now - timedelta(seconds=settings.generation_lease_seconds)
         stmt = (
             update(Conversation)
             .where(
@@ -153,7 +158,12 @@ class ConversationRepository:
                     ),
                 ),
             )
-            .values(status="generating", generating_at=now, updated_at=now)
+            .values(
+                status="generating",
+                generating_at=now,
+                generation_token=token,
+                updated_at=now,
+            )
         )
         result = await session.execute(stmt)
         await session.commit()
@@ -161,22 +171,53 @@ class ConversationRepository:
         return result.rowcount == 1
 
     @staticmethod
-    async def release_generation(
+    async def renew_generation(
             session: AsyncSession,
             user_id: int,
             conversation_id: str,
-    ) -> None:
-        """释放生成锁，幂等（未持锁时也无副作用）。"""
+            token: str,
+    ) -> bool:
+        """心跳续租；token 不匹配说明租约已被接管。"""
         stmt = (
             update(Conversation)
             .where(
                 Conversation.id == conversation_id,
                 Conversation.user_id == user_id,
+                Conversation.status == "generating",
+                Conversation.generation_token == token,
             )
-            .values(status="idle", generating_at=None, updated_at=utcnow())
+            .values(generating_at=utcnow(), updated_at=utcnow())
         )
-        await session.execute(stmt)
+        result = await session.execute(stmt)
         await session.commit()
+        return result.rowcount == 1
+
+    @staticmethod
+    async def release_generation(
+            session: AsyncSession,
+            user_id: int,
+            conversation_id: str,
+            token: str,
+    ) -> bool:
+        """只释放自己持有的租约；旧持有者不能清掉新持有者的锁。"""
+        stmt = (
+            update(Conversation)
+            .where(
+                Conversation.id == conversation_id,
+                Conversation.user_id == user_id,
+                Conversation.status == "generating",
+                Conversation.generation_token == token,
+            )
+            .values(
+                status="idle",
+                generating_at=None,
+                generation_token=None,
+                updated_at=utcnow(),
+            )
+        )
+        result = await session.execute(stmt)
+        await session.commit()
+        return result.rowcount == 1
 
 
 class MessageRepository:
@@ -192,12 +233,27 @@ class MessageRepository:
             steps: list[dict[str, Any]] | None = None,
             model: str | None = None,
             client_message_id: str | None = None,
+            lease_token: str | None = None,
     ) -> Message:
         """追加一条消息并同步会话计数/最后活跃时间。
 
         带 client_message_id 时先查重，命中直接返回已有消息（幂等）；首条用户消息会
-        自动生成会话标题。
+        自动生成会话标题。带 lease_token 时先校验租约，旧持有者不能再写入。
         """
+        if lease_token:
+            fresh = await session.scalar(
+                select(Conversation).where(
+                    Conversation.id == conversation.id,
+                    Conversation.user_id == conversation.user_id,
+                    Conversation.status == "generating",
+                    Conversation.generation_token == lease_token,
+                    Conversation.deleted_at.is_(None),
+                )
+            )
+            if fresh is None:
+                raise LeaseLost(conversation.id)
+            conversation = fresh
+
         if client_message_id:
             existing = await session.scalar(
                 select(Message).where(

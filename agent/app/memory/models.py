@@ -56,6 +56,7 @@ class Conversation(Base):
     # idle / generating；generating 时 generating_at 记录加锁时间用于判断陈旧锁
     status: Mapped[str] = mapped_column(String(16), nullable=False, default="idle")
     generating_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    generation_token: Mapped[str | None] = mapped_column(String(32))
     message_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     last_message_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(

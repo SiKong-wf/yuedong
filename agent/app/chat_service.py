@@ -11,6 +11,7 @@ memory.job_repository、db.SessionLocal。
 
 import asyncio
 import logging
+import uuid
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from typing import Any
@@ -20,11 +21,12 @@ from .config import settings
 from .db import SessionLocal
 from .memory.context import build_context
 from .memory.job_repository import JobRepository
-from .memory.models import Conversation, Message
+from .memory.models import Conversation, Message, utcnow
 from .memory.repository import (
     ConversationBusy,
     ConversationNotFound,
     ConversationRepository,
+    LeaseLost,
     MessageRepository,
 )
 
@@ -35,6 +37,7 @@ class DuplicateRequest(Exception):
     """同一会话内 client_message_id 重复，通常来自前端重试。"""
 
     def __init__(self, message_id: int) -> None:
+        """记录已存在的消息 id，便于调用方定位重复请求。"""
         super().__init__("重复的消息请求")
         self.message_id = message_id
 
@@ -46,6 +49,8 @@ class PreparedChat:
     conversation: Conversation
     user_message: Message
     history: list[dict[str, Any]]
+    lease_token: str
+    lease_lost: bool = False
 
 
 async def prepare_chat(
@@ -89,14 +94,19 @@ async def prepare_chat(
             if existing is not None:
                 raise DuplicateRequest(existing.id)
 
-        # 条件更新抢锁，同一会话同时只允许一个生成任务
+        # 条件更新抢租约；token 标识本次生成，后续写入/释放都必须匹配
+        lease_token = uuid.uuid4().hex
         acquired = await ConversationRepository.acquire_generation(
             session,
             user_id,
             conversation.id,
+            lease_token,
         )
         if not acquired:
             raise ConversationBusy(conversation.id)
+        conversation.status = "generating"
+        conversation.generation_token = lease_token
+        conversation.generating_at = utcnow()
 
         try:
             history = await build_context(
@@ -111,16 +121,23 @@ async def prepare_chat(
                 role="user",
                 content=message,
                 client_message_id=client_message_id,
+                lease_token=lease_token,
             )
         except Exception:
-            # 上下文构建或落库失败要把锁还回去，否则会话会一直被判定为生成中
-            await ConversationRepository.release_generation(session, user_id, conversation.id)
+            # 上下文构建或落库失败要把租约还回去，否则会话会一直被判定为生成中
+            await ConversationRepository.release_generation(
+                session,
+                user_id,
+                conversation.id,
+                lease_token,
+            )
             raise
 
         return PreparedChat(
             conversation=conversation,
             user_message=user_message,
             history=history,
+            lease_token=lease_token,
         )
 
 
@@ -133,6 +150,7 @@ async def chat_events(prepared: PreparedChat, token: str) -> AsyncIterator[dict[
     conversation = prepared.conversation
     # 累积增量文本：流被取消或报错时用它落库半截回答
     partial = ""
+    heartbeat = asyncio.create_task(_heartbeat(prepared))
 
     try:
         async for event in stream_agent(
@@ -140,6 +158,8 @@ async def chat_events(prepared: PreparedChat, token: str) -> AsyncIterator[dict[
                 token,
                 history=prepared.history,
         ):
+            if prepared.lease_lost:
+                raise LeaseLost(conversation.id)
             name = event["event"]
             if name == "start":
                 event["data"].update({
@@ -158,6 +178,8 @@ async def chat_events(prepared: PreparedChat, token: str) -> AsyncIterator[dict[
                     steps=data.get("steps"),
                     status="completed",
                 )
+                if assistant is None:
+                    raise LeaseLost(conversation.id)
                 data.update({
                     "conversation_id": conversation.id,
                     "user_message_id": prepared.user_message.id,
@@ -171,29 +193,44 @@ async def chat_events(prepared: PreparedChat, token: str) -> AsyncIterator[dict[
             yield event
     except asyncio.CancelledError:
         # 前端断开会取消任务：把已生成内容按 aborted 状态保存，便于续聊
-        await _save_assistant(
-            prepared,
-            partial or "（本次回答被中断）",
-            steps=None,
-            status="aborted",
-        )
+        try:
+            await _save_assistant(
+                prepared,
+                partial or "（本次回答被中断）",
+                steps=None,
+                status="aborted",
+            )
+        except LeaseLost:
+            logger.warning("租约已丢失，放弃保存中断回答 conversation=%s", conversation.id)
         raise
+    except LeaseLost:
+        logger.warning("生成租约已失效 conversation=%s", conversation.id)
+        yield {"event": "error", "data": {"message": "该会话已由新的请求接管，请重试"}}
     except Exception as exc:
         logger.exception("Agent 流式调用失败")
-        await _save_assistant(
-            prepared,
-            partial or "（本次回答失败）",
-            steps=None,
-            status="error",
-        )
+        try:
+            await _save_assistant(
+                prepared,
+                partial or "（本次回答失败）",
+                steps=None,
+                status="error",
+            )
+        except LeaseLost:
+            logger.warning("租约已丢失，放弃保存失败回答 conversation=%s", conversation.id)
         yield {"event": "error", "data": {"message": f"Agent 调用失败：{exc}"}}
     finally:
-        # 用独立 session 释放锁，避免沿用已被回滚的事务
+        heartbeat.cancel()
+        try:
+            await heartbeat
+        except asyncio.CancelledError:
+            pass
+        # 只释放自己持有的租约，旧请求不能清掉新请求的锁
         async with SessionLocal() as session:
             await ConversationRepository.release_generation(
                 session,
                 conversation.user_id,
                 conversation.id,
+                prepared.lease_token,
             )
 
 
@@ -220,6 +257,29 @@ async def run_chat(
     return result
 
 
+async def _heartbeat(prepared: PreparedChat) -> None:
+    """生成期间定期续租；续租失败说明租约已被接管，停止后续写入。"""
+    interval = max(1, settings.generation_heartbeat_seconds)
+    while True:
+        await asyncio.sleep(interval)
+        try:
+            async with SessionLocal() as session:
+                ok = await ConversationRepository.renew_generation(
+                    session,
+                    prepared.conversation.user_id,
+                    prepared.conversation.id,
+                    prepared.lease_token,
+                )
+            if not ok:
+                prepared.lease_lost = True
+                logger.warning("租约续期失败 conversation=%s", prepared.conversation.id)
+                return
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("租约心跳失败 conversation=%s", prepared.conversation.id)
+
+
 async def _save_assistant(
         prepared: PreparedChat,
         content: str,
@@ -243,6 +303,7 @@ async def _save_assistant(
             status=status,
             steps=steps,
             model=settings.deepseek_model,
+            lease_token=prepared.lease_token,
         )
 
 

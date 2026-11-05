@@ -50,7 +50,8 @@ class Settings(BaseSettings):
     chat_recent_messages: int = 12
     chat_max_context_chars: int = 12000
     # 生成锁超过该时长视为陈旧，允许下一个请求抢占
-    generation_timeout_seconds: int = 120
+    generation_lease_seconds: int = 90
+    generation_heartbeat_seconds: int = 30
 
     summary_every_messages: int = 8
     # 长期记忆召回：语义距离上限 + 置信度下限，双阈值过滤低质量召回
