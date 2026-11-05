@@ -2,9 +2,13 @@ import asyncio
 import logging
 from typing import Any
 
+from ..config import settings
 from ..db import SessionLocal
+from .archive_service import archive_conversation
+from .consolidation import consolidate_all_users
 from .extractor import extract_memories
 from .job_repository import JobRepository
+from .maintenance import run_maintenance
 from .summarizer import summarize_conversation
 
 logger = logging.getLogger(__name__)
@@ -25,6 +29,14 @@ async def process_job(job: Any) -> None:
                 job.user_id,
                 int(message_id),
             )
+        elif job.type == "memory_maintenance":
+            await run_maintenance(session)
+        elif job.type == "memory_consolidate":
+            await consolidate_all_users(session)
+        elif job.type == "archive_conversation":
+            if not job.conversation_id:
+                raise ValueError("archive_conversation 缺少 conversation_id")
+            await archive_conversation(session, job.conversation_id, job.user_id)
         else:
             raise ValueError(f"未知任务类型：{job.type}")
 
@@ -51,6 +63,18 @@ async def worker_loop() -> None:
                 else:
                     async with SessionLocal() as session:
                         await JobRepository.complete(session, job.id)
+            async with SessionLocal() as session:
+                await JobRepository.ensure_periodic(
+                    session,
+                    "memory_maintenance",
+                    settings.memory_maintenance_interval_seconds,
+                )
+                await JobRepository.ensure_periodic(
+                    session,
+                    "memory_consolidate",
+                    settings.memory_consolidate_interval_seconds,
+                )
+                await session.commit()
         except asyncio.CancelledError:
             raise
         except Exception:

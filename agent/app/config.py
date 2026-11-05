@@ -1,3 +1,11 @@
+"""集中配置：用 pydantic-settings 从 agent/.env 读取，字段名即环境变量名（大写）。
+
+在架构中的角色：所有模块的唯一配置来源，包括 LLM 接入、MCP 地址、PostgreSQL 连接、
+上下文预算、长期记忆阈值和归档策略。默认值面向本地开发，生产通过环境变量覆盖。
+
+被谁调用：几乎全部 agent 模块（settings 单例由 import 时创建）。
+"""
+
 from pathlib import Path
 from urllib.parse import quote_plus
 
@@ -7,6 +15,8 @@ BASE_DIR = Path(__file__).resolve().parents[1]
 
 
 class Settings(BaseSettings):
+    """应用配置；extra="ignore" 允许 .env 里存在其它服务的变量。"""
+
     model_config = SettingsConfigDict(
         env_file=BASE_DIR / ".env",
         env_file_encoding="utf-8",
@@ -16,6 +26,7 @@ class Settings(BaseSettings):
     deepseek_api_key: str = ""
     deepseek_base_url: str = "https://api.deepseek.com"
     deepseek_model: str = "deepseek-flash"
+    # 业务后端网关地址，MCP 工具通过它访问积分/排名/商品等接口
     gateway_base_url: str = "http://127.0.0.1:8080"
     knowledge_dir: str = "knowledge"
     model_dir: str = "data/models"
@@ -25,6 +36,7 @@ class Settings(BaseSettings):
     mcp_host: str = "127.0.0.1"
     mcp_port: int = 8091
     mcp_url: str = "http://127.0.0.1:8091/mcp"
+    # 单次回答允许的最大 LLM/工具往返轮数，防止工具循环失控
     agent_max_steps: int = 5
     request_timeout: float = 30.0
 
@@ -34,27 +46,58 @@ class Settings(BaseSettings):
     postgres_password: str = ""
     postgres_database: str = "yuedong_agent"
 
+    # L1 上下文预算：最近消息条数与总字符上限，超出后从最旧的消息开始丢弃
     chat_recent_messages: int = 12
     chat_max_context_chars: int = 12000
+    # 生成锁超过该时长视为陈旧，允许下一个请求抢占
     generation_timeout_seconds: int = 120
 
     summary_every_messages: int = 8
+    # 长期记忆召回：语义距离上限 + 置信度下限，双阈值过滤低质量召回
     memory_top_k: int = 5
     memory_max_distance: float = 0.65
     memory_min_confidence: float = 0.60
+    # 相似度超过该阈值才认为是同一事实，可合并
+    memory_consolidate_threshold: float = 0.94
+    # 衰减：90 天未访问开始降权，30 天为一个衰减周期，置信度不低于 0.30
+    memory_decay_after_days: int = 90
+    memory_decay_interval_days: int = 30
+    memory_min_confidence_floor: float = 0.30
+    memory_maintenance_interval_seconds: int = 3600
+    memory_consolidate_interval_seconds: int = 21600
+
+    archive_backend: str = "local"
+    archive_dir: str = "data/archive"
+    # 归档文件保留天数，以及会话空闲多久后自动归档
+    archive_retention_days: int = 365
+    archive_idle_days: int = 7
+    s3_endpoint: str = ""
+    s3_bucket: str = ""
+    s3_region: str = ""
+    s3_access_key: str = ""
+    s3_secret_key: str = ""
 
     @property
     def knowledge_path(self) -> Path:
+        """知识库目录绝对路径（相对路径基于 agent/ 根目录）。"""
         path = Path(self.knowledge_dir)
         return path if path.is_absolute() else BASE_DIR / path
 
     @property
     def model_path(self) -> Path:
+        """向量模型缓存目录绝对路径。"""
         path = Path(self.model_dir)
         return path if path.is_absolute() else BASE_DIR / path
 
     @property
+    def archive_path(self) -> Path:
+        """本地归档根目录绝对路径。"""
+        path = Path(self.archive_dir)
+        return path if path.is_absolute() else BASE_DIR / path
+
+    @property
     def database_url(self) -> str:
+        """拼接 asyncpg 连接串；密码做 URL 转义以兼容特殊字符。"""
         password = quote_plus(self.postgres_password)
         return (
             f"postgresql+asyncpg://{self.postgres_user}:{password}"

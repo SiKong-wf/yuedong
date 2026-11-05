@@ -248,6 +248,25 @@ uv run python eval/run_eval.py
 - `agent_memory_decision` 记录每次保存/跳过/删除决策，便于审计
 - 前端“记忆”抽屉支持查看和删除长期记忆
 
+### P2 维护与归档
+
+- 记忆抽取支持 `ttl_days`，到期由维护任务标记为 `expired`
+- 检索记录 `access_count / last_accessed_at`，按语义 + 新鲜度 + 频率 + 置信度重排
+- 长期未访问记忆每月衰减 10% 置信度，最低保留 0.30
+- 同类型、key 有共同词且余弦相似度 ≥ 0.94 的记忆自动合并，旧值标记 `superseded`
+- 会话归档为 JSONL.gz + manifest，带 SHA-256 校验和
+- 归档后端支持 `local` 和 `s3`（S3/MinIO/OSS 兼容）
+- 删除会话自动投递归档任务；空闲 7 天的会话也会被归档
+- 归档默认保留 365 天，过期由维护任务删除对象并标记 `deleted`
+- 周期任务：记忆维护每小时、记忆合并每 6 小时
+
+归档接口：
+
+- `POST /agent/conversations/{id}/archive`：手动触发归档
+- `GET /agent/conversations/{id}/archive`：查看归档元数据
+
+本地归档目录：`agent/data/archive`。S3 配置见 `.env.example` 的 `ARCHIVE_BACKEND / S3_*`。
+
 Agent 首期只读工具（全部由 MCP Server 提供）：
 
 - 今日积分
@@ -302,6 +321,10 @@ RAG 使用 `BAAI/bge-small-zh-v1.5` 中文向量模型（fastembed ONNX，无需
 - [x] P1 结构化会话摘要与上下文压缩
 - [x] P1 agent_job 异步任务 Worker（SKIP LOCKED + 重试）
 - [x] P1 前端记忆抽屉与删除
+- [x] P2 记忆 TTL、访问统计与检索降权
+- [x] P2 置信度衰减与相似记忆合并
+- [x] P2 JSONL.gz 对象存储归档、校验和与过期清理
+- [x] P2 周期维护任务与手动/删除归档
 - [x] Agent 会话库 Alembic 迁移
 - [x] Agent 工具选择评测 6/6
 
@@ -319,6 +342,8 @@ RAG 使用 `BAAI/bge-small-zh-v1.5` 中文向量模型（fastembed ONNX，无需
 - 记忆抽取异步执行，失败不阻塞聊天；用户可查看/删除长期记忆
 - 记忆按 `user_id` 隔离，向量检索强制过滤用户
 - 敏感记忆目前未做字段级加密，生产环境需补充
+- 归档上线前需配置对象存储私有桶与生命周期规则；本地归档已实测，S3 适配器需按实际 OSS/MinIO 配置联调
+- 记忆合并只做同类型、key 有共同词的保守合并，避免把“晨跑/夜跑”误合并
 
 ## Gitee
 

@@ -28,6 +28,7 @@
             </div>
             <div class="conv-actions">
               <el-button link size="small" @click.stop="renameConversation(conv)">改名</el-button>
+              <el-button link size="small" @click.stop="archiveConversation(conv)">归档</el-button>
               <el-button link type="danger" size="small" @click.stop="removeConversation(conv)">删除</el-button>
             </div>
           </div>
@@ -102,6 +103,8 @@
           <div class="memory-value">{{ item.value }}</div>
           <div class="memory-meta">
             {{ formatTime(item.validFrom) }}
+            <span v-if="item.confidence"> · 置信度 {{ Math.round(item.confidence * 100) }}%</span>
+            <span v-if="item.expiresAt"> · 到期 {{ formatTime(item.expiresAt) }}</span>
             <span v-if="item.key"> · {{ item.key }}</span>
           </div>
         </div>
@@ -296,6 +299,16 @@ async function renameConversation(conv) {
     await loadConversations()
   } catch (e) {
     if (e !== 'cancel' && e?.message) ElMessage.error(e.message)
+  }
+}
+
+async function archiveConversation(conv) {
+  try {
+    const response = await agentFetch(`/agent/conversations/${conv.id}/archive`, { method: 'POST' })
+    if (!response.ok) throw new Error('提交归档失败')
+    ElMessage.success('已提交归档，后台会异步写入对象存储')
+  } catch (e) {
+    ElMessage.error(e.message)
   }
 }
 

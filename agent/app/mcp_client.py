@@ -1,3 +1,12 @@
+"""MCP 客户端：以 Streamable HTTP 连接只读工具服务器，并把工具描述转成 OpenAI tools。
+
+在架构中的角色：Agent 进程与 MCP Server 进程之间的唯一通道。用户 token 只放在 MCP
+会话的 HTTP 请求头里，既不写入 LLM messages，也不会出现在工具描述中。
+
+被谁调用：app/agent.py 的 stream_agent。
+依赖：config.settings（mcp_url / request_timeout）、mcp SDK。
+"""
+
 import json
 import logging
 from contextlib import AsyncExitStack
@@ -14,7 +23,10 @@ logger = logging.getLogger(__name__)
 
 
 async def open_session(stack: AsyncExitStack, token: str) -> ClientSession:
-    """建立到 MCP Server 的会话，token 只放在 HTTP 请求头里。"""
+    """建立到 MCP Server 的会话，token 只放在 HTTP 请求头里。
+
+    HTTP 客户端和会话都挂到传入的 AsyncExitStack 上，由调用方统一关闭。
+    """
     http_client = create_mcp_http_client(
         headers={"Authorization": f"Bearer {token}"},
     )
@@ -43,6 +55,7 @@ async def list_openai_tools(session: ClientSession) -> list[dict[str, Any]]:
             "function": {
                 "name": tool.name,
                 "description": tool.description or tool.name,
+                # MCP 的 inputSchema 与 OpenAI parameters 结构一致，直接透传
                 "parameters": tool.input_schema or {"type": "object", "properties": {}},
             },
         })
@@ -50,6 +63,11 @@ async def list_openai_tools(session: ClientSession) -> list[dict[str, Any]]:
 
 
 async def call_tool(session: ClientSession, name: str, arguments: dict[str, Any]) -> str:
+    """调用 MCP 工具并把结果压平成字符串。
+
+    只拼接文本内容块；工具报错或返回空内容时统一包装成 {"error": ...} 的 JSON，
+    让模型能识别失败而不是把空结果当成“没有数据”。
+    """
     result = await session.call_tool(name, arguments)
     if not isinstance(result, CallToolResult):
         return json.dumps(

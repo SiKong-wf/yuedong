@@ -1,3 +1,17 @@
+"""ORM 模型定义：会话、消息、摘要、长期记忆、任务、决策审计、归档与知识库。
+
+在架构中的角色：定义 Agent 侧 PostgreSQL 表结构与 pgvector 索引，是 memory 包下所有
+repository 的数据契约，也是 Alembic 迁移的 target_metadata 来源。
+
+关键状态流转：
+- Conversation.status: idle -> generating -> idle（由生成锁控制）
+- Memory.status: active -> expired / deleted / superseded
+- AgentJob.status: pending -> running -> completed / failed（失败重排回 pending）
+- AgentArchive.status: ready -> deleted（过期清理）
+
+依赖：pgvector.sqlalchemy、SQLAlchemy 2.0 声明式映射。
+"""
+
 from datetime import datetime, timezone
 from typing import Any
 
@@ -17,23 +31,29 @@ from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 
 def utcnow() -> datetime:
+    """统一使用带时区的 UTC 时间，避免数据库时区歧义。"""
     return datetime.now(timezone.utc)
 
 
 class Base(DeclarativeBase):
-    pass
+    """SQLAlchemy 声明式基类，Alembic 通过 Base.metadata 生成迁移。"""
 
 
 class Conversation(Base):
+    """会话表：软删除 + 生成锁状态位。"""
+
     __tablename__ = "agent_conversation"
     __table_args__ = (
+        # 列表页按 user_id + 未删除 + 最近活跃排序，走这个复合索引
         Index("idx_conv_user_list", "user_id", "deleted_at", "last_message_at"),
+        # 找回超时的 generating 会话时按 status + generating_at 过滤
         Index("idx_conv_status", "status", "generating_at"),
     )
 
     id: Mapped[str] = mapped_column(String(32), primary_key=True)
     user_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
     title: Mapped[str] = mapped_column(String(100), nullable=False, default="新对话")
+    # idle / generating；generating 时 generating_at 记录加锁时间用于判断陈旧锁
     status: Mapped[str] = mapped_column(String(16), nullable=False, default="idle")
     generating_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     message_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
@@ -44,13 +64,18 @@ class Conversation(Base):
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=utcnow
     )
+    # 软删除标记：非空即视为已删除，所有查询都带 deleted_at IS NULL
     deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 class Message(Base):
+    """消息表：会话内 seq 递增，配合 client_message_id 做幂等。"""
+
     __tablename__ = "agent_message"
     __table_args__ = (
+        # 同一会话内 seq 唯一，并发写入时由数据库兜底
         UniqueConstraint("conversation_id", "seq", name="uk_conv_seq"),
+        # 同一会话内客户端消息 ID 唯一，杜绝重复提交
         UniqueConstraint("conversation_id", "client_message_id", name="uk_conv_client"),
         Index("idx_msg_conv_time", "conversation_id", "created_at"),
         Index("idx_msg_user_time", "user_id", "created_at"),
@@ -62,6 +87,7 @@ class Message(Base):
     seq: Mapped[int] = mapped_column(Integer, nullable=False)
     role: Mapped[str] = mapped_column(String(16), nullable=False)
     content: Mapped[str] = mapped_column(Text, nullable=False)
+    # completed / aborted / error，中断和失败的回答也保留
     status: Mapped[str] = mapped_column(String(16), nullable=False, default="completed")
     steps_json: Mapped[Any | None] = mapped_column(JSONB)
     model: Mapped[str | None] = mapped_column(String(64))
@@ -74,6 +100,8 @@ class Message(Base):
 
 
 class ConversationSummary(Base):
+    """会话摘要表：按 version 递增保存，covered_until_seq 标记摘要覆盖范围。"""
+
     __tablename__ = "agent_conversation_summary"
     __table_args__ = (
         UniqueConstraint("conversation_id", "version", name="uk_summary_version"),
@@ -84,6 +112,7 @@ class ConversationSummary(Base):
     conversation_id: Mapped[str] = mapped_column(String(32), nullable=False)
     user_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
     version: Mapped[int] = mapped_column(Integer, nullable=False)
+    # 摘要已覆盖到的消息 seq；后续上下文只取 seq 更大的消息
     covered_until_seq: Mapped[int] = mapped_column(Integer, nullable=False)
     summary_json: Mapped[Any] = mapped_column(JSONB, nullable=False)
     prompt_version: Mapped[str | None] = mapped_column(String(32))
@@ -93,10 +122,14 @@ class ConversationSummary(Base):
 
 
 class Memory(Base):
+    """长期记忆表：user_id + memory_key 唯一，向量列用于语义召回。"""
+
     __tablename__ = "agent_memory"
     __table_args__ = (
         UniqueConstraint("user_id", "memory_key", name="uk_memory_user_key"),
         Index("idx_memory_user_type", "user_id", "memory_type", "status"),
+        # HNSW：m=16 控制每个节点的邻居数（召回/内存折中），ef_construction=64
+        # 控制建索引时的候选队列长度；向量已按余弦距离使用，故用 vector_cosine_ops
         Index(
             "idx_memory_embedding_hnsw",
             "embedding",
@@ -112,7 +145,9 @@ class Memory(Base):
     memory_type: Mapped[str] = mapped_column(String(32), nullable=False)
     value: Mapped[str] = mapped_column(Text, nullable=False)
     confidence: Mapped[float] = mapped_column(Numeric(3, 2), nullable=False, default=0.80)
+    # 每次内容更新/置信度衰减都会 +1，历史版本写入 agent_memory_history
     version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    # active / expired / deleted / superseded
     status: Mapped[str] = mapped_column(String(16), nullable=False, default="active")
     source_conversation_id: Mapped[str | None] = mapped_column(String(32))
     source_message_id: Mapped[int | None] = mapped_column(BigInteger)
@@ -120,6 +155,10 @@ class Memory(Base):
         DateTime(timezone=True), nullable=False, default=utcnow
     )
     expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # 召回统计，用于新鲜度/频率加权，不影响语义距离
+    last_accessed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    access_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    # bge-small-zh 输出 512 维，维度必须与知识库向量一致
     embedding: Mapped[Any | None] = mapped_column(Vector(512))
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=utcnow
@@ -130,15 +169,20 @@ class Memory(Base):
 
 
 class AgentJob(Base):
+    """后台任务表：轮询 + 退避重试，支撑记忆抽取/摘要/维护/归档。"""
+
     __tablename__ = "agent_job"
     __table_args__ = (
+        # worker 只按 status + next_retry_at 取待执行任务
         Index("idx_job_poll", "status", "next_retry_at"),
     )
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    # summary / memory_extract / memory_maintenance / memory_consolidate / archive_conversation
     type: Mapped[str] = mapped_column(String(32), nullable=False)
     user_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
     conversation_id: Mapped[str | None] = mapped_column(String(32))
+    # pending / running / completed / failed
     status: Mapped[str] = mapped_column(String(16), nullable=False, default="pending")
     attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     next_retry_at: Mapped[datetime] = mapped_column(
@@ -155,6 +199,8 @@ class AgentJob(Base):
 
 
 class MemoryDecision(Base):
+    """记忆抽取审计表：保存模型原始输出与校验结果，便于回溯为何写入/丢弃。"""
+
     __tablename__ = "agent_memory_decision"
     __table_args__ = (
         Index("idx_decision_user_time", "user_id", "created_at"),
@@ -175,6 +221,7 @@ class MemoryDecision(Base):
     value: Mapped[str | None] = mapped_column(Text)
     confidence: Mapped[float | None] = mapped_column(Numeric(3, 2))
     sensitivity: Mapped[str | None] = mapped_column(String(16))
+    # applied / skipped / invalid_key / dynamic_data / low_confidence 等
     validation_result: Mapped[str | None] = mapped_column(String(32))
     applied_memory_id: Mapped[int | None] = mapped_column(BigInteger)
     created_at: Mapped[datetime] = mapped_column(
@@ -182,7 +229,45 @@ class MemoryDecision(Base):
     )
 
 
+class AgentArchive(Base):
+    """会话归档清单表：每次快照一行，记录对象 key、校验和与保留期。"""
+
+    __tablename__ = "agent_archive"
+    __table_args__ = (
+        UniqueConstraint("conversation_id", "snapshot_version", name="uk_archive_snapshot"),
+        Index("idx_archive_user_time", "user_id", "archived_at"),
+        # 过期清理按 status + expires_at 扫描
+        Index("idx_archive_expire", "status", "expires_at"),
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    conversation_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    user_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    snapshot_version: Mapped[int] = mapped_column(Integer, nullable=False)
+    object_key: Mapped[str] = mapped_column(String(512), nullable=False)
+    manifest_key: Mapped[str | None] = mapped_column(String(512))
+    format: Mapped[str] = mapped_column(String(16), nullable=False, default="jsonl.gz")
+    schema_version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    message_from_seq: Mapped[int | None] = mapped_column(Integer)
+    message_to_seq: Mapped[int | None] = mapped_column(Integer)
+    message_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    size_bytes: Mapped[int | None] = mapped_column(BigInteger)
+    checksum_sha256: Mapped[str | None] = mapped_column(String(64))
+    # ready / deleted
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="ready")
+    archived_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    error_message: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+
+
 class KnowledgeChunk(Base):
+    """知识库切块表：source + chunk_index 唯一，向量索引参数与记忆表一致。"""
+
     __tablename__ = "knowledge_chunk"
     __table_args__ = (
         UniqueConstraint("source", "chunk_index", name="uk_knowledge_source_chunk"),
@@ -206,6 +291,8 @@ class KnowledgeChunk(Base):
 
 
 class MemoryHistory(Base):
+    """记忆历史版本表：每次更新/衰减前把旧值快照下来，支持追溯与回滚。"""
+
     __tablename__ = "agent_memory_history"
     __table_args__ = (
         UniqueConstraint("memory_id", "version", name="uk_memory_version"),

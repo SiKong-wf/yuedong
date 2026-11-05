@@ -33,6 +33,30 @@ class JobRepository:
         return job
 
     @staticmethod
+    async def ensure_periodic(
+            session: AsyncSession,
+            job_type: str,
+            interval_seconds: int,
+    ) -> AgentJob | None:
+        active = await session.scalar(
+            select(AgentJob).where(
+                AgentJob.type == job_type,
+                AgentJob.status.in_(("pending", "running")),
+            ).limit(1)
+        )
+        if active is not None:
+            return None
+        latest = await session.scalar(
+            select(AgentJob)
+            .where(AgentJob.type == job_type)
+            .order_by(AgentJob.created_at.desc())
+            .limit(1)
+        )
+        if latest is not None and latest.created_at > utcnow() - timedelta(seconds=interval_seconds):
+            return None
+        return await JobRepository.enqueue(session, job_type, 0, None, {})
+
+    @staticmethod
     async def claim(session: AsyncSession, limit: int = 5) -> list[AgentJob]:
         now = utcnow()
         stmt = (

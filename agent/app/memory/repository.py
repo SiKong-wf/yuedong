@@ -1,3 +1,13 @@
+"""会话与消息仓储：软删除、生成锁、seq 递增和幂等写入都在这里落地。
+
+在架构中的角色：chat_service 与 API 层的数据访问出口，所有查询都强制带 user_id，
+把越权访问挡在 SQL 条件里而不是依赖调用方自觉。
+
+被谁调用：app/main.py（列表/详情/重命名/删除）、chat_service（准备与落库）、
+memory/context.py（取最近消息）。
+依赖：models.Conversation / models.Message。
+"""
+
 import uuid
 from datetime import timedelta
 from typing import Any
@@ -10,20 +20,23 @@ from .models import Conversation, Message, utcnow
 
 
 class ConversationNotFound(Exception):
-    pass
+    """会话不存在、已软删除或不属于当前用户。"""
 
 
 class ConversationBusy(Exception):
-    pass
+    """会话正在生成回答，拒绝并发请求。"""
 
 
 class ConversationRepository:
+    """会话读写。"""
+
     @staticmethod
     async def create(
             session: AsyncSession,
             user_id: int,
             title: str = "新对话",
     ) -> Conversation:
+        """创建会话，id 用 32 位 uuid hex（无横线），标题截断到 100 字。"""
         now = utcnow()
         conversation = Conversation(
             id=uuid.uuid4().hex,
@@ -46,6 +59,7 @@ class ConversationRepository:
             user_id: int,
             conversation_id: str,
     ) -> Conversation | None:
+        """按 id + user_id 取未删除的会话，用于归属校验。"""
         stmt = select(Conversation).where(
             Conversation.id == conversation_id,
             Conversation.user_id == user_id,
@@ -59,6 +73,7 @@ class ConversationRepository:
             user_id: int,
             limit: int = 50,
     ) -> list[Conversation]:
+        """列出未删除会话，最近有消息的排前面。"""
         stmt = (
             select(Conversation)
             .where(
@@ -80,6 +95,7 @@ class ConversationRepository:
             conversation_id: str,
             title: str,
     ) -> Conversation:
+        """修改标题；空标题回退为“新对话”。异常：ConversationNotFound。"""
         conversation = await ConversationRepository.get(session, user_id, conversation_id)
         if conversation is None:
             raise ConversationNotFound(conversation_id)
@@ -95,6 +111,10 @@ class ConversationRepository:
             user_id: int,
             conversation_id: str,
     ) -> None:
+        """软删除：只写 deleted_at，同时释放生成锁，消息数据保留供归档。
+
+        异常：ConversationNotFound。
+        """
         conversation = await ConversationRepository.get(session, user_id, conversation_id)
         if conversation is None:
             raise ConversationNotFound(conversation_id)
@@ -111,6 +131,12 @@ class ConversationRepository:
             user_id: int,
             conversation_id: str,
     ) -> bool:
+        """抢会话生成锁，返回是否抢到。
+
+        用一条带条件的 UPDATE 实现 compare-and-set，靠数据库行锁保证原子性；
+        status=generating 但 generating_at 已超过 generation_timeout_seconds 的视为
+        陈旧锁（进程崩溃未释放），允许抢占。
+        """
         now = utcnow()
         stale_before = now - timedelta(seconds=settings.generation_timeout_seconds)
         stmt = (
@@ -131,6 +157,7 @@ class ConversationRepository:
         )
         result = await session.execute(stmt)
         await session.commit()
+        # rowcount==0 说明条件不满足（别人持有锁或会话不存在）
         return result.rowcount == 1
 
     @staticmethod
@@ -139,6 +166,7 @@ class ConversationRepository:
             user_id: int,
             conversation_id: str,
     ) -> None:
+        """释放生成锁，幂等（未持锁时也无副作用）。"""
         stmt = (
             update(Conversation)
             .where(
@@ -152,6 +180,8 @@ class ConversationRepository:
 
 
 class MessageRepository:
+    """消息读写；seq 由 conversation.message_count 递增分配。"""
+
     @staticmethod
     async def append(
             session: AsyncSession,
@@ -163,6 +193,11 @@ class MessageRepository:
             model: str | None = None,
             client_message_id: str | None = None,
     ) -> Message:
+        """追加一条消息并同步会话计数/最后活跃时间。
+
+        带 client_message_id 时先查重，命中直接返回已有消息（幂等）；首条用户消息会
+        自动生成会话标题。
+        """
         if client_message_id:
             existing = await session.scalar(
                 select(Message).where(
@@ -203,6 +238,7 @@ class MessageRepository:
             conversation_id: str,
             client_message_id: str,
     ) -> Message | None:
+        """按幂等键查已存在的消息，用于识别重复提交。"""
         return await session.scalar(
             select(Message).where(
                 Message.conversation_id == conversation_id,
@@ -217,6 +253,7 @@ class MessageRepository:
             conversation_id: str,
             limit: int = 12,
     ) -> list[Message]:
+        """取最近 limit 条消息，结果按 seq 升序返回（便于直接喂给模型）。"""
         stmt = (
             select(Message)
             .where(
@@ -238,6 +275,7 @@ class MessageRepository:
             seq: int,
             limit: int = 30,
     ) -> list[Message]:
+        """取 seq 之后的消息（摘要覆盖范围之外的增量），只含 user/assistant。"""
         stmt = (
             select(Message)
             .where(
@@ -259,6 +297,7 @@ class MessageRepository:
             before_seq: int | None = None,
             limit: int = 50,
     ) -> list[Message]:
+        """按 seq 向历史方向翻页，返回结果仍按 seq 升序。"""
         stmt = select(Message).where(
             Message.conversation_id == conversation_id,
             Message.user_id == user_id,
@@ -272,6 +311,7 @@ class MessageRepository:
 
 
 def _title_from(content: str, limit: int = 30) -> str:
+    """从消息内容压缩出标题（合并空白后截断）。"""
     text = " ".join(content.strip().split())
     if not text:
         return "新对话"

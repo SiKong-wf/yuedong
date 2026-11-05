@@ -1,3 +1,12 @@
+"""文本向量化：基于 fastembed(ONNX) 的 bge-small-zh 中文模型。
+
+在架构中的角色：为知识库切块（RAG）和长期记忆提供 512 维向量，是 pgvector 检索的
+输入端。query 侧加 bge 检索指令，文档侧不加，两侧必须使用同一模型。
+
+被谁调用：app/rag.py、app/memory/context.py、app/memory/extractor.py、脚本与冒烟测试。
+依赖：config.settings（embedding_model / model_path / hf_endpoint）。
+"""
+
 import logging
 import os
 import threading
@@ -23,6 +32,7 @@ class FastEmbedEmbeddingFunction:
 
     @property
     def model(self) -> TextEmbedding:
+        """懒加载模型：首次使用时才下载/加载，双检锁保证只初始化一次。"""
         if self._model is None:
             with self._lock:
                 if self._model is None:
@@ -36,15 +46,19 @@ class FastEmbedEmbeddingFunction:
         return self._model
 
     def __call__(self, input: list[str]) -> list[list[float]]:
+        """向量化文档文本（不加检索指令）。"""
         return [vector.tolist() for vector in self.model.embed(list(input))]
 
     def embed_query(self, input: list[str]) -> list[list[float]]:
+        """向量化查询文本，自动拼接 bge 检索指令以提升召回。"""
         queries = [f"{QUERY_INSTRUCTION}{text}" for text in input]
         return [vector.tolist() for vector in self.model.embed(queries)]
 
     @staticmethod
     def name() -> str:
+        """模型标识，用于 LangChain 风格接口的兼容。"""
         return "fastembed-bge-small-zh"
 
     def get_config(self) -> dict[str, Any]:
+        """返回模型配置，便于记录/复现。"""
         return {"model_name": self.model_name}
