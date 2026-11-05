@@ -38,6 +38,11 @@ class Settings(BaseSettings):
     chat_max_context_chars: int = 12000
     generation_timeout_seconds: int = 120
 
+    summary_every_messages: int = 8
+    memory_top_k: int = 5
+    memory_max_distance: float = 0.65
+    memory_min_confidence: float = 0.60
+
     @property
     def knowledge_path(self) -> Path:
         path = Path(self.knowledge_dir)

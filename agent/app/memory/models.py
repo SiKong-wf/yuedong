@@ -129,6 +129,59 @@ class Memory(Base):
     )
 
 
+class AgentJob(Base):
+    __tablename__ = "agent_job"
+    __table_args__ = (
+        Index("idx_job_poll", "status", "next_retry_at"),
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    type: Mapped[str] = mapped_column(String(32), nullable=False)
+    user_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    conversation_id: Mapped[str | None] = mapped_column(String(32))
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="pending")
+    attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    next_retry_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+    payload_json: Mapped[Any | None] = mapped_column(JSONB)
+    last_error: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+
+
+class MemoryDecision(Base):
+    __tablename__ = "agent_memory_decision"
+    __table_args__ = (
+        Index("idx_decision_user_time", "user_id", "created_at"),
+        Index("idx_decision_conversation", "conversation_id", "created_at"),
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    conversation_id: Mapped[str | None] = mapped_column(String(32))
+    message_id: Mapped[int | None] = mapped_column(BigInteger)
+    user_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    model: Mapped[str | None] = mapped_column(String(64))
+    prompt_version: Mapped[str | None] = mapped_column(String(32))
+    raw_json: Mapped[Any | None] = mapped_column(JSONB)
+    action: Mapped[str | None] = mapped_column(String(16))
+    scope: Mapped[str | None] = mapped_column(String(16))
+    memory_type: Mapped[str | None] = mapped_column(String(32))
+    memory_key: Mapped[str | None] = mapped_column(String(64))
+    value: Mapped[str | None] = mapped_column(Text)
+    confidence: Mapped[float | None] = mapped_column(Numeric(3, 2))
+    sensitivity: Mapped[str | None] = mapped_column(String(16))
+    validation_result: Mapped[str | None] = mapped_column(String(32))
+    applied_memory_id: Mapped[int | None] = mapped_column(BigInteger)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+
+
 class KnowledgeChunk(Base):
     __tablename__ = "knowledge_chunk"
     __table_args__ = (

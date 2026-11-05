@@ -5,7 +5,10 @@
         <h2 class="page-title">AI 运动教练</h2>
         <div style="color: #64748b">可以查积分、排名、运动记录，也可以问训练和规则</div>
       </div>
-      <el-tag type="success" effect="plain">只读 Agent</el-tag>
+      <div class="toolbar-actions">
+        <el-button plain size="small" @click="openMemories">记忆</el-button>
+        <el-tag type="success" effect="plain">只读 Agent</el-tag>
+      </div>
     </div>
 
     <div class="chat-layout">
@@ -82,6 +85,28 @@
         </div>
       </div>
     </div>
+
+    <el-drawer v-model="memoryDrawer" title="AI 记忆" size="380px">
+      <div v-loading="loadingMemories" class="memory-panel">
+        <div class="memory-hint">
+          这些是系统从历史对话中提炼的稳定信息，可能不完整；可以随时删除。
+        </div>
+        <div v-if="!loadingMemories && !memories.length" class="memory-empty">
+          还没有记住任何长期信息
+        </div>
+        <div v-for="item in memories" :key="item.id" class="memory-item">
+          <div class="memory-head">
+            <el-tag size="small" effect="plain">{{ memoryTypeLabel(item.type) }}</el-tag>
+            <el-button link type="danger" size="small" @click="removeMemory(item)">删除</el-button>
+          </div>
+          <div class="memory-value">{{ item.value }}</div>
+          <div class="memory-meta">
+            {{ formatTime(item.validFrom) }}
+            <span v-if="item.key"> · {{ item.key }}</span>
+          </div>
+        </div>
+      </div>
+    </el-drawer>
   </div>
 </template>
 
@@ -102,6 +127,9 @@ const loadingMessages = ref(false)
 const messages = ref([])
 const conversations = ref([])
 const activeId = ref(null)
+const memoryDrawer = ref(false)
+const memories = ref([])
+const loadingMemories = ref(false)
 const scrollRef = ref(null)
 let controller = null
 const suggestions = [
@@ -117,6 +145,47 @@ function renderMarkdown(text) {
 
 function pretty(step) {
   return JSON.stringify({ arguments: step.arguments, result: step.result }, null, 2)
+}
+
+function memoryTypeLabel(type) {
+  return {
+    preference: '偏好',
+    constraint: '限制',
+    goal: '目标',
+    profile: '画像'
+  }[type] || type || '记忆'
+}
+
+async function loadMemories() {
+  loadingMemories.value = true
+  try {
+    const response = await agentFetch('/agent/memories?limit=100')
+    if (!response.ok) throw new Error('加载记忆失败')
+    const body = await response.json()
+    memories.value = body.memories || []
+  } catch (e) {
+    ElMessage.error(e.message)
+  } finally {
+    loadingMemories.value = false
+  }
+}
+
+async function openMemories() {
+  memoryDrawer.value = true
+  await loadMemories()
+}
+
+async function removeMemory(item) {
+  try {
+    await ElMessageBox.confirm('删除后这条信息不会再被 AI 使用，确定吗？', '删除记忆', {
+      type: 'warning'
+    })
+    const response = await agentFetch(`/agent/memories/${item.id}`, { method: 'DELETE' })
+    if (!response.ok) throw new Error('删除记忆失败')
+    memories.value = memories.value.filter((memory) => memory.id !== item.id)
+  } catch (e) {
+    if (e !== 'cancel' && e?.message) ElMessage.error(e.message)
+  }
 }
 
 function formatTime(value) {
@@ -274,6 +343,7 @@ function handleEvent(raw, msg) {
     msg.finished = true
     if (data.conversation_id) activeId.value = data.conversation_id
     void loadConversations()
+    if (memoryDrawer.value) void loadMemories()
   } else if (eventName === 'error') {
     throw new Error(data.message || 'Agent 调用失败')
   }
@@ -371,6 +441,58 @@ onMounted(async () => {
 </script>
 
 <style scoped>
+.toolbar-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.memory-panel {
+  min-height: 120px;
+}
+
+.memory-hint {
+  color: #64748b;
+  font-size: 13px;
+  line-height: 1.6;
+  margin-bottom: 14px;
+}
+
+.memory-empty {
+  padding: 32px 0;
+  text-align: center;
+  color: #94a3b8;
+  font-size: 13px;
+}
+
+.memory-item {
+  padding: 12px;
+  margin-bottom: 10px;
+  border: 1px solid #e2e8f0;
+  border-radius: 10px;
+  background: #f8fafc;
+}
+
+.memory-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 6px;
+}
+
+.memory-value {
+  color: #1e293b;
+  font-size: 13px;
+  line-height: 1.6;
+  word-break: break-word;
+}
+
+.memory-meta {
+  margin-top: 6px;
+  color: #94a3b8;
+  font-size: 12px;
+}
+
 .chat-layout {
   display: flex;
   gap: 16px;

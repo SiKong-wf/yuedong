@@ -7,7 +7,8 @@ from typing import Any
 from .agent import stream_agent
 from .config import settings
 from .db import SessionLocal
-from .memory.context import build_history
+from .memory.context import build_context
+from .memory.job_repository import JobRepository
 from .memory.models import Conversation, Message
 from .memory.repository import (
     ConversationBusy,
@@ -68,13 +69,12 @@ async def prepare_chat(
             raise ConversationBusy(conversation.id)
 
         try:
-            recent = await MessageRepository.recent(
+            history = await build_context(
                 session,
                 user_id,
                 conversation.id,
-                limit=settings.chat_recent_messages,
+                message,
             )
-            history = build_history(recent)
             user_message = await MessageRepository.append(
                 session,
                 conversation,
@@ -126,6 +126,10 @@ async def chat_events(prepared: PreparedChat, token: str) -> AsyncIterator[dict[
                     "user_message_id": prepared.user_message.id,
                     "assistant_message_id": assistant.id,
                 })
+                try:
+                    await _enqueue_post_chat(prepared, assistant.id, assistant.seq)
+                except Exception:
+                    logger.exception("投递记忆任务失败")
             yield event
     except asyncio.CancelledError:
         await _save_assistant(
@@ -195,6 +199,27 @@ async def _save_assistant(
             steps=steps,
             model=settings.deepseek_model,
         )
+
+
+async def _enqueue_post_chat(prepared: PreparedChat, assistant_message_id: int, assistant_seq: int) -> None:
+    async with SessionLocal() as session:
+        await JobRepository.enqueue(
+            session,
+            "memory_extract",
+            prepared.conversation.user_id,
+            prepared.conversation.id,
+            {"assistant_message_id": assistant_message_id},
+        )
+        every = max(2, settings.summary_every_messages)
+        if assistant_seq >= every and assistant_seq % every == 0:
+            await JobRepository.enqueue(
+                session,
+                "summary",
+                prepared.conversation.user_id,
+                prepared.conversation.id,
+                {},
+            )
+        await session.commit()
 
 
 def _title_from(content: str, limit: int = 30) -> str:

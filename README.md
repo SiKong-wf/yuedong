@@ -225,6 +225,8 @@ uv run python eval/run_eval.py
 - `GET /agent/conversations/{id}/messages`：历史消息分页
 - `PATCH /agent/conversations/{id}`：重命名
 - `DELETE /agent/conversations/{id}`：软删除
+- `GET /agent/memories`：查看当前用户长期记忆
+- `DELETE /agent/memories/{id}`：删除某条长期记忆
 
 ### P0 会话记忆
 
@@ -233,8 +235,18 @@ uv run python eval/run_eval.py
 - 会话归属只认网关注入的 `X-User-Id`，跨用户访问返回 404
 - 同一会话并发生成返回 409，`client_message_id` 防重复提交
 - 前端 AI 教练页支持新建、切换、重命名、删除会话，刷新后加载历史
-- `agent_memory` 使用 `vector(512)`，HNSW 余弦索引，ANN 检索不走全表扫描
-- 摘要表已建好，结构化摘要和长期记忆抽取放到 P1
+
+### P1 长期记忆与压缩
+
+- 回答完成后异步抽取稳定事实（偏好、约束、目标、画像）
+- 代码层校验：类型/键名/置信度/动态数据/敏感信息白名单
+- 长期记忆写入 `agent_memory`，`vector(512)` + HNSW 余弦索引
+- 每轮按当前问题检索 top-k 记忆，带日期/类型注入上下文；以用户当前说法为准
+- 每 8 条消息异步生成结构化摘要，写入 `agent_conversation_summary` 并版本化
+- 上下文 = 长期记忆 + 会话摘要 + 摘要后的最近消息，按字符预算裁剪
+- `agent_job` 使用 `FOR UPDATE SKIP LOCKED` 抢占任务，失败退避重试
+- `agent_memory_decision` 记录每次保存/跳过/删除决策，便于审计
+- 前端“记忆”抽屉支持查看和删除长期记忆
 
 Agent 首期只读工具（全部由 MCP Server 提供）：
 
@@ -286,6 +298,10 @@ RAG 使用 `BAAI/bge-small-zh-v1.5` 中文向量模型（fastembed ONNX，无需
 - [x] MCP Server 工具化，Agent 通过 MCP Client 调用
 - [x] Agent 会话持久化、历史加载与用户隔离（P0，PostgreSQL）
 - [x] pgvector HNSW 长期记忆索引与 ANN 检索验证
+- [x] P1 长期记忆抽取、校验、写入与跨会话注入
+- [x] P1 结构化会话摘要与上下文压缩
+- [x] P1 agent_job 异步任务 Worker（SKIP LOCKED + 重试）
+- [x] P1 前端记忆抽屉与删除
 - [x] Agent 会话库 Alembic 迁移
 - [x] Agent 工具选择评测 6/6
 
@@ -300,6 +316,9 @@ RAG 使用 `BAAI/bge-small-zh-v1.5` 中文向量模型（fastembed ONNX，无需
 - RabbitMQ 消费重试 + 死信队列
 - 榜单重建 Redis 分布式锁
 - 运动记录/积分/优惠券/订单唯一索引兜底幂等
+- 记忆抽取异步执行，失败不阻塞聊天；用户可查看/删除长期记忆
+- 记忆按 `user_id` 隔离，向量检索强制过滤用户
+- 敏感记忆目前未做字段级加密，生产环境需补充
 
 ## Gitee
 

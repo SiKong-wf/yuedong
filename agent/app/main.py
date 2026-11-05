@@ -1,3 +1,4 @@
+import asyncio
 import json
 import logging
 from collections.abc import AsyncIterator
@@ -18,6 +19,8 @@ from .chat_service import (
 )
 from .config import settings
 from .db import SessionLocal
+from .memory.jobs import worker_loop
+from .memory.memory_repository import MemoryRepository
 from .memory.repository import (
     ConversationBusy,
     ConversationNotFound,
@@ -48,10 +51,25 @@ class RenameRequest(BaseModel):
     title: str = Field(min_length=1, max_length=100)
 
 
+_worker_task: asyncio.Task | None = None
+
+
 @app.on_event("startup")
-def startup() -> None:
+async def startup() -> None:
+    global _worker_task
     logger.info("Agent 使用 MCP 工具服务：%s", settings.mcp_url)
     logger.info("Agent 会话库：%s:%s/%s", settings.postgres_host, settings.postgres_port, settings.postgres_database)
+    _worker_task = asyncio.create_task(worker_loop())
+
+
+@app.on_event("shutdown")
+async def shutdown() -> None:
+    if _worker_task is not None:
+        _worker_task.cancel()
+        try:
+            await _worker_task
+        except asyncio.CancelledError:
+            pass
 
 
 @app.get("/agent/health")
@@ -129,6 +147,31 @@ async def rename_conversation(
     except ConversationNotFound as exc:
         raise HTTPException(status_code=404, detail="会话不存在") from exc
     return _conversation_dict(conversation)
+
+
+@app.get("/agent/memories")
+async def list_memories(
+        x_user_id: str | None = Header(default=None, alias="X-User-Id"),
+        limit: int = Query(default=100, ge=1, le=200),
+) -> dict:
+    user_id = _require_user(x_user_id)
+    async with SessionLocal() as session:
+        memories = await MemoryRepository.list_active(session, user_id, limit)
+    return {"memories": [_memory_dict(item) for item in memories]}
+
+
+@app.delete("/agent/memories/{memory_id}")
+async def delete_memory(
+        memory_id: int,
+        x_user_id: str | None = Header(default=None, alias="X-User-Id"),
+) -> dict:
+    user_id = _require_user(x_user_id)
+    async with SessionLocal() as session:
+        deleted = await MemoryRepository.delete(session, user_id, memory_id)
+        if not deleted:
+            raise HTTPException(status_code=404, detail="记忆不存在")
+        await session.commit()
+    return {"ok": True}
 
 
 @app.delete("/agent/conversations/{conversation_id}")
@@ -249,6 +292,18 @@ def _message_dict(message: Any) -> dict:
         "status": message.status,
         "steps": message.steps_json or [],
         "createdAt": _iso(message.created_at),
+    }
+
+
+def _memory_dict(memory: Any) -> dict:
+    return {
+        "id": memory.id,
+        "type": memory.memory_type,
+        "key": memory.memory_key,
+        "value": memory.value,
+        "confidence": float(memory.confidence),
+        "validFrom": _iso(memory.valid_from),
+        "sourceConversationId": memory.source_conversation_id,
     }
 
 

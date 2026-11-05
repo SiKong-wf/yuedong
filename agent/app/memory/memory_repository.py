@@ -111,6 +111,36 @@ class MemoryRepository:
         ]
 
     @staticmethod
+    async def list_active(
+            session: AsyncSession,
+            user_id: int,
+            limit: int = 100,
+    ) -> list[Memory]:
+        stmt = (
+            select(Memory)
+            .where(Memory.user_id == user_id, Memory.status == "active")
+            .order_by(Memory.updated_at.desc())
+            .limit(max(1, min(limit, 200)))
+        )
+        return list(await session.scalars(stmt))
+
+    @staticmethod
+    async def delete_by_key(session: AsyncSession, user_id: int, memory_key: str) -> bool:
+        memory = await session.scalar(
+            select(Memory).where(
+                Memory.user_id == user_id,
+                Memory.memory_key == memory_key,
+                Memory.status == "active",
+            )
+        )
+        if memory is None:
+            return False
+        memory.status = "deleted"
+        memory.updated_at = utcnow()
+        await session.flush()
+        return True
+
+    @staticmethod
     async def delete(session: AsyncSession, user_id: int, memory_id: int) -> bool:
         memory = await session.scalar(
             select(Memory).where(

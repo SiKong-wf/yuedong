@@ -231,6 +231,27 @@ class MessageRepository:
         return rows
 
     @staticmethod
+    async def after_seq(
+            session: AsyncSession,
+            user_id: int,
+            conversation_id: str,
+            seq: int,
+            limit: int = 30,
+    ) -> list[Message]:
+        stmt = (
+            select(Message)
+            .where(
+                Message.conversation_id == conversation_id,
+                Message.user_id == user_id,
+                Message.seq > seq,
+                Message.role.in_(("user", "assistant")),
+            )
+            .order_by(Message.seq)
+            .limit(max(1, min(limit, 100)))
+        )
+        return list(await session.scalars(stmt))
+
+    @staticmethod
     async def page(
             session: AsyncSession,
             user_id: int,
