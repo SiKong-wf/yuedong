@@ -1,4 +1,5 @@
 from pathlib import Path
+from urllib.parse import quote_plus
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -28,6 +29,16 @@ class Settings(BaseSettings):
     agent_max_steps: int = 5
     request_timeout: float = 30.0
 
+    mysql_host: str = "127.0.0.1"
+    mysql_port: int = 3306
+    mysql_user: str = "root"
+    mysql_password: str = ""
+    mysql_database: str = "yuedong_agent"
+
+    chat_recent_messages: int = 12
+    chat_max_context_chars: int = 12000
+    generation_timeout_seconds: int = 120
+
     @property
     def chroma_path(self) -> Path:
         path = Path(self.chroma_dir)
@@ -42,6 +53,15 @@ class Settings(BaseSettings):
     def model_path(self) -> Path:
         path = Path(self.model_dir)
         return path if path.is_absolute() else BASE_DIR / path
+
+    @property
+    def database_url(self) -> str:
+        password = quote_plus(self.mysql_password)
+        return (
+            f"mysql+aiomysql://{self.mysql_user}:{password}"
+            f"@{self.mysql_host}:{self.mysql_port}/{self.mysql_database}"
+            "?charset=utf8mb4"
+        )
 
 
 settings = Settings()

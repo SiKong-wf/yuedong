@@ -34,7 +34,11 @@ def _client() -> AsyncOpenAI:
     )
 
 
-async def stream_agent(message: str, token: str) -> AsyncIterator[dict[str, Any]]:
+async def stream_agent(
+        message: str,
+        token: str,
+        history: list[dict[str, Any]] | None = None,
+) -> AsyncIterator[dict[str, Any]]:
     """执行带工具调用的 Agent 循环，并以事件流的形式产出结果。
 
     工具由独立的 MCP Server 提供，Agent 只负责 LLM 编排。
@@ -57,6 +61,7 @@ async def stream_agent(message: str, token: str) -> AsyncIterator[dict[str, Any]
 
         messages: list[dict[str, Any]] = [
             {"role": "system", "content": SYSTEM_PROMPT},
+            *(history or []),
             {"role": "user", "content": message},
         ]
         steps: list[dict[str, Any]] = []
@@ -152,10 +157,14 @@ async def stream_agent(message: str, token: str) -> AsyncIterator[dict[str, Any]
         }
 
 
-async def run_agent(message: str, token: str) -> dict[str, Any]:
+async def run_agent(
+        message: str,
+        token: str,
+        history: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
     """非流式入口，内部复用 stream_agent。"""
     result: dict[str, Any] = {"answer": "", "steps": []}
-    async for event in stream_agent(message, token):
+    async for event in stream_agent(message, token, history=history):
         if event["event"] == "done":
             result = event["data"]
     return result

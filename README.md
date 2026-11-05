@@ -176,9 +176,11 @@ bash scripts/smoke-test.sh
 ```bash
 cd agent
 copy .env.example .env
-# 编辑 .env，填写 DEEPSEEK_API_KEY
+# 编辑 .env，填写 DEEPSEEK_API_KEY 与本地 MySQL 连接
 # 当前 DeepSeek 兼容接口使用 DEEPSEEK_MODEL=deepseek-flash
+# 先创建 Agent 自有数据库：yuedong_agent
 uv sync
+uv run alembic upgrade head
 uv run python scripts/ingest.py
 
 # 终端 1：MCP 工具服务 :8091
@@ -187,6 +189,8 @@ uv run python -m app.mcp_server
 # 终端 2：Agent :8090
 uv run uvicorn app.main:app --host 127.0.0.1 --port 8090
 ```
+
+Agent 的 `/agent/**` 现在通过网关访问，网关校验 JWT 后注入 `X-User-Id`，Agent 不再信任前端直接传的用户身份。前端 Vite 的 `/agent` 代理已指向网关 8080。
 
 也可以直接执行 `agent\start-agent.bat`，会同时启动 MCP 与 Agent。
 
@@ -205,7 +209,20 @@ uv run python eval/run_eval.py
 
 - `POST /agent/chat`：同步返回完整回答（兜底/调试用）
 - `POST /agent/chat/stream`：SSE 流式返回，事件依次为 `start -> tool -> delta -> done`
-- `GET /agent/health`：模型、LLM key、MCP 地址
+- `GET /agent/health`：模型、LLM key、MCP 地址、会话库
+- `GET /agent/conversations`：当前用户会话列表
+- `GET /agent/conversations/{id}/messages`：历史消息分页
+- `PATCH /agent/conversations/{id}`：重命名
+- `DELETE /agent/conversations/{id}`：软删除
+
+### P0 会话记忆
+
+- 对话默认保存到 MySQL `yuedong_agent`
+- 每次请求加载最近 12 条消息作为上下文，支持多轮连续对话
+- 会话归属只认网关注入的 `X-User-Id`，跨用户访问返回 404
+- 同一会话并发生成返回 409，`client_message_id` 防重复提交
+- 前端 AI 教练页支持新建、切换、重命名、删除会话，刷新后加载历史
+- 摘要表已建好，结构化摘要和长期记忆放到 P1
 
 Agent 首期只读工具（全部由 MCP Server 提供）：
 
@@ -255,6 +272,8 @@ RAG 使用 `BAAI/bge-small-zh-v1.5` 中文向量模型（fastembed ONNX，无需
 - [x] DeepSeek OpenAI 兼容工具调用
 - [x] SSE 流式输出 + 前端逐字渲染
 - [x] MCP Server 工具化，Agent 通过 MCP Client 调用
+- [x] Agent 会话持久化、历史加载与用户隔离（P0）
+- [x] Agent 会话库 Alembic 迁移
 - [x] Agent 工具选择评测 6/6
 
 ## P0/P1 工程边界

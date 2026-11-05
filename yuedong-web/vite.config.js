@@ -11,7 +11,7 @@ export default defineConfig({
         changeOrigin: true
       },
       '/agent': {
-        target: 'http://127.0.0.1:8090',
+        target: 'http://127.0.0.1:8080',
         changeOrigin: true
       }
     }
