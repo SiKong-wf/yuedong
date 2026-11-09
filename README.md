@@ -224,8 +224,9 @@ uv run python eval/run_eval.py
 - `GET /agent/conversations`：当前用户会话列表
 - `GET /agent/conversations/{id}/messages`：历史消息分页
 - `PATCH /agent/conversations/{id}`：重命名
-- `DELETE /agent/conversations/{id}`：软删除
+- `DELETE /agent/conversations/{id}`：软删除 → 后台归档 → 归档成功后清理会话正文（长期记忆保留）
 - `GET /agent/memories`：查看当前用户长期记忆
+- `POST /agent/memories/forget-preview`：用自然语言查找待忘记忆候选，不直接删除
 - `DELETE /agent/memories/{id}`：删除某条长期记忆
 
 ### P0 会话记忆
@@ -242,7 +243,10 @@ uv run python eval/run_eval.py
 - 回答完成后异步抽取稳定事实（偏好、约束、目标、画像）
 - 代码层校验：类型/键名/置信度/动态数据/敏感信息白名单
 - 长期记忆写入 `agent_memory`，`vector(512)` + HNSW 余弦索引
+- 记忆身份使用 `canonical_key`（如 `profile.name`），`memory_key` 保留模型原始命名；`agent_memory_key_alias` 把别名映射到统一身份
+- 抽取上下文 = 全量 active key（最多 200）+ 相关 10 条 value + 最近 5 条 value，不再只塞最近 20 条完整记忆
 - 每轮按当前问题检索 top-k 记忆，带日期/类型注入上下文；以用户当前说法为准
+- forget 候选召回：精确 key/别名/value 优先，再用 pg_trgm/向量兜底；歧义时只返回候选，不自动删多条
 - 每 8 条消息异步生成结构化摘要，写入 `agent_conversation_summary` 并版本化
 - 上下文 = 长期记忆 + 会话摘要 + 摘要后的最近消息，按字符预算裁剪
 - `agent_job` 使用 `FOR UPDATE SKIP LOCKED` 抢占任务，失败退避重试
@@ -255,9 +259,12 @@ uv run python eval/run_eval.py
 - 检索记录 `access_count / last_accessed_at`，按语义 + 新鲜度 + 频率 + 置信度重排
 - 长期未访问记忆每月衰减 10% 置信度，最低保留 0.30
 - 同类型、key 有共同词且余弦相似度 ≥ 0.94 的记忆自动合并，旧值标记 `superseded`
+- 记忆身份支持 `canonical_key + 别名表`；存量数据用 `agent/scripts/backfill_canonical_keys.py` 回填，冲突时保留 winner、旧行标记 `superseded`
 - 会话归档为 JSONL.gz + manifest，带 SHA-256 校验和
 - 归档后端支持 `local` 和 `s3`（S3/MinIO/OSS 兼容）
 - 删除会话自动投递归档任务；空闲 7 天的会话也会被归档
+- 只有“删除会话”触发的归档会在成功后清理正文：消息、摘要、会话内任务、抽取审计和会话主记录；归档元数据/文件与长期记忆保留
+- 空闲归档、手动归档只生成快照，不清理数据库
 - 归档默认保留 365 天，过期由维护任务删除对象并标记 `deleted`
 - 周期任务：记忆维护每小时、记忆合并每 6 小时
 

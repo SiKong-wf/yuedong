@@ -1,21 +1,31 @@
+# 悦动 AI 教练 Agent 的 Python 工程配置。
+# 依赖分组：Web 服务、HTTP/LLM、配置、向量化、MCP 工具、PostgreSQL/pgvector、归档存储。
+# 使用 uv 管理环境与锁文件（uv.lock）；不使用 setuptools 打包（tool.uv.package = false）。
 [project]
 name = "yuedong-agent"
 version = "0.1.0"
 description = "悦动 AI 运动教练 Agent"
 requires-python = ">=3.11,<3.14"
 dependencies = [
+    # Web 服务：FastAPI 提供 HTTP/SSE，Uvicorn 负责运行
     "fastapi>=0.115.0",
     "uvicorn[standard]>=0.30.0",
+    # HTTP 客户端与 DeepSeek OpenAI 兼容接口
     "httpx>=0.27.0",
     "openai>=1.40.0",
+    # 配置读取（.env）与类型校验
     "pydantic-settings>=2.4.0",
     "python-dotenv>=1.0.0",
+    # 中文向量化：fastembed ONNX，无需 torch
     "fastembed>=0.9.1",
+    # MCP 工具服务（Streamable HTTP）
     "mcp>=2.3,<3",
+    # PostgreSQL + pgvector：会话、记忆、知识库
     "sqlalchemy[asyncio]>=2.1.8",
     "alembic>=1.20.1",
     "asyncpg>=0.32.0",
     "pgvector>=0.5.1",
+    # 归档：S3 兼容对象存储（ARCHIVE_BACKEND=s3 时才加载）
     "boto3>=1.43.124",
 ]
 

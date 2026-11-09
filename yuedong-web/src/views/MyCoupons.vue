@@ -1,3 +1,8 @@
+<!--
+  页面：我的优惠券（MyCoupons）。
+  路由：/coupons（需要登录，见 router.js）。
+  依赖接口：getMyCoupons（分页，可按状态过滤）；领取优惠券入口在 /mall 页面。
+-->
 <template>
   <div>
     <div class="toolbar">
@@ -45,6 +50,8 @@
 </template>
 
 <script setup>
+// 我的优惠券页组件职责：分页展示已领取的优惠券，并按状态过滤。
+// 关键状态：coupons（当前页优惠券）、status（1 未使用、2 已使用、3 已过期）、page（分页参数）。
 import { onMounted, reactive, ref } from 'vue'
 import { getMyCoupons } from '../api'
 
@@ -52,18 +59,22 @@ const coupons = ref([])
 const status = ref(null)
 const page = reactive({ pageNo: 1, pageSize: 10, total: 0 })
 
+// 金额格式化：后端金额单位为分，展示为元
 function yuan(fen) {
   return ((fen || 0) / 100).toFixed(2)
 }
 
+// 用户券状态文案映射
 function statusText(value) {
   return { 1: '未使用', 2: '已使用', 3: '已过期' }[value] || '-'
 }
 
+// 用户券状态标签颜色：未使用绿色、已使用灰色、已过期红色
 function statusType(value) {
   return { 1: 'success', 2: 'info', 3: 'danger' }[value] || 'info'
 }
 
+// 分页加载我的优惠券；status 为 null 时不传，表示全部状态
 async function load() {
   const data = await getMyCoupons({
     pageNo: page.pageNo,

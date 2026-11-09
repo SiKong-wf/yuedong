@@ -1,3 +1,4 @@
+# 商品服务：商品、优惠券、订单与支付，端口 8084
 server:
   port: 8084
 
@@ -6,11 +7,13 @@ spring:
     name: yuedong-product
   profiles:
     active: local
+  # 独立库 yuedong_product，金额字段统一以“分”存储
   datasource:
     driver-class-name: com.mysql.cj.jdbc.Driver
     url: jdbc:mysql://${MYSQL_HOST:127.0.0.1}:${MYSQL_PORT:3306}/yuedong_product?useUnicode=true&characterEncoding=utf8&serverTimezone=Asia/Shanghai&useSSL=false&allowPublicKeyRetrieval=true
     username: ${MYSQL_USERNAME:root}
     password: ${MYSQL_PASSWORD:}
+  # Redis：商品缓存、领券/下单幂等辅助，使用 0 号库
   data:
     redis:
       host: ${REDIS_HOST:127.0.0.1}
@@ -23,6 +26,7 @@ spring:
         server-addr: ${NACOS_ADDR:127.0.0.1:8848}
         register-enabled: true
 
+# 下划线转驼峰；商品、订单主键使用雪花 id
 mybatis-plus:
   configuration:
     map-underscore-to-camel-case: true

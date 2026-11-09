@@ -1,3 +1,9 @@
+<!--
+  页面：运动商城（Mall）。
+  路由：/mall（需要登录，见 router.js）。
+  依赖接口：getProductCategories（分类）、getProducts（商品分页+分类过滤）、getAvailableCoupons（可领取券）、
+  receiveCoupon（领券）、getMyCoupons（购买时选择可用券）、createOrder（下单）、payOrder（模拟支付）。
+-->
 <template>
   <div>
     <div class="toolbar">
@@ -91,6 +97,9 @@
 </template>
 
 <script setup>
+// 商城页组件职责：展示可领取优惠券与商品列表，支持领券、选券下单与模拟支付。
+// 关键状态：categories/products（分类与商品分页）、coupons（可领取券）、myCoupons（下单可选券）、
+// categoryId/page（筛选与分页）、selected + buyForm（购买弹窗：数量、所选券、幂等 requestId）。
 import { computed, onMounted, reactive, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import {
@@ -115,10 +124,14 @@ const selected = ref(null)
 const page = reactive({ pageNo: 1, pageSize: 8, total: 0 })
 const buyForm = reactive({ quantity: 1, userCouponId: null, requestId: '' })
 
+// 当前选中的优惠券对象（按 buyForm.userCouponId 从我的券中匹配）
 const selectedCoupon = computed(() =>
   myCoupons.value.find((c) => c.id === buyForm.userCouponId)
 )
 
+// 预估支付金额：先算商品总价，未达门槛不优惠；
+// discountType 1 每满减、2 折扣（discountValue 为折扣力度，如 80 表示 8 折）、3 无门槛立减、4 满减；
+// 若有 maxDiscountAmount 则优惠封顶，最终结果不小于 0。金额单位均为分。
 const estimatedPay = computed(() => {
   if (!selected.value) return 0
   const total = selected.value.price * buyForm.quantity
@@ -135,10 +148,12 @@ const estimatedPay = computed(() => {
   return Math.max(total - Math.min(discount, total), 0)
 })
 
+// 金额格式化：分转元，保留两位小数
 function yuan(fen) {
   return ((fen || 0) / 100).toFixed(2)
 }
 
+// 优惠券规则文案：按 discountType 生成「满减 / 无门槛 / 折扣 / 每满减」描述
 function couponText(c) {
   const value = yuan(c.discountValue)
   if (c.discountType === 4) return `满${yuan(c.thresholdAmount)}减${value}`
@@ -148,6 +163,7 @@ function couponText(c) {
   return c.name
 }
 
+// 分页加载商品；未选分类时不传 categoryId
 async function loadProducts() {
   loading.value = true
   try {
@@ -163,6 +179,7 @@ async function loadProducts() {
   }
 }
 
+// 加载可领取优惠券；失败时降级为空列表，不影响商品浏览
 async function loadCoupons() {
   try {
     coupons.value = await getAvailableCoupons()
@@ -171,12 +188,15 @@ async function loadCoupons() {
   }
 }
 
+// 领取优惠券：成功后刷新可领取列表（按钮状态变为已领取/已领完）
 async function receive(c) {
   await receiveCoupon(c.id)
   ElMessage.success('领取成功')
   await loadCoupons()
 }
 
+// 打开购买弹窗：记录商品、重置数量与选券，生成 requestId 作为下单幂等号，
+// 并预取本人「未使用」（status = 1）的优惠券供选择
 async function openBuy(p) {
   selected.value = p
   buyForm.quantity = 1
@@ -187,6 +207,8 @@ async function openBuy(p) {
   buyVisible.value = true
 }
 
+// 提交订单：创建订单（带幂等号）后弹出模拟支付确认；
+// 选择「立即支付」调用支付接口，选择「稍后支付」仅提示可去我的订单继续，最后刷新商品与券
 async function submitOrder() {
   submitting.value = true
   try {
@@ -215,6 +237,7 @@ async function submitOrder() {
   }
 }
 
+// 初始化：先取分类，再并行加载商品与可领取券
 onMounted(async () => {
   categories.value = await getProductCategories()
   await Promise.all([loadProducts(), loadCoupons()])

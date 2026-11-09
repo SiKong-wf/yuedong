@@ -24,6 +24,7 @@ class RagService:
     """知识库入库与检索服务，进程内单例使用。"""
 
     def __init__(self) -> None:
+        """复用同一个向量化实例，模型加载只发生一次。"""
         self.embedding = FastEmbedEmbeddingFunction()
 
     async def ingest(self, force: bool = False) -> int:

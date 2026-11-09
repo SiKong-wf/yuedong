@@ -13,27 +13,33 @@
     <name>yuedong-gateway</name>
 
     <dependencies>
+        <!-- 复用公共库中的 JWT 解析与统一响应 -->
         <dependency>
             <groupId>com.yuedong</groupId>
             <artifactId>yuedong-common</artifactId>
             <version>${project.version}</version>
         </dependency>
+        <!-- 网关基于 WebFlux，切勿再引入 spring-boot-starter-web，否则会退化为 Servlet 栈冲突 -->
         <dependency>
             <groupId>org.springframework.cloud</groupId>
             <artifactId>spring-cloud-starter-gateway</artifactId>
         </dependency>
+        <!-- 支持 lb://服务名 的客户端负载均衡 -->
         <dependency>
             <groupId>org.springframework.cloud</groupId>
             <artifactId>spring-cloud-starter-loadbalancer</artifactId>
         </dependency>
+        <!-- 响应式 Redis：用于网关限流的固定窗口计数 -->
         <dependency>
             <groupId>org.springframework.boot</groupId>
             <artifactId>spring-boot-starter-data-redis-reactive</artifactId>
         </dependency>
+        <!-- 从 Nacos 发现下游服务实例 -->
         <dependency>
             <groupId>com.alibaba.cloud</groupId>
             <artifactId>spring-cloud-starter-alibaba-nacos-discovery</artifactId>
         </dependency>
+        <!-- 暴露 health/info 端点供健康检查 -->
         <dependency>
             <groupId>org.springframework.boot</groupId>
             <artifactId>spring-boot-starter-actuator</artifactId>

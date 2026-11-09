@@ -7,6 +7,7 @@
 --   3. 金额统一用“分”存储
 --   4. Redis 负责实时榜单/签到/积分上限，MySQL 负责账本与归档
 --   5. 导入时请使用 UTF-8 客户端：mysql --default-character-set=utf8mb4 ...
+--   注：用户库 yuedong_user 为后续补充，同样遵循一服务一库、库间无外键的原则
 -- ============================================================
 
 SET NAMES utf8mb4;
@@ -18,6 +19,8 @@ CREATE DATABASE IF NOT EXISTS `yuedong_user`
     CHARACTER SET 'utf8mb4' COLLATE 'utf8mb4_general_ci';
 USE `yuedong_user`;
 
+-- 用户表：登录凭证 + 角色，role 决定是否可访问 /api/admin/**；
+-- uk_username 保证登录名唯一，idx_role_status 服务后台按角色筛选用户
 CREATE TABLE IF NOT EXISTS `yd_user`
 (
     `id`          bigint      NOT NULL COMMENT '用户id',
@@ -48,6 +51,7 @@ CREATE DATABASE IF NOT EXISTS `yuedong_sport`
     CHARACTER SET 'utf8mb4' COLLATE 'utf8mb4_general_ci';
 USE `yuedong_sport`;
 
+-- 运动类型字典：前端下拉与图标来源，code 为业务枚举值，uk_code 保证编码唯一
 CREATE TABLE IF NOT EXISTS `sport_type`
 (
     `id`          int         NOT NULL COMMENT '运动类型id',
@@ -64,6 +68,8 @@ CREATE TABLE IF NOT EXISTS `sport_type`
 ) ENGINE = InnoDB
   DEFAULT CHARSET = utf8mb4 COMMENT ='运动类型';
 
+-- 积分规则：unit_value + points_per_unit 决定“每多少单位得多少分”，
+-- single_cap / daily_cap 做单次与单日双层封顶；uk_sport_type 保证一种运动只有一条规则
 CREATE TABLE IF NOT EXISTS `sport_points_rule`
 (
     `id`               bigint   NOT NULL AUTO_INCREMENT COMMENT '规则id',
@@ -82,6 +88,9 @@ CREATE TABLE IF NOT EXISTS `sport_points_rule`
 ) ENGINE = InnoDB
   DEFAULT CHARSET = utf8mb4 COMMENT ='运动积分规则';
 
+-- 运动记录主表：用户每次打卡一条，raw_points 为按规则算出的原始分（实际入账以积分流水为准）
+-- uk_user_client：客户端幂等号去重，防重复上报；idx_user_start：个人记录按时间倒序分页；
+-- idx_status_time：后台“待计算/审核中”队列；idx_type_start：按运动类型做时段统计
 CREATE TABLE IF NOT EXISTS `sport_record`
 (
     `id`                bigint   NOT NULL COMMENT '运动记录id',
@@ -108,6 +117,7 @@ CREATE TABLE IF NOT EXISTS `sport_record`
 ) ENGINE = InnoDB
   DEFAULT CHARSET = utf8mb4 COMMENT ='运动记录';
 
+-- 审核留痕：只追加不修改，记录谁在何时把记录从什么状态改成什么状态；idx_record_id 查单条记录的全部审核历史
 CREATE TABLE IF NOT EXISTS `sport_record_audit`
 (
     `id`            bigint   NOT NULL AUTO_INCREMENT COMMENT '审核记录id',
@@ -124,6 +134,7 @@ CREATE TABLE IF NOT EXISTS `sport_record_audit`
   DEFAULT CHARSET = utf8mb4 COMMENT ='运动记录审核日志';
 
 -- 可选：挑战赛（品牌/主题活动由管理员创建）
+-- target_type 决定达成条件是积分/距离/打卡天数；idx_status_time 供定时任务扫描即将开始或结束的活动
 CREATE TABLE IF NOT EXISTS `sport_challenge`
 (
     `id`           bigint       NOT NULL COMMENT '挑战赛id',
@@ -143,6 +154,7 @@ CREATE TABLE IF NOT EXISTS `sport_challenge`
 ) ENGINE = InnoDB
   DEFAULT CHARSET = utf8mb4 COMMENT ='运动挑战赛';
 
+-- 参赛记录：uk_challenge_user 防同一用户重复报名，idx_user_id 查“我参加的挑战”
 CREATE TABLE IF NOT EXISTS `sport_challenge_user`
 (
     `id`           bigint   NOT NULL AUTO_INCREMENT COMMENT '主键',
@@ -179,6 +191,10 @@ CREATE DATABASE IF NOT EXISTS `yuedong_points`
     CHARACTER SET 'utf8mb4' COLLATE 'utf8mb4_general_ci';
 USE `yuedong_points`;
 
+-- 积分流水/账本：所有积分变动的唯一真相，余额由流水汇总得出
+-- uk_user_biz：业务幂等键唯一（运动一次/签到一天/调整一次只入账一次）；
+-- idx_user_date、idx_user_type_date：今日积分展示与每日上限校验；
+-- idx_season_type：赛季汇总；idx_sport_record：反查某次运动产生的积分
 CREATE TABLE IF NOT EXISTS `sport_points_record`
 (
     `id`              bigint   NOT NULL AUTO_INCREMENT COMMENT '积分流水id',
@@ -201,6 +217,8 @@ CREATE TABLE IF NOT EXISTS `sport_points_record`
 ) ENGINE = InnoDB
   DEFAULT CHARSET = utf8mb4 COMMENT ='运动积分流水，积分账本';
 
+-- 签到落库：实时签到判断走 Redis BitMap，本表用于持久化与连续天数审计；
+-- uk_user_date 保证一天一条，idx_user_date 支撑连续签到天数计算
 CREATE TABLE IF NOT EXISTS `sport_sign_record`
 (
     `id`              bigint   NOT NULL AUTO_INCREMENT COMMENT '签到记录id',
@@ -215,6 +233,7 @@ CREATE TABLE IF NOT EXISTS `sport_sign_record`
 ) ENGINE = InnoDB
   DEFAULT CHARSET = utf8mb4 COMMENT ='签到记录（Redis BitMap 的落库审计）';
 
+-- 赛季定义：uk_name 防重名，idx_date 供按当前日期定位“进行中”赛季
 CREATE TABLE IF NOT EXISTS `sport_season`
 (
     `id`          int         NOT NULL AUTO_INCREMENT COMMENT '赛季id',
@@ -230,6 +249,8 @@ CREATE TABLE IF NOT EXISTS `sport_season`
 ) ENGINE = InnoDB
   DEFAULT CHARSET = utf8mb4 COMMENT ='运动赛季';
 
+-- 赛季总榜归档：赛季结束把 Redis ZSet 的结果固化到这里（实时榜仍在 Redis）；
+-- uk_season_user 一人一条，idx_season_points 倒序出榜，idx_season_rank 按名次查询
 CREATE TABLE IF NOT EXISTS `sport_board`
 (
     `id`          bigint   NOT NULL AUTO_INCREMENT COMMENT '榜单记录id',
@@ -258,6 +279,7 @@ CREATE DATABASE IF NOT EXISTS `yuedong_product`
     CHARACTER SET 'utf8mb4' COLLATE 'utf8mb4_general_ci';
 USE `yuedong_product`;
 
+-- 商品分类字典：idx_status_sort 支撑前台只查启用分类并按 sort 排序
 CREATE TABLE IF NOT EXISTS `product_category`
 (
     `id`          bigint      NOT NULL COMMENT '分类id',
@@ -271,6 +293,8 @@ CREATE TABLE IF NOT EXISTS `product_category`
 ) ENGINE = InnoDB
   DEFAULT CHARSET = utf8mb4 COMMENT ='运动产品分类';
 
+-- 商品主表：价格以分存储，images_json 存放轮播图数组；
+-- idx_category_status 支撑分类页，idx_status_create 支撑新品/上架列表
 CREATE TABLE IF NOT EXISTS `product`
 (
     `id`          bigint       NOT NULL COMMENT '商品id',
@@ -292,6 +316,8 @@ CREATE TABLE IF NOT EXISTS `product`
 ) ENGINE = InnoDB
   DEFAULT CHARSET = utf8mb4 COMMENT ='运动产品';
 
+-- 优惠券模板：discount_type 区分满减/折扣/无门槛，issue_num/used_num 用于库存与核销统计；
+-- idx_status_issue 供发放任务扫描“发放中”且已到发放时间的券
 CREATE TABLE IF NOT EXISTS `coupon`
 (
     `id`                  bigint      NOT NULL COMMENT '优惠券id',
@@ -317,6 +343,8 @@ CREATE TABLE IF NOT EXISTS `coupon`
 ) ENGINE = InnoDB
   DEFAULT CHARSET = utf8mb4 COMMENT ='优惠券';
 
+-- 用户持有的券：uk_request_id 保证领券（含 MQ 重复消费）只发一次；
+-- idx_user_status 查“我的可用/已用/过期券”，idx_coupon_id 统计单张券领取与核销
 CREATE TABLE IF NOT EXISTS `user_coupon`
 (
     `id`              bigint   NOT NULL COMMENT '用户券id',
@@ -336,6 +364,9 @@ CREATE TABLE IF NOT EXISTS `user_coupon`
 ) ENGINE = InnoDB
   DEFAULT CHARSET = utf8mb4 COMMENT ='用户优惠券';
 
+-- 订单主表：金额均以分存储，coupon_ids 记录本次使用的用户券；
+-- uk_order_no 对外单号唯一，uk_request_id 保证重复提交只生成一单（下单幂等），
+-- idx_user_status 查“我的订单”，idx_create_time 供对账与超时关单扫描
 CREATE TABLE IF NOT EXISTS `sport_order`
 (
     `id`              bigint      NOT NULL COMMENT '订单id',
@@ -359,6 +390,8 @@ CREATE TABLE IF NOT EXISTS `sport_order`
 ) ENGINE = InnoDB
   DEFAULT CHARSET = utf8mb4 COMMENT ='运动产品订单';
 
+-- 订单明细：下单时冻结商品名称/封面/单价快照，避免商品改价影响历史订单；
+-- idx_order_id 按订单取明细，idx_product_id 统计单品销量
 CREATE TABLE IF NOT EXISTS `sport_order_item`
 (
     `id`              bigint       NOT NULL COMMENT '订单明细id',

@@ -36,6 +36,8 @@ from .chat_service import (
 )
 from .config import settings
 from .db import SessionLocal
+from .memory.cleanup import PURGE_AFTER_ARCHIVE_KEY
+from .memory.forget import resolve_forget_candidates
 from .memory.job_repository import JobRepository
 from .memory.jobs import worker_loop
 from .memory.memory_repository import MemoryRepository
@@ -75,6 +77,12 @@ class RenameRequest(BaseModel):
     """重命名会话的请求体。"""
 
     title: str = Field(min_length=1, max_length=100)
+
+
+class ForgetPreviewRequest(BaseModel):
+    """自然语言 forget 预览请求体。"""
+
+    query: str = Field(min_length=1, max_length=500)
 
 
 # 进程内唯一的记忆任务 worker，跟应用生命周期绑定，避免多实例重复消费
@@ -210,6 +218,22 @@ async def list_memories(
     return {"memories": [_memory_dict(item) for item in memories]}
 
 
+@app.post("/agent/memories/forget-preview")
+async def forget_preview(
+        request: ForgetPreviewRequest,
+        x_user_id: str | None = Header(default=None, alias="X-User-Id"),
+) -> dict:
+    """POST /agent/memories/forget-preview：根据自然语言描述召回待忘记忆候选。
+
+    鉴权：X-User-Id。只返回候选和匹配策略，不执行删除；用户确认后再调用
+    DELETE /agent/memories/{id}。
+    """
+    user_id = _require_user(x_user_id)
+    async with SessionLocal() as session:
+        resolution = await resolve_forget_candidates(session, user_id, request.query)
+    return resolution.to_dict()
+
+
 @app.delete("/agent/memories/{memory_id}")
 async def delete_memory(
         memory_id: int,
@@ -284,10 +308,13 @@ async def delete_conversation(
         conversation_id: str,
         x_user_id: str | None = Header(default=None, alias="X-User-Id"),
 ) -> dict:
-    """DELETE /agent/conversations/{id}：软删除会话并顺带归档一次快照。
+    """DELETE /agent/conversations/{id}：软删除会话，归档成功后清理正文。
 
-    鉴权：X-User-Id。软删除只写 deleted_at 并释放生成锁，消息数据保留；归档任务异步
-    执行，因此删除接口不等待文件落盘。
+    鉴权：X-User-Id。接口先写 deleted_at 并释放生成锁，让会话立刻从列表消失；
+    随后投递带 `purge_after_archive=true` 的归档任务。worker 只有在归档成功后才删除
+    消息、摘要、会话内任务、抽取审计和会话主记录；归档文件和长期记忆保留。
+
+    空闲归档、手动归档不会带这个标记，因此只归档、不清理数据库。
     """
     user_id = _require_user(x_user_id)
     try:
@@ -298,7 +325,7 @@ async def delete_conversation(
                 "archive_conversation",
                 user_id,
                 conversation_id,
-                {},
+                {PURGE_AFTER_ARCHIVE_KEY: True},
             )
             await session.commit()
     except ConversationNotFound as exc:
@@ -442,6 +469,8 @@ def _memory_dict(memory: Any) -> dict:
         "id": memory.id,
         "type": memory.memory_type,
         "key": memory.memory_key,
+        "canonicalKey": memory.canonical_key or memory.memory_key,
+        "canonicalSource": memory.canonical_source,
         "value": memory.value,
         "confidence": float(memory.confidence),
         "validFrom": _iso(memory.valid_from),

@@ -1,3 +1,8 @@
+<!--
+  布局框架：左侧导航菜单 + 顶栏用户信息 + 右侧内容区。
+  路由：作为业务页面的父路由（path: '/'，见 router.js），子页面在 <router-view /> 处渲染。
+  依赖：useAuthStore（读取登录用户、角色与退出登录）、vue-router；布局本身不调用后端接口。
+-->
 <template>
   <el-container class="app-shell">
     <el-aside width="220px" class="sidebar">
@@ -44,12 +49,15 @@
 </template>
 
 <script setup>
+// 布局组件职责：提供全局导航与身份展示。
+// 关键状态：不维护自有状态，全部复用 Pinia 登录态（auth.user 昵称/用户名、auth.isAdmin 控制管理端菜单显隐）。
 import { useRouter } from 'vue-router'
 import { useAuthStore } from '../store'
 
 const router = useRouter()
 const auth = useAuthStore()
 
+// 退出登录：清空本地登录态并返回登录页
 function logout() {
   auth.logout()
   router.push('/login')

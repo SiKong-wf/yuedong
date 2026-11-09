@@ -13,6 +13,7 @@
     <name>yuedong-user</name>
 
     <dependencies>
+        <!-- 公共库 + 服务契约（用户服务对外提供 Feign 接口） -->
         <dependency>
             <groupId>com.yuedong</groupId>
             <artifactId>yuedong-common</artifactId>
@@ -23,6 +24,7 @@
             <artifactId>yuedong-api</artifactId>
             <version>${project.version}</version>
         </dependency>
+        <!-- Web MVC + 参数校验 + 健康检查端点 -->
         <dependency>
             <groupId>org.springframework.boot</groupId>
             <artifactId>spring-boot-starter-web</artifactId>
@@ -35,11 +37,13 @@
             <groupId>org.springframework.boot</groupId>
             <artifactId>spring-boot-starter-actuator</artifactId>
         </dependency>
+        <!-- OpenAPI 文档与 Swagger UI，版本独立指定，不在父工程统一管理 -->
         <dependency>
             <groupId>org.springdoc</groupId>
             <artifactId>springdoc-openapi-starter-webmvc-ui</artifactId>
             <version>2.5.0</version>
         </dependency>
+        <!-- MyBatis-Plus + MySQL 驱动（驱动仅运行期需要） -->
         <dependency>
             <groupId>com.baomidou</groupId>
             <artifactId>mybatis-plus-spring-boot3-starter</artifactId>
@@ -49,6 +53,7 @@
             <artifactId>mysql-connector-j</artifactId>
             <scope>runtime</scope>
         </dependency>
+        <!-- 仅取 BCrypt 密码编码器，不引入完整 Spring Security 过滤链 -->
         <dependency>
             <groupId>org.springframework.security</groupId>
             <artifactId>spring-security-crypto</artifactId>

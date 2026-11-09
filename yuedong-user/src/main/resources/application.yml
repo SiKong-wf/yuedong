@@ -1,22 +1,28 @@
+# 用户与认证服务：负责注册登录、JWT 签发、用户资料，端口 8081
 server:
   port: 8081
 
 spring:
   application:
     name: yuedong-user
+  # 本机连接信息统一放在 application-local.yml，此处仅声明需启用的 profile
   profiles:
     active: local
+  # 数据源：独立库 yuedong_user，${VAR:默认值} 形式支持环境变量覆盖
+  # 连接串固定 UTC+8、utf8mb4、关闭 SSL，并为 MySQL 8 打开公钥检索
   datasource:
     driver-class-name: com.mysql.cj.jdbc.Driver
     url: jdbc:mysql://${MYSQL_HOST:127.0.0.1}:${MYSQL_PORT:3306}/yuedong_user?useUnicode=true&characterEncoding=utf8&serverTimezone=Asia/Shanghai&useSSL=false&allowPublicKeyRetrieval=true
     username: ${MYSQL_USERNAME:root}
     password: ${MYSQL_PASSWORD:}
+  # 注册到 Nacos，供网关按服务名 lb://yuedong-user 发现
   cloud:
     nacos:
       discovery:
         server-addr: ${NACOS_ADDR:127.0.0.1:8848}
         register-enabled: true
 
+# MyBatis-Plus：下划线列名自动映射驼峰属性；主键用雪花算法 assign_id 生成
 mybatis-plus:
   configuration:
     map-underscore-to-camel-case: true
@@ -25,12 +31,15 @@ mybatis-plus:
       id-type: assign_id
 
 yuedong:
+  # JWT 签名密钥，必须与网关一致；空值回退到 local profile 的开发密钥
   jwt:
     secret: ${YUDONG_JWT_SECRET:}
+  # 服务间内部调用令牌：其他服务携带它访问本服务的内部接口，有效期 10080 分钟（7 天）
   internal:
     token: ${YUDONG_INTERNAL_TOKEN:}
     expire-minutes: 10080
 
+# 仅暴露 health/info 供网关与运维探活
 management:
   endpoints:
     web:

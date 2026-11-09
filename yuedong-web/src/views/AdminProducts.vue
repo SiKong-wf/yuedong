@@ -1,3 +1,9 @@
+<!--
+  页面：商品管理（AdminProducts）。
+  路由：/admin/products（需要登录且角色为管理员，见 router.js）。
+  依赖接口：getAdminProducts（商品分页）、getProductCategories（分类）、
+  saveProduct（新增）、updateProduct（更新）、changeProductStatus（上下架）。
+-->
 <template>
   <div>
     <div class="toolbar">
@@ -82,6 +88,9 @@
 </template>
 
 <script setup>
+// 商品管理组件职责：分页维护商城商品，支持新增/编辑与上下架。
+// 关键状态：products（当前页商品）、categories（分类字典）、page（分页参数）、
+// form（商品表单，价格以元录入、提交时换算为分；id 为空表示新增）、saving（提交中）。
 import { onMounted, reactive, ref } from 'vue'
 import { ElMessage } from 'element-plus'
 import {
@@ -109,10 +118,12 @@ const form = reactive({
   status: 1
 })
 
+// 金额格式化：分转元
 function yuan(fen) {
   return ((fen || 0) / 100).toFixed(2)
 }
 
+// 重置表单为新增默认值，分类优先取字典第一项
 function reset() {
   form.id = null
   form.categoryId = categories.value[0]?.id || null
@@ -125,11 +136,13 @@ function reset() {
   form.status = 1
 }
 
+// 打开新增弹窗
 function openCreate() {
   reset()
   dialogVisible.value = true
 }
 
+// 打开编辑弹窗：把分价格换算为元填入表单，详情接口未返回故置空
 function openEdit(row) {
   form.id = row.id
   form.categoryId = row.categoryId
@@ -143,12 +156,14 @@ function openEdit(row) {
   dialogVisible.value = true
 }
 
+// 分页加载商品列表
 async function load() {
   const data = await getAdminProducts({ pageNo: page.pageNo, pageSize: page.pageSize })
   products.value = data?.list || []
   page.total = data?.total || 0
 }
 
+// 保存：元转分后组请求体（封面色同时作为 images 首图），有 id 更新、无 id 新增
 async function submit() {
   saving.value = true
   try {
@@ -176,6 +191,7 @@ async function submit() {
   }
 }
 
+// 切换上下架：把当前状态取反（1 上架 <-> 0 下架）后提交，再刷新列表
 async function toggle(row) {
   await changeProductStatus(row.id, row.status === 1 ? 0 : 1)
   ElMessage.success('状态已更新')

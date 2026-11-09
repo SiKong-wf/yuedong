@@ -26,6 +26,7 @@ class FastEmbedEmbeddingFunction:
     """基于 fastembed(ONNX) 的中文向量化，无需 torch。"""
 
     def __init__(self, model_name: str | None = None) -> None:
+        """记录模型名并准备懒加载用的锁，模型在首次调用时才加载。"""
         self.model_name = model_name or settings.embedding_model
         self._model: TextEmbedding | None = None
         self._lock = threading.Lock()

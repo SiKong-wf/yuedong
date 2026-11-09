@@ -1,3 +1,8 @@
+<!--
+  页面：今日概览（Dashboard）。
+  路由：/（需要登录，见 router.js）。
+  依赖接口：getTodayPoints、getMyRank、getSignRecords、getSportRecords（取最近 5 条）、sign（签到）。
+-->
 <template>
   <div>
     <div class="toolbar">
@@ -55,6 +60,9 @@
 </template>
 
 <script setup>
+// 今日概览组件职责：汇总今日积分、赛季排名、连续签到与最近运动，并提供快捷签到入口。
+// 关键状态：today（今日积分）、rank（排名与赛季积分）、signInfo（签到概况）、
+// recent（最近运动列表）、signing（签到请求中，用于按钮 loading）。
 import { onMounted, ref } from 'vue'
 import { ElMessage } from 'element-plus'
 import { getMyRank, getSignRecords, getSportRecords, getTodayPoints, sign } from '../api'
@@ -65,14 +73,17 @@ const signInfo = ref({ continuousDays: 0 })
 const recent = ref([])
 const signing = ref(false)
 
+// 运动记录状态文案映射：0 待计算、1 已计分、2 审核中、3 已失效
 function statusText(status) {
   return { 0: '待计算', 1: '已计分', 2: '审核中', 3: '已失效' }[status] || '-'
 }
 
+// 状态对应的标签颜色：已计分绿色、审核中橙色、已失效红色，其余灰色
 function statusType(status) {
   return { 1: 'success', 2: 'warning', 3: 'danger' }[status] || 'info'
 }
 
+// 并行加载概览所需的四份数据，任一失败会中断并显示提示
 async function load() {
   const [t, r, s, records] = await Promise.all([
     getTodayPoints(),
@@ -86,6 +97,7 @@ async function load() {
   recent.value = records?.list || []
 }
 
+// 签到：成功后提示获得积分并重新加载概览数据（签到结果含最新总分）
 async function doSign() {
   signing.value = true
   try {

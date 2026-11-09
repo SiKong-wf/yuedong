@@ -33,23 +33,52 @@ class MemoryRepository:
             source_message_id: int | None = None,
             valid_from: datetime | None = None,
             expires_at: datetime | None = None,
+            canonical_key: str | None = None,
+            canonical_source: str | None = None,
     ) -> Memory:
-        """按 (user_id, memory_key) 新增或更新记忆。
+        """按 (user_id, canonical_key) 新增或更新记忆。
 
+        canonical_key 为空时回退到旧的 memory_key 精确匹配，兼容脚本/旧调用。
         更新时先把旧值写入 agent_memory_history 再覆盖，version +1，状态重置为 active，
         这样“忘记后又重新提到”的记忆能复活。只 flush 不 commit，由调用方控制事务。
         """
-        memory = await session.scalar(
-            select(Memory).where(
-                Memory.user_id == user_id,
-                Memory.memory_key == memory_key,
-            )
-        )
         now = utcnow()
+        memory = None
+        if canonical_key:
+            # 优先复用 active 行；没有则找最近一条历史行（deleted/superseded）复活
+            memory = await session.scalar(
+                select(Memory)
+                .where(
+                    Memory.user_id == user_id,
+                    Memory.canonical_key == canonical_key,
+                    Memory.status == "active",
+                )
+                .limit(1)
+            )
+            if memory is None:
+                memory = await session.scalar(
+                    select(Memory)
+                    .where(
+                        Memory.user_id == user_id,
+                        Memory.canonical_key == canonical_key,
+                    )
+                    .order_by(Memory.updated_at.desc())
+                    .limit(1)
+                )
+        else:
+            memory = await session.scalar(
+                select(Memory).where(
+                    Memory.user_id == user_id,
+                    Memory.memory_key == memory_key,
+                )
+            )
+
         if memory is None:
             memory = Memory(
                 user_id=user_id,
                 memory_key=memory_key,
+                canonical_key=canonical_key,
+                canonical_source=canonical_source,
                 memory_type=memory_type,
                 value=value,
                 confidence=confidence,
@@ -78,6 +107,9 @@ class MemoryRepository:
             created_at=now,
         ))
         memory.memory_type = memory_type
+        # memory_key 保留首次写入的原始命名；canonical_key 才是身份
+        memory.canonical_key = canonical_key or memory.canonical_key
+        memory.canonical_source = canonical_source or memory.canonical_source
         memory.value = value
         memory.confidence = confidence
         memory.version += 1
@@ -98,11 +130,14 @@ class MemoryRepository:
             query_embedding: list[float],
             top_k: int = 5,
             ef_search: int = 40,
+            track_access: bool = True,
     ) -> list[dict[str, Any]]:
-        """HNSW 召回候选，再用新鲜度/访问频率/置信度重排，并更新访问统计。
+        """HNSW 召回候选，再用新鲜度/访问频率/置信度重排。
 
+        track_access=True 时更新访问统计（聊天注入上下文）；
+        抽取/forget 的候选召回必须传 False，避免污染频率排序。
         返回按综合得分倒序的前 top_k 条（含 distance/score/valid_from 等字段），
-        阈值过滤由调用方（context._memory_block）负责。
+        阈值过滤由调用方负责。
         """
         await session.execute(text(f"SET LOCAL hnsw.ef_search = {max(1, min(ef_search, 1000))}"))
         await session.execute(text("SET LOCAL hnsw.iterative_scan = relaxed_order"))
@@ -144,16 +179,18 @@ class MemoryRepository:
 
         ranked.sort(key=lambda item: item[0], reverse=True)
         selected = ranked[:max(1, min(top_k, 20))]
-        # 只有真正注入上下文的记忆才计入访问统计，避免候选集污染新鲜度
-        for _, _, memory in selected:
-            memory.access_count = (memory.access_count or 0) + 1
-            memory.last_accessed_at = now
-        await session.flush()
+        # 只有真正注入聊天上下文的记忆才计入访问统计，避免候选集污染新鲜度
+        if track_access:
+            for _, _, memory in selected:
+                memory.access_count = (memory.access_count or 0) + 1
+                memory.last_accessed_at = now
+            await session.flush()
 
         return [
             {
                 "id": memory.id,
                 "memory_key": memory.memory_key,
+                "canonical_key": memory.canonical_key or memory.memory_key,
                 "memory_type": memory.memory_type,
                 "value": memory.value,
                 "confidence": float(memory.confidence),
@@ -181,12 +218,52 @@ class MemoryRepository:
         return list(await session.scalars(stmt))
 
     @staticmethod
+    async def list_keys(
+            session: AsyncSession,
+            user_id: int,
+            limit: int = 200,
+    ) -> list[dict[str, Any]]:
+        """返回紧凑的 active 记忆身份列表，供抽取提示词展示已有 key。"""
+        stmt = (
+            select(Memory.canonical_key, Memory.memory_key, Memory.memory_type)
+            .where(Memory.user_id == user_id, Memory.status == "active")
+            .order_by(Memory.updated_at.desc())
+            .limit(max(1, min(limit, 500)))
+        )
+        rows = (await session.execute(stmt)).all()
+        return [
+            {
+                "canonical_key": canonical_key or memory_key,
+                "memory_key": memory_key,
+                "memory_type": memory_type,
+            }
+            for canonical_key, memory_key, memory_type in rows
+        ]
+
+    @staticmethod
     async def delete_by_key(session: AsyncSession, user_id: int, memory_key: str) -> bool:
-        """按 key 软删除（配合用户“忘掉这个”的指令），返回是否命中。"""
+        """按原始 memory_key 软删除，保留给旧调用/精确 key 场景。"""
         memory = await session.scalar(
             select(Memory).where(
                 Memory.user_id == user_id,
                 Memory.memory_key == memory_key,
+                Memory.status == "active",
+            )
+        )
+        if memory is None:
+            return False
+        memory.status = "deleted"
+        memory.updated_at = utcnow()
+        await session.flush()
+        return True
+
+    @staticmethod
+    async def delete_by_canonical(session: AsyncSession, user_id: int, canonical_key: str) -> bool:
+        """按 canonical_key 软删除，返回是否命中。"""
+        memory = await session.scalar(
+            select(Memory).where(
+                Memory.user_id == user_id,
+                Memory.canonical_key == canonical_key,
                 Memory.status == "active",
             )
         )

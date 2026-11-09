@@ -25,6 +25,7 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
+    text,
 )
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
@@ -123,12 +124,34 @@ class ConversationSummary(Base):
 
 
 class Memory(Base):
-    """长期记忆表：user_id + memory_key 唯一，向量列用于语义召回。"""
+    """长期记忆表：canonical_key 做系统身份，memory_key 保留模型原始命名。"""
 
     __tablename__ = "agent_memory"
     __table_args__ = (
         UniqueConstraint("user_id", "memory_key", name="uk_memory_user_key"),
         Index("idx_memory_user_type", "user_id", "memory_type", "status"),
+        Index("idx_memory_canonical", "user_id", "canonical_key"),
+        # 只约束 active，允许 superseded/deleted 行保留同一个 canonical_key 作为历史
+        Index(
+            "uk_memory_user_canonical_active",
+            "user_id",
+            "canonical_key",
+            unique=True,
+            postgresql_where=text("status = 'active' AND canonical_key IS NOT NULL"),
+        ),
+        # pg_trgm：给 forget 的 key/value 模糊匹配用
+        Index(
+            "idx_memory_value_trgm",
+            "value",
+            postgresql_using="gin",
+            postgresql_ops={"value": "gin_trgm_ops"},
+        ),
+        Index(
+            "idx_memory_key_trgm",
+            "memory_key",
+            postgresql_using="gin",
+            postgresql_ops={"memory_key": "gin_trgm_ops"},
+        ),
         # HNSW：m=16 控制每个节点的邻居数（召回/内存折中），ef_construction=64
         # 控制建索引时的候选队列长度；向量已按余弦距离使用，故用 vector_cosine_ops
         Index(
@@ -142,7 +165,12 @@ class Memory(Base):
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
     user_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    # 模型原始 key，保留用于展示/审计；身份判断用 canonical_key
     memory_key: Mapped[str] = mapped_column(String(64), nullable=False)
+    # 系统统一身份，例如 profile.name；老数据回填前允许为空
+    canonical_key: Mapped[str | None] = mapped_column(String(128))
+    # alias / fallback / canonical / manual
+    canonical_source: Mapped[str | None] = mapped_column(String(16))
     memory_type: Mapped[str] = mapped_column(String(32), nullable=False)
     value: Mapped[str] = mapped_column(Text, nullable=False)
     confidence: Mapped[float] = mapped_column(Numeric(3, 2), nullable=False, default=0.80)
@@ -219,13 +247,52 @@ class MemoryDecision(Base):
     scope: Mapped[str | None] = mapped_column(String(16))
     memory_type: Mapped[str | None] = mapped_column(String(32))
     memory_key: Mapped[str | None] = mapped_column(String(64))
+    canonical_key: Mapped[str | None] = mapped_column(String(128))
     value: Mapped[str | None] = mapped_column(Text)
     confidence: Mapped[float | None] = mapped_column(Numeric(3, 2))
     sensitivity: Mapped[str | None] = mapped_column(String(16))
-    # applied / skipped / invalid_key / dynamic_data / low_confidence 等
+    # 抽取/forget 的匹配策略：alias / fallback / key / value / trgm / vector
+    match_strategy: Mapped[str | None] = mapped_column(String(32))
+    # forget 歧义时保存候选列表，便于前端确认
+    candidates_json: Mapped[Any | None] = mapped_column(JSONB)
+    # applied / skipped / invalid_key / dynamic_data / low_confidence /
+    # forgotten / forget_not_found / forget_ambiguous 等
     validation_result: Mapped[str | None] = mapped_column(String(32))
     applied_memory_id: Mapped[int | None] = mapped_column(BigInteger)
     created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+
+
+class MemoryKeyAlias(Base):
+    """记忆 key 别名表：把模型自由写法和统一身份 canonical_key 解耦。"""
+
+    __tablename__ = "agent_memory_key_alias"
+    __table_args__ = (
+        UniqueConstraint("alias", name="uk_memory_alias"),
+        Index(
+            "idx_alias_trgm",
+            "alias",
+            postgresql_using="gin",
+            postgresql_ops={"alias": "gin_trgm_ops"},
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    # 别名统一小写；中文别名也可保存
+    alias: Mapped[str] = mapped_column(String(64), nullable=False)
+    # 统一身份，例如 profile.name
+    canonical_key: Mapped[str] = mapped_column(String(128), nullable=False)
+    # 可选的类型约束；为空表示不限制
+    memory_type: Mapped[str | None] = mapped_column(String(32))
+    # active / disabled
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="active")
+    # seed / manual
+    source: Mapped[str] = mapped_column(String(32), nullable=False, default="seed")
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+    updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=utcnow
     )
 

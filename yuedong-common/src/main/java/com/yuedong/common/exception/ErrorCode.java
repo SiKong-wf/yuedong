@@ -1,5 +1,17 @@
+/*
+ * 文件说明：全局错误码常量。
+ * 所属层：yuedong-common 异常体系。
+ * 被调用方：BizException 构造、GlobalExceptionHandler、各服务业务校验。
+ * 依赖：无。
+ */
 package com.yuedong.common.exception;
 
+/**
+ * 错误码定义。
+ *
+ * <p>2xx/4xx/5xx 段直接复用 HTTP 语义；业务错误码采用 4xxxx 段，
+ * 前三位与服务或资源对应（如 404xx 表示资源不存在），便于前端按码处理。</p>
+ */
 public final class ErrorCode {
     public static final int SUCCESS = 200;
     public static final int BAD_REQUEST = 400;
@@ -22,6 +34,9 @@ public final class ErrorCode {
 
     public static final int SERVER_BUSY = 42900;
 
+    /**
+     * 工具类禁止实例化。
+     */
     private ErrorCode() {
     }
 }

@@ -1,3 +1,8 @@
+<!--
+  页面：我的订单（Orders）。
+  路由：/orders（需要登录，见 router.js）。
+  依赖接口：getOrders（分页，可按状态过滤）、payOrder（模拟支付）、cancelOrder（取消并退回库存与优惠券）。
+-->
 <template>
   <div>
     <div class="toolbar">
@@ -59,6 +64,8 @@
 </template>
 
 <script setup>
+// 我的订单页组件职责：按状态分页展示订单，对待支付订单提供模拟支付与取消。
+// 关键状态：orders（当前页订单）、status（状态过滤：0 待支付、1 已支付、2 已取消、3 已完成）、page（分页参数）。
 import { onMounted, reactive, ref } from 'vue'
 import { ElMessage } from 'element-plus'
 import { cancelOrder, getOrders, payOrder } from '../api'
@@ -67,18 +74,22 @@ const orders = ref([])
 const status = ref(null)
 const page = reactive({ pageNo: 1, pageSize: 10, total: 0 })
 
+// 金额格式化：后端以分为单位存储，展示时换算为元并保留两位小数
 function yuan(fen) {
   return ((fen || 0) / 100).toFixed(2)
 }
 
+// 订单状态文案映射
 function statusText(value) {
   return { 0: '待支付', 1: '已支付', 2: '已取消', 3: '已完成' }[value] || '-'
 }
 
+// 订单状态标签颜色：待支付橙色、已支付绿色、已取消/已完成灰色
 function statusType(value) {
   return { 0: 'warning', 1: 'success', 2: 'info', 3: '' }[value] || 'info'
 }
 
+// 分页加载订单；status 为 null 时不传，表示全部状态
 async function load() {
   const data = await getOrders({
     pageNo: page.pageNo,
@@ -89,12 +100,14 @@ async function load() {
   page.total = data?.total || 0
 }
 
+// 模拟支付：仅待支付订单可操作，成功后刷新列表
 async function pay(row) {
   await payOrder(row.id)
   ElMessage.success('模拟支付成功')
   await load()
 }
 
+// 取消订单：后端会回退库存与已占用的优惠券，成功后刷新列表
 async function cancel(row) {
   await cancelOrder(row.id)
   ElMessage.success('订单已取消，库存和优惠券已退回')

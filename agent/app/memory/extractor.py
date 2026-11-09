@@ -12,12 +12,15 @@ import json
 import logging
 import re
 from datetime import timedelta
+from typing import Any
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..config import settings
 from ..embeddings import FastEmbedEmbeddingFunction
+from .canonical import resolve_canonical_key
+from .forget import resolve_forget_candidates
 from .llm import chat_json
 from .memory_repository import MemoryRepository
 from .models import Conversation, MemoryDecision, Message, utcnow
@@ -41,6 +44,85 @@ ALLOWED_TYPES = {"preference", "constraint", "goal", "profile"}
 KEY_PATTERN = re.compile(r"^[a-z][a-z0-9_]{1,63}$")
 # 会随时间变化的业务数据一律不入长期记忆，避免几轮对话后变成错误事实
 DYNAMIC_PATTERN = re.compile(r"积分|排名|库存|余额|订单号|token|密码|身份证|银行卡", re.IGNORECASE)
+
+
+def _memory_payload(memory: Any, canonical_key: str | None = None) -> dict[str, Any]:
+    """把 ORM 记忆压成提示词里的小对象，value 截断避免撑爆预算。"""
+    return {
+        "key": memory.memory_key,
+        "canonical_key": canonical_key or memory.canonical_key or memory.memory_key,
+        "type": memory.memory_type,
+        "value": (memory.value or "")[:160],
+    }
+
+
+async def build_extraction_memory_context(
+        session: AsyncSession,
+        user_id: int,
+        user_message: str,
+        embedder: FastEmbedEmbeddingFunction,
+) -> dict[str, str]:
+    """构造抽取提示词的三段已有记忆：全量 key、相关 value、最近变更 value。
+
+    相关召回只用于给抽取器参考，不更新 access_count；不相关的老记忆最多出现在
+    key 列表里，不会把完整 value 塞进提示词。
+    """
+    keys = await MemoryRepository.list_keys(
+        session, user_id, limit=settings.memory_extract_key_limit,
+    )
+    recent = await MemoryRepository.list_active(
+        session, user_id, limit=settings.memory_extract_recent_k,
+    )
+
+    relevant_payload: list[dict[str, Any]] = []
+    if user_message.strip():
+        query_vector = (await asyncio.to_thread(
+            embedder.embed_query, [user_message[:2000]],
+        ))[0]
+        rows = await MemoryRepository.search(
+            session,
+            user_id,
+            query_vector,
+            top_k=settings.memory_extract_relevant_k,
+            track_access=False,
+        )
+        relevant_payload = [
+            {
+                "id": row["id"],
+                "key": row["memory_key"],
+                "canonical_key": row.get("canonical_key") or row["memory_key"],
+                "type": row.get("memory_type"),
+                "value": (row.get("value") or "")[:160],
+            }
+            for row in rows
+            if row.get("distance", 1.0) <= settings.memory_extract_max_distance
+        ]
+
+    seen_ids = {item["id"] for item in relevant_payload}
+    recent_payload = [
+        _memory_payload(memory)
+        for memory in recent
+        if memory.id not in seen_ids
+    ]
+
+    key_labels = []
+    for item in keys:
+        canonical = item["canonical_key"]
+        raw = item["memory_key"]
+        key_labels.append(
+            f"{canonical} ({raw})" if canonical != raw else canonical
+        )
+    keys_text = ", ".join(key_labels) if key_labels else "（无）"
+    # key 列表也设上限，避免几百个 key 把提示词撑大
+    key_budget = max(500, settings.memory_extract_context_max_chars // 5)
+    if len(keys_text) > key_budget:
+        keys_text = keys_text[:key_budget] + " ..."
+
+    return {
+        "keys": keys_text,
+        "relevant": json.dumps(relevant_payload, ensure_ascii=False, default=str),
+        "recent": json.dumps(recent_payload, ensure_ascii=False, default=str),
+    }
 
 
 async def extract_memories(
@@ -96,17 +178,20 @@ async def extract_memories(
         .order_by(Message.seq.desc())
         .limit(1)
     )
-    # 把已有记忆摘要一起给模型，便于判断该 save 还是 update
-    existing = await MemoryRepository.list_active(session, user_id, limit=20)
-
+    user_text = user_message.content if user_message else ""
+    embedder = FastEmbedEmbeddingFunction()
+    memory_context = await build_extraction_memory_context(
+        session, user_id, user_text, embedder,
+    )
     prompt = (
-        "已有记忆：\n"
-        + json.dumps(
-            [{"key": item.memory_key, "value": item.value} for item in existing],
-            ensure_ascii=False,
-        )
+        "已有记忆键（用于 update/forget，raw key 在括号里）：\n"
+        + memory_context["keys"]
+        + "\n\n相关记忆（按当前问题召回，含 value）：\n"
+        + memory_context["relevant"]
+        + "\n\n最近变更（含 value）：\n"
+        + memory_context["recent"]
         + "\n\n用户：\n"
-        + (user_message.content[:2000] if user_message else "")
+        + user_text[:2000]
         + "\n\n助手：\n"
         + assistant.content[:3000]
     )
@@ -114,8 +199,6 @@ async def extract_memories(
     items = data.get("memories")
     if not isinstance(items, list):
         items = []
-
-    embedder = FastEmbedEmbeddingFunction()
     # 单轮最多处理 10 条提议，防止模型输出异常大时拖慢任务
     for item in items[:10]:
         if not isinstance(item, dict):
@@ -169,21 +252,51 @@ async def extract_memories(
             validation = "skipped"
         elif scope != "long_term":
             validation = "skipped_scope"
+        elif action == "forget":
+            # forget 不要求模型给出精确 key/value：由确定性候选召回兜底
+            resolution = await resolve_forget_candidates(
+                session,
+                user_id,
+                user_text,
+                model_key=memory_key or None,
+                model_value=value or None,
+            )
+            if resolution.auto_delete_memory_id is not None:
+                deleted = await MemoryRepository.delete(
+                    session, user_id, resolution.auto_delete_memory_id,
+                )
+                validation = "forgotten" if deleted else "forget_not_found"
+                decision.applied_memory_id = (
+                    resolution.auto_delete_memory_id if deleted else None
+                )
+                decision.match_strategy = resolution.strategy
+                decision.canonical_key = (
+                    resolution.candidates[0].canonical_key if resolution.candidates else None
+                )
+            elif resolution.candidates:
+                validation = "forget_ambiguous"
+                decision.match_strategy = resolution.candidates[0].strategy
+                decision.canonical_key = resolution.candidates[0].canonical_key
+                decision.candidates_json = resolution.to_dict()
+            else:
+                validation = "forget_not_found"
         elif not KEY_PATTERN.match(memory_key):
             validation = "invalid_key"
         elif not value or len(value) > 300:
             validation = "invalid_value"
         elif DYNAMIC_PATTERN.search(value) or DYNAMIC_PATTERN.search(memory_key):
             validation = "dynamic_data"
-        elif action == "forget":
-            deleted = await MemoryRepository.delete_by_key(session, user_id, memory_key)
-            validation = "forgotten" if deleted else "forget_not_found"
         elif memory_type not in ALLOWED_TYPES:
             validation = "invalid_type"
         elif confidence < 0.6:
             validation = "low_confidence"
 
         if validation == "applied":
+            canonical_key, canonical_source = await resolve_canonical_key(
+                session, memory_type, memory_key,
+            )
+            decision.canonical_key = canonical_key
+            decision.match_strategy = canonical_source
             vector = (await asyncio.to_thread(embedder, [value]))[0]
             memory = await MemoryRepository.upsert(
                 session,
@@ -196,10 +309,25 @@ async def extract_memories(
                 source_conversation_id=conversation_id,
                 source_message_id=assistant_message_id,
                 expires_at=expires_at,
+                canonical_key=canonical_key,
+                canonical_source=canonical_source,
             )
             decision.applied_memory_id = memory.id
 
         decision.validation_result = validation
+
+    # 抽取期间用户可能删除了会话；会话被软删除后丢弃本次结果，避免清理完又写回审计/记忆
+    still_active = await session.scalar(
+        select(Conversation.id).where(
+            Conversation.id == conversation_id,
+            Conversation.user_id == user_id,
+            Conversation.deleted_at.is_(None),
+        )
+    )
+    if still_active is None:
+        await session.rollback()
+        logger.info("会话已删除，丢弃本次记忆抽取 conversation=%s", conversation_id)
+        return False
 
     await session.commit()
     logger.info(

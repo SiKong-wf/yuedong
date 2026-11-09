@@ -13,11 +13,13 @@
     <name>yuedong-api</name>
 
     <dependencies>
+        <!-- 依赖公共库以复用统一响应体与分页对象 -->
         <dependency>
             <groupId>com.yuedong</groupId>
             <artifactId>yuedong-common</artifactId>
             <version>${project.version}</version>
         </dependency>
+        <!-- 仅声明 Feign 注解与接口，具体实现由各业务服务的 starter 提供 -->
         <dependency>
             <groupId>org.springframework.cloud</groupId>
             <artifactId>spring-cloud-starter-openfeign</artifactId>

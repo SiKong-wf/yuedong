@@ -1,3 +1,8 @@
+<!--
+  页面：登录（Login）。
+  路由：/login（无需登录；已登录用户访问会被 router.js 守卫重定向到首页）。
+  依赖接口：auth/login（经 store.js 的 auth.login 调用），失败提示由 request.js 统一处理。
+-->
 <template>
   <div class="login-page">
     <div class="login-card">
@@ -23,6 +28,8 @@
 </template>
 
 <script setup>
+// 登录页组件职责：收集用户名密码并完成登录。
+// 关键状态：form（表单，默认填充演示账号）、loading（提交中禁用按钮）。
 import { reactive, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
@@ -31,8 +38,10 @@ import { useAuthStore } from '../store'
 const router = useRouter()
 const auth = useAuthStore()
 const loading = ref(false)
+// 预填演示账号，方便本地体验；管理员可用 admin / admin123
 const form = reactive({ username: 'user', password: 'user123' })
 
+// 提交登录：校验必填 -> 调用 store 登录（写入 token 与用户信息）-> 跳转首页
 async function submit() {
   if (!form.username || !form.password) {
     ElMessage.warning('请输入用户名和密码')

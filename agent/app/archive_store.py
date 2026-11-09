@@ -28,6 +28,7 @@ class LocalArchiveStore:
     """本地目录存储，key 视为相对路径。"""
 
     def __init__(self, base: Path) -> None:
+        """指定归档根目录并确保其存在。"""
         self.base = base
         self.base.mkdir(parents=True, exist_ok=True)
 
@@ -56,6 +57,7 @@ class S3ArchiveStore:
     """S3 兼容存储（MinIO 等自建服务通过 endpoint_url 与 path 风格寻址）。"""
 
     def __init__(self) -> None:
+        """按配置创建 S3 客户端；缺少 bucket 配置时抛 ValueError。"""
         if not settings.s3_bucket:
             raise ValueError("ARCHIVE_BACKEND=s3 但未配置 S3_BUCKET")
         import boto3

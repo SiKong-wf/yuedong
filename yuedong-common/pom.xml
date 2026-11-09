@@ -13,6 +13,7 @@
     <name>yuedong-common</name>
 
     <dependencies>
+        <!-- 公共库只依赖基础 Spring API，不引 starter，避免把 Web 容器带给引用方 -->
         <dependency>
             <groupId>org.springframework</groupId>
             <artifactId>spring-web</artifactId>
@@ -21,11 +22,13 @@
             <groupId>org.springframework</groupId>
             <artifactId>spring-context</artifactId>
         </dependency>
+        <!-- Servlet API 由运行时容器提供，故为 provided -->
         <dependency>
             <groupId>jakarta.servlet</groupId>
             <artifactId>jakarta.servlet-api</artifactId>
             <scope>provided</scope>
         </dependency>
+        <!-- JWT：api 编译期可见，impl 与 jackson 仅运行期需要 -->
         <dependency>
             <groupId>io.jsonwebtoken</groupId>
             <artifactId>jjwt-api</artifactId>
@@ -40,6 +43,7 @@
             <artifactId>jjwt-jackson</artifactId>
             <scope>runtime</scope>
         </dependency>
+        <!-- Lombok 编译期生效，不向使用方传递 -->
         <dependency>
             <groupId>org.projectlombok</groupId>
             <artifactId>lombok</artifactId>

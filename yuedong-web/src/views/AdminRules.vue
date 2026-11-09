@@ -1,3 +1,8 @@
+<!--
+  页面：积分规则管理（AdminRules）。
+  路由：/admin/rules（需要登录且角色为管理员，见 router.js）。
+  依赖接口：getRules（规则列表）、getSportTypes（运动类型字典）、saveRule（新增）、updateRule（更新）。
+-->
 <template>
   <div>
     <div class="toolbar">
@@ -77,6 +82,9 @@
 </template>
 
 <script setup>
+// 积分规则管理组件职责：维护每种运动的计分单位、单位积分与单次/每日上限。
+// 关键状态：rules（规则列表）、types（运动类型字典）、form（规则表单，id 为空表示新增）、
+// dialogVisible/saving（弹窗与提交状态）。
 import { onMounted, reactive, ref } from 'vue'
 import { ElMessage } from 'element-plus'
 import { getRules, getSportTypes, saveRule, updateRule } from '../api'
@@ -97,10 +105,12 @@ const form = reactive({
   remark: ''
 })
 
+// 由运动类型 id 取名称，字典缺失时回退为「类型{id}」
 function typeName(id) {
   return types.value.find((t) => t.id === id)?.name || `类型${id}`
 }
 
+// 重置为默认规则（新增前调用），运动类型优先取字典第一项
 function reset() {
   form.id = null
   form.sportType = types.value[0]?.id || 1
@@ -113,20 +123,24 @@ function reset() {
   form.remark = ''
 }
 
+// 打开新增弹窗
 function openCreate() {
   reset()
   dialogVisible.value = true
 }
 
+// 打开编辑弹窗：把当前行数据整体填入表单（保留 id 用于区分更新）
 function openEdit(row) {
   Object.assign(form, row)
   dialogVisible.value = true
 }
 
+// 加载全部规则（规则数量少，未做分页）
 async function load() {
   rules.value = await getRules()
 }
 
+// 保存：表单去掉 id 后作为请求体，有 id 走更新、无 id 走新增
 async function submit() {
   saving.value = true
   try {

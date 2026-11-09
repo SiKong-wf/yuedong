@@ -13,6 +13,7 @@
     <name>yuedong-points</name>
 
     <dependencies>
+        <!-- 公共库 + 契约：积分服务通过 Feign 读取用户与运动信息 -->
         <dependency>
             <groupId>com.yuedong</groupId>
             <artifactId>yuedong-common</artifactId>
@@ -40,14 +41,17 @@
             <artifactId>springdoc-openapi-starter-webmvc-ui</artifactId>
             <version>2.5.0</version>
         </dependency>
+        <!-- 消费运动记录消息，异步计算积分 -->
         <dependency>
             <groupId>org.springframework.boot</groupId>
             <artifactId>spring-boot-starter-amqp</artifactId>
         </dependency>
+        <!-- Redis：签到 BitMap、实时榜单 ZSet、每日积分上限计数 -->
         <dependency>
             <groupId>org.springframework.boot</groupId>
             <artifactId>spring-boot-starter-data-redis</artifactId>
         </dependency>
+        <!-- Feign + 负载均衡：跨服务调用需要按服务名解析实例 -->
         <dependency>
             <groupId>org.springframework.cloud</groupId>
             <artifactId>spring-cloud-starter-openfeign</artifactId>

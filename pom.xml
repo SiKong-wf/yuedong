@@ -18,16 +18,25 @@
     <name>yuedong</name>
     <description>悦动运动打卡与积分平台</description>
 
+    <!-- 聚合模块：父工程只做版本与构建约束，不产出代码 -->
     <modules>
+        <!-- 公共基础库：统一响应、异常、JWT 工具、用户上下文 -->
         <module>yuedong-common</module>
+        <!-- 服务间调用契约：Feign 客户端与共享 DTO -->
         <module>yuedong-api</module>
+        <!-- 统一入口：路由转发、JWT 鉴权、限流，基于 WebFlux -->
         <module>yuedong-gateway</module>
+        <!-- 用户与认证服务，端口 8081 -->
         <module>yuedong-user</module>
+        <!-- 运动记录服务，端口 8082，通过 MQ 触发积分计算 -->
         <module>yuedong-sport</module>
+        <!-- 积分、签到与榜单服务，端口 8083 -->
         <module>yuedong-points</module>
+        <!-- 商品、优惠券与订单服务，端口 8084 -->
         <module>yuedong-product</module>
     </modules>
 
+    <!-- 统一版本基线：Spring Cloud / Alibaba 版本需与 Boot 3.2.5 对应，不可单独升级 -->
     <properties>
         <java.version>17</java.version>
         <spring-cloud.version>2023.0.1</spring-cloud.version>
@@ -39,8 +48,10 @@
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
     </properties>
 
+    <!-- 依赖版本集中管理：子模块只声明 groupId/artifactId，不写版本号 -->
     <dependencyManagement>
         <dependencies>
+            <!-- Spring Cloud BOM：网关、负载均衡、OpenFeign -->
             <dependency>
                 <groupId>org.springframework.cloud</groupId>
                 <artifactId>spring-cloud-dependencies</artifactId>
@@ -48,6 +59,7 @@
                 <type>pom</type>
                 <scope>import</scope>
             </dependency>
+            <!-- Spring Cloud Alibaba BOM：Nacos 服务注册与发现 -->
             <dependency>
                 <groupId>com.alibaba.cloud</groupId>
                 <artifactId>spring-cloud-alibaba-dependencies</artifactId>
@@ -55,11 +67,13 @@
                 <type>pom</type>
                 <scope>import</scope>
             </dependency>
+            <!-- MyBatis-Plus：ORM 与分页，业务服务统一使用 -->
             <dependency>
                 <groupId>com.baomidou</groupId>
                 <artifactId>mybatis-plus-spring-boot3-starter</artifactId>
                 <version>${mybatis-plus.version}</version>
             </dependency>
+            <!-- JJWT 三件套：api 编译期、impl 与 jackson 运行期，供网关与各服务签发/校验令牌 -->
             <dependency>
                 <groupId>io.jsonwebtoken</groupId>
                 <artifactId>jjwt-api</artifactId>
@@ -78,6 +92,7 @@
         </dependencies>
     </dependencyManagement>
 
+    <!-- 插件管理：子模块只声明插件即可继承版本，用于打可执行 Spring Boot jar -->
     <build>
         <pluginManagement>
             <plugins>

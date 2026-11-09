@@ -1,3 +1,4 @@
+# 积分服务：积分流水、签到、赛季榜单，端口 8083
 server:
   port: 8083
 
@@ -6,17 +7,21 @@ spring:
     name: yuedong-points
   profiles:
     active: local
+  # 独立库 yuedong_points，存储积分账本与榜单归档
   datasource:
     driver-class-name: com.mysql.cj.jdbc.Driver
     url: jdbc:mysql://${MYSQL_HOST:127.0.0.1}:${MYSQL_PORT:3306}/yuedong_points?useUnicode=true&characterEncoding=utf8&serverTimezone=Asia/Shanghai&useSSL=false&allowPublicKeyRetrieval=true
     username: ${MYSQL_USERNAME:root}
     password: ${MYSQL_PASSWORD:}
+  # Redis：签到 BitMap、实时榜单 ZSet、每日积分上限计数，固定使用 0 号库
   data:
     redis:
       host: ${REDIS_HOST:127.0.0.1}
       port: ${REDIS_PORT:6379}
       password: ${REDIS_PASSWORD:}
       database: 0
+  # RabbitMQ 消费端：接收运动服务的计分消息
+  # 重试 3 次、间隔 1s 起指数退避；重试耗尽后不再重新入队，避免毒消息死循环
   rabbitmq:
     host: ${RABBITMQ_HOST:127.0.0.1}
     port: ${RABBITMQ_PORT:5672}
@@ -37,6 +42,7 @@ spring:
         server-addr: ${NACOS_ADDR:127.0.0.1:8848}
         register-enabled: true
 
+# 下划线转驼峰；积分流水主键由数据库自增（账本表按自增 id 排序）
 mybatis-plus:
   configuration:
     map-underscore-to-camel-case: true
@@ -46,7 +52,9 @@ mybatis-plus:
 
 yuedong:
   points:
+    # 单用户每日可获得的积分总上限，超出部分不再入账
     daily-total-cap: 100
+  # 服务间内部调用令牌，与用户服务保持一致
   internal:
     token: ${YUDONG_INTERNAL_TOKEN:}
 

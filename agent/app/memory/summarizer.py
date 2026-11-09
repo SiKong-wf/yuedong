@@ -113,6 +113,19 @@ async def summarize_conversation(
     summary["covered_until_seq"] = messages[-1].seq
     summary["version"] = (latest.version + 1) if latest else 1
 
+    # 摘要生成期间用户可能删除了会话；丢弃结果，避免清理完成后又写回摘要
+    still_active = await session.scalar(
+        select(Conversation.id).where(
+            Conversation.id == conversation_id,
+            Conversation.user_id == user_id,
+            Conversation.deleted_at.is_(None),
+        )
+    )
+    if still_active is None:
+        await session.rollback()
+        logger.info("会话已删除，丢弃本次摘要 conversation=%s", conversation_id)
+        return False
+
     session.add(ConversationSummary(
         conversation_id=conversation_id,
         user_id=user_id,

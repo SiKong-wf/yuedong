@@ -1,3 +1,12 @@
+"""记忆与归档的周期性维护：过期、衰减、归档清理、空闲会话归档。
+
+在架构中的角色：L2 记忆的生命周期治理，避免记忆无限膨胀、避免过时事实长期高置信度，
+并控制归档文件的保留与产出。
+
+被谁调用：memory/jobs.py 的 memory_maintenance 任务（默认每小时）。
+依赖：config.settings（衰减/保留参数）、archive_store、job_repository。
+"""
+
 import logging
 from datetime import timedelta
 
@@ -13,6 +22,7 @@ logger = logging.getLogger(__name__)
 
 
 async def expire_memories(session: AsyncSession) -> int:
+    """把已过 expires_at 的 active 记忆置为 expired，返回处理条数。"""
     now = utcnow()
     result = await session.execute(
         update(Memory)
@@ -28,6 +38,12 @@ async def expire_memories(session: AsyncSession) -> int:
 
 
 async def decay_memories(session: AsyncSession) -> int:
+    """对长期未访问的记忆按周期做置信度衰减（每次 ×0.9，不低于下限）。
+
+    只处理“90 天未访问（或从未访问且创建超 90 天）”且“本周期内未更新”的记忆，
+    防止同一记忆每轮维护都重复衰减；衰减前写入历史版本，version +1。
+    返回实际衰减的条数。
+    """
     now = utcnow()
     decay_before = now - timedelta(days=settings.memory_decay_after_days)
     update_before = now - timedelta(days=settings.memory_decay_interval_days)
@@ -47,6 +63,7 @@ async def decay_memories(session: AsyncSession) -> int:
             settings.memory_min_confidence_floor,
             round(old_confidence * 0.9, 2),
         )
+        # 已到下限（0.30）就不再写历史版本，避免无意义地刷 version
         if new_confidence >= old_confidence:
             continue
         session.add(MemoryHistory(
@@ -69,6 +86,11 @@ async def decay_memories(session: AsyncSession) -> int:
 
 
 async def archive_expired(session: AsyncSession) -> int:
+    """删除超过保留期的归档对象，并把记录标记为 deleted。
+
+    单条删除失败只记日志不中断整批；对象不存在也视为成功（存档存储删除是幂等的）。
+    返回成功清理的条数。
+    """
     now = utcnow()
     rows = list(await session.scalars(
         select(AgentArchive).where(
@@ -87,6 +109,7 @@ async def archive_expired(session: AsyncSession) -> int:
             row.status = "deleted"
             cleaned += 1
         except Exception:
+            # 存储异常时不改状态，下一轮维护再重试
             logger.exception("归档过期清理失败 archive=%s", row.id)
     if cleaned:
         await session.commit()
@@ -94,6 +117,11 @@ async def archive_expired(session: AsyncSession) -> int:
 
 
 async def archive_idle_conversations(session: AsyncSession) -> int:
+    """把空闲超过 archive_idle_days 的会话排入归档队列，返回新入队数量。
+
+    三重去重：已有 ready 快照、已有在途归档任务、单轮最多处理 50 个会话，
+    避免维护任务被历史数据拖垮或重复归档。
+    """
     now = utcnow()
     idle_before = now - timedelta(days=settings.archive_idle_days)
     conversations = list(await session.scalars(
@@ -137,6 +165,7 @@ async def archive_idle_conversations(session: AsyncSession) -> int:
 
 
 async def run_maintenance(session: AsyncSession) -> dict[str, int]:
+    """依次执行四项维护，返回各项计数用于日志与排查。"""
     expired = await expire_memories(session)
     decayed = await decay_memories(session)
     cleaned = await archive_expired(session)

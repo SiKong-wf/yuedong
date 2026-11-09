@@ -1,3 +1,8 @@
+<!--
+  页面：优惠券管理（AdminCoupons）。
+  路由：/admin/coupons（需要登录且角色为管理员，见 router.js）。
+  依赖接口：getAdminCoupons（券列表）、saveCoupon（创建）、issueCoupon（开始发放）、pauseCoupon（暂停发放）。
+-->
 <template>
   <div>
     <div class="toolbar">
@@ -78,6 +83,9 @@
 </template>
 
 <script setup>
+// 优惠券管理组件职责：创建优惠券并控制发放状态（开始发放 / 暂停）。
+// 关键状态：coupons（券列表）、form（创建表单：优惠类型、优惠值、门槛、总量、限领、有效天数、发放时段）、
+// dialogVisible/saving（弹窗与提交状态）。
 import { onMounted, reactive, ref } from 'vue'
 import { ElMessage } from 'element-plus'
 import { getAdminCoupons, issueCoupon, pauseCoupon, saveCoupon } from '../api'
@@ -98,10 +106,12 @@ const form = reactive({
   issueEndTime: ''
 })
 
+// 金额格式化：分转元
 function yuan(fen) {
   return ((fen || 0) / 100).toFixed(2)
 }
 
+// 优惠券规则文案：discountType 4 满减、3 无门槛、2 折扣、其余按每满减展示
 function couponText(c) {
   if (c.discountType === 4) return `满${yuan(c.thresholdAmount)}减${yuan(c.discountValue)}`
   if (c.discountType === 3) return `无门槛减${yuan(c.discountValue)}`
@@ -109,14 +119,17 @@ function couponText(c) {
   return `每满${yuan(c.thresholdAmount)}减${yuan(c.discountValue)}`
 }
 
+// 券状态文案映射：1 待发放、2 未开始、3 发放中、4 已结束、5 暂停
 function statusText(value) {
   return { 1: '待发放', 2: '未开始', 3: '发放中', 4: '已结束', 5: '暂停' }[value] || '-'
 }
 
+// 券状态标签颜色：发放中绿色、暂停红色、待发放橙色，其余灰色
 function statusType(value) {
   return { 3: 'success', 5: 'danger', 1: 'warning' }[value] || 'info'
 }
 
+// 重置创建表单为默认值
 function reset() {
   form.name = ''
   form.discountType = 4
@@ -130,15 +143,19 @@ function reset() {
   form.issueEndTime = ''
 }
 
+// 打开新增弹窗
 function openCreate() {
   reset()
   dialogVisible.value = true
 }
 
+// 加载全部优惠券（数量较少，未做分页）
 async function load() {
   coupons.value = await getAdminCoupons()
 }
 
+// 创建优惠券：折扣类型（discountType = 2）的 discountValue 原样提交（如 80 表示 8 折），
+// 其余金额类字段由元换算为分；创建后状态置为 3（发放中），时间留空提交 null
 async function submit() {
   saving.value = true
   try {
@@ -164,12 +181,14 @@ async function submit() {
   }
 }
 
+// 开始发放：把券置为发放中，用户端即可领取
 async function issue(row) {
   await issueCoupon(row.id)
   ElMessage.success('已开始发放')
   await load()
 }
 
+// 暂停发放：停止用户领取，已领取的券不受影响
 async function pause(row) {
   await pauseCoupon(row.id)
   ElMessage.success('已暂停')

@@ -1,3 +1,4 @@
+# 运动服务：运动记录增删改查与后台审核，端口 8082
 server:
   port: 8082
 
@@ -6,11 +7,14 @@ spring:
     name: yuedong-sport
   profiles:
     active: local
+  # 独立库 yuedong_sport；时区固定 Asia/Shanghai，与业务日期统计口径一致
   datasource:
     driver-class-name: com.mysql.cj.jdbc.Driver
     url: jdbc:mysql://${MYSQL_HOST:127.0.0.1}:${MYSQL_PORT:3306}/yuedong_sport?useUnicode=true&characterEncoding=utf8&serverTimezone=Asia/Shanghai&useSSL=false&allowPublicKeyRetrieval=true
     username: ${MYSQL_USERNAME:root}
     password: ${MYSQL_PASSWORD:}
+  # RabbitMQ：运动记录落库后投递计分消息，由积分服务消费
+  # virtual-host 固定为 /，账号默认 guest 仅适用于本机开发
   rabbitmq:
     host: ${RABBITMQ_HOST:127.0.0.1}
     port: ${RABBITMQ_PORT:5672}
@@ -23,6 +27,7 @@ spring:
         server-addr: ${NACOS_ADDR:127.0.0.1:8848}
         register-enabled: true
 
+# 下划线转驼峰；运动记录主键使用雪花 id
 mybatis-plus:
   configuration:
     map-underscore-to-camel-case: true

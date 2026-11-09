@@ -1,3 +1,9 @@
+<!--
+  页面：积分与签到（Points）。
+  路由：/points（需要登录，见 router.js）。
+  依赖接口：getTodayPoints（今日积分）、getSignRecords（按月签到情况）、
+  getPointsRecords（积分流水分页，可按类型过滤）、sign（每日签到）。
+-->
 <template>
   <div>
     <div class="toolbar">
@@ -72,6 +78,9 @@
 </template>
 
 <script setup>
+// 积分与签到页组件职责：展示今日积分、连续签到与本月签到日历，并按类型分页查看积分流水。
+// 关键状态：today（今日积分）、signInfo（本月签到信息与连续天数）、records（积分流水）、
+// type（流水类型过滤：1 运动积分、2 签到、4 调整）、page（分页参数）、signing（签到中）。
 import { onMounted, reactive, ref } from 'vue'
 import { ElMessage } from 'element-plus'
 import { getPointsRecords, getSignRecords, getTodayPoints, sign } from '../api'
@@ -83,16 +92,19 @@ const type = ref(null)
 const signing = ref(false)
 const page = reactive({ pageNo: 1, pageSize: 10, total: 0 })
 
+// 生成当前月份字符串 YYYY-MM，用于查询本月签到记录
 function currentMonth() {
   const d = new Date()
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`
 }
 
+// 加载顶部的今日积分与本月签到概况
 async function loadToday() {
   today.value = await getTodayPoints()
   signInfo.value = await getSignRecords(currentMonth())
 }
 
+// 分页加载积分流水；未选择类型时不传 type，由后端返回全部
 async function loadRecords() {
   const data = await getPointsRecords({
     pageNo: page.pageNo,
@@ -103,6 +115,7 @@ async function loadRecords() {
   page.total = data?.total || 0
 }
 
+// 每日签到：成功后回到第 1 页并同时刷新签到概况与积分流水
 async function doSign() {
   signing.value = true
   try {

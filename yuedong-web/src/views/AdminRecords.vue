@@ -1,3 +1,8 @@
+<!--
+  页面：运动记录审核（AdminRecords）。
+  路由：/admin/records（需要登录且角色为管理员，见 router.js）。
+  依赖接口：getAdminRecords（记录分页，可按状态过滤）、auditRecord（提交审核结果）。
+-->
 <template>
   <div>
     <div class="toolbar">
@@ -71,6 +76,9 @@
 </template>
 
 <script setup>
+// 记录审核组件职责：按状态筛选所有用户的运动记录，并对单条记录做出「通过 / 判定无效」审核。
+// 关键状态：records（当前页记录）、status（状态过滤）、page（分页参数）、
+// current（审核对象）、audit（审核表单：action 1 通过、2 无效，reason 原因）。
 import { onMounted, reactive, ref } from 'vue'
 import { ElMessage } from 'element-plus'
 import { auditRecord, getAdminRecords } from '../api'
@@ -83,14 +91,17 @@ const saving = ref(false)
 const page = reactive({ pageNo: 1, pageSize: 10, total: 0 })
 const audit = reactive({ action: 1, reason: '' })
 
+// 运动记录状态文案映射：0 待计算、1 已计分、2 审核中、3 已失效
 function statusText(value) {
   return { 0: '待计算', 1: '已计分', 2: '审核中', 3: '已失效' }[value] || '-'
 }
 
+// 状态标签颜色：已计分绿色、审核中橙色、已失效红色，其余灰色
 function statusType(value) {
   return { 1: 'success', 2: 'warning', 3: 'danger' }[value] || 'info'
 }
 
+// 分页加载记录；status 为 null 时不传，表示全部状态
 async function load() {
   const data = await getAdminRecords({
     pageNo: page.pageNo,
@@ -101,6 +112,7 @@ async function load() {
   page.total = data?.total || 0
 }
 
+// 打开审核弹窗：记录当前行，并重置为默认「通过」
 function openAudit(row) {
   current.value = row
   audit.action = 1
@@ -108,6 +120,7 @@ function openAudit(row) {
   dialogVisible.value = true
 }
 
+// 提交审核：判定无效时后端会异步扣回已发放的积分并修正榜单，成功后刷新列表
 async function submit() {
   saving.value = true
   try {

@@ -190,6 +190,14 @@ P0 先做会话级记忆，默认保存所有对话：
 5. 决策写入 `agent_memory_decision`，便于审计
 6. 下一轮按当前问题检索 top-k，注入带日期的记忆块
 
+记忆身份与抽取上下文：
+
+- `canonical_key` 是系统统一身份（如 `profile.name`），`memory_key` 保留模型原始命名
+- `agent_memory_key_alias` 维护别名到 canonical_key 的映射
+- 抽取提示词包含：全量 active key（最多 200）+ 相关 10 条 value + 最近 5 条 value
+- 抽取召回使用 `track_access=False`，不污染聊天访问频率
+- forget 先用精确 key/别名/value，再用 pg_trgm/向量召回；多条候选只返回给用户确认，不自动删
+
 摘要压缩：
 
 - 每 8 条消息投递 `summary` 任务
@@ -207,9 +215,10 @@ P0 先做会话级记忆，默认保存所有对话：
 
 记忆管理：
 
-- `GET /agent/memories`
+- `GET /agent/memories`（返回 canonicalKey / canonicalSource）
+- `POST /agent/memories/forget-preview`（自然语言召回待忘候选）
 - `DELETE /agent/memories/{id}`
-- 前端“记忆”抽屉展示类型、内容、时间和来源
+- 前端“记忆”抽屉展示类型、内容、时间和来源，并支持自然语言查找候选后确认删除
 
 ## 13. 记忆维护与归档（P2）
 
@@ -236,6 +245,8 @@ TTL：
 - 本地或 S3 兼容对象存储
 - 每个会话一份 JSONL.gz + manifest，记录消息范围、大小、SHA-256
 - 删除会话自动归档；空闲 7 天也会归档
+- 只有删除会话触发的归档会在成功后清理正文：消息、摘要、会话内任务、抽取审计、会话主记录；`agent_archive` 与长期记忆保留
+- 空闲归档、手动归档只生成快照，不清理数据库
 - 过期归档清理对象并标记 `deleted`
 - `agent_archive` 记录对象路径和保留期
 

@@ -1,54 +1,67 @@
+# 网关服务：对外唯一入口，端口 8080，前端与 Agent 均通过它访问后端
 server:
   port: 8080
 
 spring:
   application:
     name: yuedong-gateway
+  # 启用 local profile，application-local.yml 中的本机配置会覆盖此处同名项
   profiles:
     active: local
+  # 响应式 Redis：用于限流的固定窗口计数，Redis 不可用时过滤器按 fail-open 放行
   data:
     redis:
       host: ${REDIS_HOST:127.0.0.1}
       port: ${REDIS_PORT:6379}
       password: ${REDIS_PASSWORD:}
   cloud:
+    # Nacos 注册中心：网关自身也注册，便于统一观测
     nacos:
       discovery:
         server-addr: ${NACOS_ADDR:127.0.0.1:8848}
         register-enabled: true
     gateway:
       discovery:
+        # 关闭按服务名自动生成路由，全部使用下方显式路由，避免意外暴露内部接口
         locator:
           enabled: false
+      # 显式路由表：lb:// 表示从 Nacos 取实例做负载均衡，http:// 为固定上游
       routes:
+        # 认证与用户资料
         - id: yuedong-user
           uri: lb://yuedong-user
           predicates:
             - Path=/api/auth/**,/api/user/**
           filters:
+            # 去掉第一段 /api，转到下游的真实路径
             - StripPrefix=1
+        # 运动记录与后台审核
         - id: yuedong-sport
           uri: lb://yuedong-sport
           predicates:
             - Path=/api/sport/**,/api/admin/sport/**,/api/admin/records/**
           filters:
             - StripPrefix=1
+        # 积分、签到、榜单与赛季
         - id: yuedong-points
           uri: lb://yuedong-points
           predicates:
             - Path=/api/points/**,/api/sign-records/**,/api/boards/**,/api/admin/points/**,/api/admin/seasons/**
           filters:
             - StripPrefix=1
+        # 商品、优惠券与订单
         - id: yuedong-product
           uri: lb://yuedong-product
           predicates:
             - Path=/api/products/**,/api/user-coupons/**,/api/orders/**,/api/admin/products/**,/api/admin/coupons/**
           filters:
             - StripPrefix=1
+        # Python Agent 服务：直连本机 8090，不经过 Nacos，且不做 StripPrefix（Agent 自身以 /agent 为前缀）
         - id: yuedong-agent
           uri: http://127.0.0.1:8090
           predicates:
             - Path=/agent/**
+      # 全局跨域：开发期放开所有来源，生产环境应收紧 allowed-origin-patterns
       globalcors:
         add-to-simple-url-handler-mapping: true
         cors-configurations:
@@ -60,16 +73,20 @@ spring:
 
 yuedong:
   jwt:
+    # 与各业务服务共享的签名密钥，空值表示使用 local profile 中的开发密钥
     secret: ${YUDONG_JWT_SECRET:}
+  # 网关限流开关，实际阈值由限流过滤器/Redis 配置决定
   rate-limit:
     enabled: true
 
+# 仅暴露 health/info，避免泄露内部指标
 management:
   endpoints:
     web:
       exposure:
         include: health,info
 
+# 业务包开启 debug，便于排查路由与鉴权问题
 logging:
   level:
     com.yuedong: debug

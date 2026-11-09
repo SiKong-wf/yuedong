@@ -13,6 +13,7 @@
     <name>yuedong-product</name>
 
     <dependencies>
+        <!-- 公共库：统一响应、异常处理、JWT 用户上下文 -->
         <dependency>
             <groupId>com.yuedong</groupId>
             <artifactId>yuedong-common</artifactId>
@@ -30,6 +31,7 @@
             <groupId>org.springframework.boot</groupId>
             <artifactId>spring-boot-starter-actuator</artifactId>
         </dependency>
+        <!-- Redis：商品缓存与下单/领券幂等辅助 -->
         <dependency>
             <groupId>org.springframework.boot</groupId>
             <artifactId>spring-boot-starter-data-redis</artifactId>

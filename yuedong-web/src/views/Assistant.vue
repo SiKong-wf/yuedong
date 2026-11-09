@@ -1,3 +1,15 @@
+<!--
+  页面：AI 运动教练（Assistant）。
+  路由：/assistant（需要登录，见 router.js）。
+  依赖接口：Python Agent 服务的 /agent/* 接口（经网关转发，开发环境由 vite.config.js 代理）：
+  - GET  /agent/conversations?limit=50            会话列表
+  - GET  /agent/conversations/{id}/messages       历史消息
+  - PATCH/DELETE /agent/conversations/{id}        重命名 / 删除会话
+  - POST /agent/conversations/{id}/archive        归档会话（后台异步写入对象存储）
+  - POST /agent/chat/stream                       流式对话（SSE）
+  - GET/DELETE /agent/memories                    长期记忆查询与删除
+  说明：这些接口不使用 request.js（需要直读流），而是用 fetch + 手动携带 token。
+-->
 <template>
   <div>
     <div class="toolbar">
@@ -92,6 +104,30 @@
         <div class="memory-hint">
           这些是系统从历史对话中提炼的稳定信息，可能不完整；可以随时删除。
         </div>
+        <!-- 自然语言查找待忘记忆：后端只返回候选，确认后才调用 DELETE -->
+        <div class="memory-forget">
+          <el-input
+            v-model="forgetQuery"
+            size="small"
+            clearable
+            placeholder="描述要忘掉的记忆，如：膝盖受伤"
+            @keyup.enter="previewForget"
+          />
+          <el-button size="small" :loading="previewingForget" @click="previewForget">查找</el-button>
+        </div>
+        <div v-if="forgetCandidates.length" class="memory-candidates">
+          <div class="memory-hint">找到以下候选，请确认要忘掉哪一条：</div>
+          <div v-for="item in forgetCandidates" :key="item.id" class="memory-item">
+            <div class="memory-head">
+              <el-tag size="small" effect="plain">{{ item.strategy }}</el-tag>
+              <el-button link type="danger" size="small" @click="removeCandidate(item)">删除</el-button>
+            </div>
+            <div class="memory-value">{{ item.value }}</div>
+            <div class="memory-meta">
+              {{ memoryTypeLabel(item.memory_type) }} · 匹配 {{ Math.round(item.score * 100) }}%
+            </div>
+          </div>
+        </div>
         <div v-if="!loadingMemories && !memories.length" class="memory-empty">
           还没有记住任何长期信息
         </div>
@@ -114,6 +150,12 @@
 </template>
 
 <script setup>
+// AI 教练组件职责：左侧会话列表（切换/重命名/归档/删除），右侧流式对话，
+// 并可从抽屉查看、删除后端提炼的长期记忆。
+// 关键状态：messages（当前渲染的消息数组，assistant 消息的 content 随 SSE 增量追加）、
+// conversations/activeId（会话列表与当前会话）、loading（生成中）、
+// controller（当前流式请求的 AbortController，用于切换会话时中断）、
+// memories/memoryDrawer（记忆抽屉）、suggestions（欢迎页示例问题）。
 import { nextTick, onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
@@ -133,7 +175,11 @@ const activeId = ref(null)
 const memoryDrawer = ref(false)
 const memories = ref([])
 const loadingMemories = ref(false)
+const forgetQuery = ref('')
+const forgetCandidates = ref([])
+const previewingForget = ref(false)
 const scrollRef = ref(null)
+// 当前流式请求的控制器；切换会话或新建对话时调用 abort 中断旧请求
 let controller = null
 const suggestions = [
   '我今天的积分和排名是多少？',
@@ -142,14 +188,17 @@ const suggestions = [
   '给我一个下周训练建议'
 ]
 
+// 把 Markdown 渲染为 HTML 并用 DOMPurify 过滤，避免富文本注入（配合 v-html 使用）
 function renderMarkdown(text) {
   return DOMPurify.sanitize(marked.parse(text || ''))
 }
 
+// 工具调用详情格式化：只保留入参与结果，按 2 空格缩进展示
 function pretty(step) {
   return JSON.stringify({ arguments: step.arguments, result: step.result }, null, 2)
 }
 
+// 记忆类型中文映射（preference 偏好 / constraint 限制 / goal 目标 / profile 画像）
 function memoryTypeLabel(type) {
   return {
     preference: '偏好',
@@ -159,6 +208,7 @@ function memoryTypeLabel(type) {
   }[type] || type || '记忆'
 }
 
+// 加载长期记忆列表（最多 100 条），失败时提示错误
 async function loadMemories() {
   loadingMemories.value = true
   try {
@@ -173,11 +223,52 @@ async function loadMemories() {
   }
 }
 
+// 打开记忆抽屉并加载数据；同时清空上一次的 forget 搜索结果
 async function openMemories() {
   memoryDrawer.value = true
+  forgetQuery.value = ''
+  forgetCandidates.value = []
   await loadMemories()
 }
 
+// 自然语言预览待忘记忆：后端只返回候选，不直接删除
+async function previewForget() {
+  const query = forgetQuery.value.trim()
+  if (!query) return
+  previewingForget.value = true
+  try {
+    const response = await agentFetch('/agent/memories/forget-preview', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ query })
+    })
+    if (!response.ok) throw new Error('查找待忘记忆失败')
+    const body = await response.json()
+    forgetCandidates.value = body.candidates || []
+    if (!forgetCandidates.value.length) ElMessage.info('没有找到匹配的记忆')
+  } catch (e) {
+    ElMessage.error(e.message)
+  } finally {
+    previewingForget.value = false
+  }
+}
+
+// 确认删除候选记忆：仍走 DELETE /agent/memories/{id}，删除后同时刷新列表和候选
+async function removeCandidate(item) {
+  try {
+    await ElMessageBox.confirm('删除后这条信息不会再被 AI 使用，确定吗？', '删除记忆', {
+      type: 'warning'
+    })
+    const response = await agentFetch(`/agent/memories/${item.id}`, { method: 'DELETE' })
+    if (!response.ok) throw new Error('删除记忆失败')
+    memories.value = memories.value.filter((memory) => memory.id !== item.id)
+    forgetCandidates.value = forgetCandidates.value.filter((memory) => memory.id !== item.id)
+  } catch (e) {
+    if (e !== 'cancel' && e?.message) ElMessage.error(e.message)
+  }
+}
+
+// 删除单条记忆：二次确认后调用 DELETE 接口；用户点取消（'cancel'）时静默忽略
 async function removeMemory(item) {
   try {
     await ElMessageBox.confirm('删除后这条信息不会再被 AI 使用，确定吗？', '删除记忆', {
@@ -191,6 +282,7 @@ async function removeMemory(item) {
   }
 }
 
+// 时间格式化：把后端时间转成本地「月-日 时:分」，空值或非法时间返回空串
 function formatTime(value) {
   if (!value) return ''
   const date = new Date(value)
@@ -203,6 +295,7 @@ function formatTime(value) {
   })
 }
 
+// 滚动消息区到底部：等 DOM 更新（nextTick）后再设置 scrollTop，保证新内容可见
 async function scrollBottom() {
   await nextTick()
   if (scrollRef.value) {
@@ -210,6 +303,7 @@ async function scrollBottom() {
   }
 }
 
+// 组装请求头：合入调用方自定义头，并统一附加 Bearer Token
 function authHeaders(extra = {}) {
   return {
     ...extra,
@@ -217,6 +311,9 @@ function authHeaders(extra = {}) {
   }
 }
 
+// Agent 接口统一封装：自动带 token；遇到 401 说明登录失效，
+// 清空登录态并跳转登录页，同时抛出异常交由调用方提示。
+// 返回原始 Response（调用方自行判断状态码或读取流式 body）。
 async function agentFetch(path, options = {}) {
   const response = await fetch(path, {
     ...options,
@@ -230,6 +327,7 @@ async function agentFetch(path, options = {}) {
   return response
 }
 
+// 加载最近 50 条会话，用于左侧列表
 async function loadConversations() {
   loadingList.value = true
   try {
@@ -244,6 +342,7 @@ async function loadConversations() {
   }
 }
 
+// 中断正在进行的流式请求（如果有），并复位 loading
 function abortStream() {
   if (controller) {
     controller.abort()
@@ -252,12 +351,16 @@ function abortStream() {
   loading.value = false
 }
 
+// 新建对话：中断旧请求，清空当前会话 id 与消息；首次发送时后端才会真正建会话
 function newChat() {
   abortStream()
   activeId.value = null
   messages.value = []
 }
 
+// 切换会话：中断旧请求，加载该会话最近 100 条历史消息，
+// 并把后端字段映射为渲染所需结构（steps 用于展示工具调用折叠面板）。
+// 同一会话重复点击直接返回，避免重复请求。
 async function openConversation(id) {
   if (id === activeId.value) return
   abortStream()
@@ -284,6 +387,7 @@ async function openConversation(id) {
   }
 }
 
+// 重命名会话：弹窗输入新标题（校验非空）后 PATCH 提交，成功后刷新左侧列表
 async function renameConversation(conv) {
   try {
     const { value } = await ElMessageBox.prompt('输入新的会话名称', '重命名', {
@@ -302,6 +406,7 @@ async function renameConversation(conv) {
   }
 }
 
+// 归档会话：提交后由后台异步写入对象存储，前端只提示结果，不立即移除列表项
 async function archiveConversation(conv) {
   try {
     const response = await agentFetch(`/agent/conversations/${conv.id}/archive`, { method: 'POST' })
@@ -312,6 +417,7 @@ async function archiveConversation(conv) {
   }
 }
 
+// 删除会话：确认后 DELETE；若删除的是当前会话则回到新建状态，最后刷新列表
 async function removeConversation(conv) {
   try {
     await ElMessageBox.confirm(`确定删除会话「${conv.title}」吗？`, '删除会话', {
@@ -326,10 +432,20 @@ async function removeConversation(conv) {
   }
 }
 
+// 解析一个 SSE 事件块并更新到消息对象 msg 上。
+// SSE 规则：每个事件块由若干行组成，"event:" 指定事件名（缺省 message），
+// 所有 "data:" 行按顺序以换行拼接后再按 JSON 解析；兼容 CRLF 行尾。
+// 事件含义：
+//   start  会话开始，返回 conversation_id（新会话时回填 activeId）
+//   delta  增量文本，追加到 msg.content 实现逐字渲染
+//   tool   工具调用，记录工具名与入参，渲染成折叠面板
+//   done   结束，用最终 answer 覆盖内容并回填 steps，刷新会话列表与记忆
+//   error  服务端错误，抛出异常由 send 的 catch 统一提示
 function handleEvent(raw, msg) {
   let eventName = 'message'
   const dataLines = []
   for (const line of raw.split('\n')) {
+    // 去掉行尾 \r，兼容 Windows 换行
     const text = line.replace(/\r$/, '')
     if (text.startsWith('event:')) {
       eventName = text.slice(6).trim()
@@ -342,6 +458,7 @@ function handleEvent(raw, msg) {
   try {
     data = JSON.parse(dataLines.join('\n'))
   } catch {
+    // 非 JSON 数据（如注释行或心跳）直接忽略
     return
   }
   if (eventName === 'start') {
@@ -362,11 +479,17 @@ function handleEvent(raw, msg) {
   }
 }
 
+// 点击示例问题：填入输入框并直接发送
 async function ask(text) {
   input.value = text
   await send()
 }
 
+// 发送消息并读取 SSE 流：
+// 1. 先本地插入用户消息与一条空的 assistant 消息（占位气泡，边收边填）；
+// 2. POST /agent/chat/stream，带上会话 id 与客户端消息幂等号 client_message_id；
+// 3. 用 ReadableStream 逐块读取并用 TextDecoder 解码，按空行（\r?\n\r?\n）切分出事件块交给 handleEvent；
+// 4. 结束时处理残留 buffer；被中断（AbortError）或异常时给占位消息兜底文案。
 async function send() {
   const text = input.value.trim()
   if (!text || loading.value) return
@@ -377,7 +500,9 @@ async function send() {
   loading.value = true
   await scrollBottom()
   controller = new AbortController()
+  // 保存本次请求的控制器引用，finally 中据此判断是否已被新请求替换
   const current = controller
+  // 客户端消息幂等号：优先用 crypto.randomUUID，旧浏览器降级为时间戳 + 随机串
   const clientMessageId =
     crypto?.randomUUID?.() || `${Date.now()}-${Math.random().toString(16).slice(2)}`
 
@@ -393,6 +518,7 @@ async function send() {
       })
     })
     if (!response.ok) {
+      // 非 2xx：尽量解析后端 detail/msg 作为错误文案，解析失败则用默认文案
       let detail = 'Agent 调用失败'
       try {
         const body = await response.json()
@@ -406,6 +532,7 @@ async function send() {
       throw new Error('当前浏览器不支持流式响应')
     }
 
+    // 流式读取：value 是字节分片，可能把一行/一个事件切成多段，因此用 buffer 累积再按空行切分
     const reader = response.body.getReader()
     const decoder = new TextDecoder('utf-8')
     let buffer = ''
@@ -421,14 +548,17 @@ async function send() {
       }
       await scrollBottom()
     }
+    // 流结束后可能还有末尾未以空行结尾的残留事件
     if (buffer.trim()) {
       handleEvent(buffer, reply)
     }
+    // 整个流程没有任何正文时给一个兜底提示
     if (!reply.finished && !reply.content) {
       reply.content = '暂时没有得到有效回答。'
     }
   } catch (e) {
     if (e.name === 'AbortError') {
+      // 主动中断（切换会话/新建对话）：仅在没有内容时补提示，不弹错误
       if (!reply.content) reply.content = '（已停止生成）'
     } else {
       ElMessage.error(e.message)
@@ -437,6 +567,7 @@ async function send() {
       }
     }
   } finally {
+    // 仅当控制器仍是本次请求时才清空，避免误清后续请求的控制器
     if (controller === current) {
       controller = null
     }
@@ -445,6 +576,7 @@ async function send() {
   }
 }
 
+// 初始化：加载会话列表并自动打开最近一条会话（没有会话则停留在欢迎页）
 onMounted(async () => {
   await loadConversations()
   if (conversations.value.length) {
@@ -468,6 +600,16 @@ onMounted(async () => {
   color: #64748b;
   font-size: 13px;
   line-height: 1.6;
+  margin-bottom: 14px;
+}
+
+.memory-forget {
+  display: flex;
+  gap: 8px;
+  margin-bottom: 14px;
+}
+
+.memory-candidates {
   margin-bottom: 14px;
 }
 

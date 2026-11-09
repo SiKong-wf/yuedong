@@ -1,3 +1,9 @@
+<!--
+  页面：运动记录（SportRecords）。
+  路由：/sport（需要登录，见 router.js）。
+  依赖接口：getSportTypes（运动类型字典）、getSportRecords（分页列表）、
+  createSportRecord（新增记录）、deleteSportRecord（删除即提交审核）。
+-->
 <template>
   <div>
     <div class="toolbar">
@@ -84,6 +90,9 @@
 </template>
 
 <script setup>
+// 运动记录页组件职责：分页展示本人运动记录，并提供新增与删除（转审核）操作。
+// 关键状态：types（运动类型字典）、records（当前页数据）、page（分页参数与总数）、
+// dialogVisible/saving（新增弹窗与提交状态）、form（新增表单，时长以分钟输入、提交时换算为秒）。
 import { onMounted, reactive, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { createSportRecord, deleteSportRecord, getSportRecords, getSportTypes } from '../api'
@@ -94,6 +103,7 @@ const dialogVisible = ref(false)
 const saving = ref(false)
 const page = reactive({ pageNo: 1, pageSize: 10, total: 0 })
 
+// 新增表单默认值；clientRecordNo 为客户端幂等号，避免重复提交产生多条记录
 const form = reactive({
   sportType: 1,
   distance: 0,
@@ -104,14 +114,17 @@ const form = reactive({
   clientRecordNo: ''
 })
 
+// 运动记录状态文案映射：0 待计算、1 已计分、2 审核中、3 已失效
 function statusText(status) {
   return { 0: '待计算', 1: '已计分', 2: '审核中', 3: '已失效' }[status] || '-'
 }
 
+// 状态对应的标签颜色：已计分绿色、审核中橙色、已失效红色，其余灰色
 function statusType(status) {
   return { 1: 'success', 2: 'warning', 3: 'danger' }[status] || 'info'
 }
 
+// 重置表单，并为本次提交生成新的幂等号
 function resetForm() {
   form.sportType = 1
   form.distance = 0
@@ -122,17 +135,21 @@ function resetForm() {
   form.clientRecordNo = crypto.randomUUID()
 }
 
+// 打开新增弹窗：先重置表单再显示
 function openCreate() {
   resetForm()
   dialogVisible.value = true
 }
 
+// 按当前分页参数拉取记录列表，并回填总数用于分页组件
 async function load() {
   const data = await getSportRecords({ pageNo: page.pageNo, pageSize: page.pageSize })
   records.value = data?.list || []
   page.total = data?.total || 0
 }
 
+// 提交新增记录：校验时间必填，把分钟换算为秒（duration），
+// 固定 source=1（用户端录入）并带上幂等号；成功回到第 1 页刷新（积分由后端异步计算到账）
 async function submit() {
   if (!form.startTime || !form.endTime) {
     ElMessage.warning('请选择开始和结束时间')
@@ -159,6 +176,7 @@ async function submit() {
   }
 }
 
+// 删除记录：二次确认后提交删除（后端转为审核，判定无效会异步扣回积分），随后刷新列表
 async function remove(row) {
   await ElMessageBox.confirm('删除后进入审核，确定继续吗？', '提示', { type: 'warning' })
   await deleteSportRecord(row.id)

@@ -60,6 +60,16 @@ class Settings(BaseSettings):
     memory_min_confidence: float = 0.60
     # 相似度超过该阈值才认为是同一事实，可合并
     memory_consolidate_threshold: float = 0.94
+    # 抽取上下文：最近变更 + 相关召回 + 全量 key
+    memory_extract_recent_k: int = 5
+    memory_extract_relevant_k: int = 10
+    memory_extract_key_limit: int = 200
+    memory_extract_max_distance: float = 0.75
+    memory_extract_context_max_chars: int = 10000
+    # forget 候选召回
+    forget_candidate_limit: int = 5
+    forget_trgm_threshold: float = 0.25
+    forget_auto_delete_score: float = 0.90
     # 衰减：90 天未访问开始降权，30 天为一个衰减周期，置信度不低于 0.30
     memory_decay_after_days: int = 90
     memory_decay_interval_days: int = 30

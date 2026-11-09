@@ -1,54 +1,72 @@
+/**
+ * 后端接口集中定义。
+ * 职责：把各微服务的 HTTP 接口按业务域分组导出，页面只调用这里的具名函数，
+ * 不直接写路径；统一走 request.js 实例（自动带 token、自动解包 data）。
+ * 被谁引用：store.js（登录与当前用户）、各 views/*.vue 页面。
+ * 说明：request.js 已把响应解包为 data，因此这里返回的 Promise 结果就是业务数据本身。
+ */
 import request from './request'
 
+// 认证与用户：登录、注册、当前登录用户
 export const login = (data) => request.post('/auth/login', data)
 export const register = (data) => request.post('/auth/register', data)
 export const getMe = () => request.get('/user/me')
 
+// 运动记录：类型字典、新增、分页查询、详情、删除（删除实际是提交审核）
 export const getSportTypes = () => request.get('/sport/types')
 export const createSportRecord = (data) => request.post('/sport/records', data)
 export const getSportRecords = (params) => request.get('/sport/records/page', { params })
 export const getSportRecord = (id) => request.get(`/sport/records/${id}`)
 export const deleteSportRecord = (id) => request.delete(`/sport/records/${id}`)
 
+// 积分与签到：今日积分汇总、积分流水分页、签到、按月查询签到记录
 export const getTodayPoints = () => request.get('/points/today')
 export const getPointsRecords = (params) => request.get('/points/records/page', { params })
 export const sign = () => request.post('/sign-records')
 export const getSignRecords = (month) => request.get('/sign-records', { params: { month } })
 
+// 赛季榜单：总分榜分页、我的排名、赛季列表
 export const getBoard = (params) => request.get('/boards/total', { params })
 export const getMyRank = (seasonId) => request.get('/boards/total/my-rank', { params: { seasonId } })
 export const getSeasons = () => request.get('/boards/seasons')
 
+// 管理端：积分规则维护、运动记录分页与审核
 export const getRules = () => request.get('/admin/sport/rules')
 export const saveRule = (data) => request.post('/admin/sport/rules', data)
 export const updateRule = (id, data) => request.put(`/admin/sport/rules/${id}`, data)
 export const getAdminRecords = (params) => request.get('/admin/records/page', { params })
 export const auditRecord = (id, data) => request.put(`/admin/records/${id}/audit`, data)
 
+// 商城商品（用户端）：分页、详情、分类
 export const getProducts = (params) => request.get('/products/page', { params })
 export const getProduct = (id) => request.get(`/products/${id}`)
 export const getProductCategories = () => request.get('/products/categories')
 
+// 优惠券（用户端）：可领取列表、领取、我的优惠券分页
 export const getAvailableCoupons = () => request.get('/user-coupons/available')
 export const receiveCoupon = (couponId) => request.post(`/user-coupons/${couponId}/receive`)
 export const getMyCoupons = (params) => request.get('/user-coupons/page', { params })
 
+// 订单：创建、支付（模拟）、取消、分页、详情
 export const createOrder = (data) => request.post('/orders', data)
 export const payOrder = (orderId) => request.post(`/orders/${orderId}/pay`)
 export const cancelOrder = (orderId) => request.post(`/orders/${orderId}/cancel`)
 export const getOrders = (params) => request.get('/orders/page', { params })
 export const getOrder = (orderId) => request.get(`/orders/${orderId}`)
 
+// 管理端：商品维护与上下架（status 通过 query 传递，请求体为空）
 export const getAdminProducts = (params) => request.get('/admin/products/page', { params })
 export const saveProduct = (data) => request.post('/admin/products', data)
 export const updateProduct = (id, data) => request.put(`/admin/products/${id}`, data)
 export const changeProductStatus = (id, status) => request.put(`/admin/products/${id}/status`, null, { params: { status } })
 
+// 管理端：优惠券创建、开始发放、暂停发放
 export const getAdminCoupons = () => request.get('/admin/coupons/list')
 export const saveCoupon = (data) => request.post('/admin/coupons', data)
 export const issueCoupon = (id) => request.put(`/admin/coupons/${id}/issue`)
 export const pauseCoupon = (id) => request.put(`/admin/coupons/${id}/pause`)
 
+// 管理端：赛季创建与结束
 export const getAdminSeasons = () => request.get('/admin/seasons')
 export const createSeason = (data) => request.post('/admin/seasons', data)
 export const closeSeason = (id) => request.put(`/admin/seasons/${id}/close`)

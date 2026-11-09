@@ -1,3 +1,10 @@
+/*
+ * 职责：订单域业务逻辑，负责下单（扣库存 + 核销优惠券）、模拟支付、取消与超时关单、订单查询。
+ * 所属层：service（含定时任务）
+ * 被谁调用：OrderController（用户操作）、Spring 调度线程（cancelTimeoutOrders 每 5 分钟执行）
+ * 依赖：ProductMapper、CouponMapper、UserCouponMapper、SportOrderMapper、SportOrderItemMapper、CouponService
+ */
+
 package com.yuedong.product.service;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
@@ -35,6 +42,15 @@ import java.util.Map;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.stream.Collectors;
 
+/**
+ * 订单服务：下单、模拟支付、取消、订单查询，以及超时未支付关单的定时任务。
+ *
+ * <p>状态机：0 待支付 → 1 已支付（pay），0 待支付 → 2 已取消（cancel 或超时关单）。
+ * 所有状态变更都以“当前状态 = 0”为前提，保证库存回补与优惠券退还最多执行一次。</p>
+ *
+ * <p>关键约束：库存、销量、优惠券核销数一律通过 Mapper 的原子 SQL 变更；
+ * 下单与取消在事务内完成，定时任务逐单处理，单笔失败只记日志、不影响其余订单。</p>
+ */
 @Slf4j
 @Service
 @RequiredArgsConstructor
@@ -47,12 +63,25 @@ public class OrderService {
     private final SportOrderItemMapper orderItemMapper;
     private final CouponService couponService;
 
+    /**
+     * 创建订单（下单主流程）。
+     *
+     * <p>步骤：幂等检查 → 校验商品与优惠券 → 扣减库存 → 写订单与明细 → 核销优惠券。
+     * 整个方法在一个事务内，任一步抛异常都会整体回滚，包括已执行的库存扣减。</p>
+     *
+     * <p>幂等：先按 (userId, requestId) 查已有订单，命中则直接返回；并发下由 sport_order 的
+     * uk_request_id 唯一索引兜底。</p>
+     *
+     * @return 订单视图，status = 0（待支付）
+     * @throws BizException 商品不存在或已下架抛 PRODUCT_NOT_FOUND；优惠券不可用/过期、库存不足抛 CONFLICT
+     */
     @Transactional
     public OrderVO create(OrderCreateDTO dto) {
         Long userId = requireUser();
         SportOrder existed = orderMapper.selectOne(new LambdaQueryWrapper<SportOrder>()
                 .eq(SportOrder::getUserId, userId)
                 .eq(SportOrder::getRequestId, dto.getRequestId()));
+        // 幂等命中：同一 requestId 直接返回首次创建的订单，不再重复扣库存
         if (existed != null) {
             return toVO(existed, itemsOf(existed.getId()));
         }
@@ -67,6 +96,7 @@ public class OrderService {
         int discount = 0;
         Long userCouponId = dto.getUserCouponId();
         Long usedCouponId = null;
+        // 校验用户券：必须属于本人、状态为 1（未使用），且在有效期内，再按券规则试算优惠
         if (userCouponId != null) {
             UserCoupon userCoupon = userCouponMapper.selectById(userCouponId);
             if (userCoupon == null || !userId.equals(userCoupon.getUserId())
@@ -95,6 +125,7 @@ public class OrderService {
         int payAmount = Math.max(total - discount, 0);
         SportOrder order = new SportOrder();
         order.setId(IdWorker.getId());
+        // 订单号格式：YD + 毫秒时间戳 + 4 位随机数，由 uk_order_no 唯一索引保证不重复
         order.setOrderNo(orderNo());
         order.setRequestId(dto.getRequestId());
         order.setUserId(userId);
@@ -102,6 +133,7 @@ public class OrderService {
         order.setDiscountAmount(discount);
         order.setPayAmount(payAmount);
         order.setCouponIds(userCouponId == null ? null : String.valueOf(userCouponId));
+        // 初始状态 0 待支付；couponIds 记录本次使用的用户券 id（当前一次下单最多使用一张）
         order.setStatus(0);
         orderMapper.insert(order);
 
@@ -116,6 +148,7 @@ public class OrderService {
         item.setRealAmount(payAmount);
         orderItemMapper.insert(item);
 
+        // 核销用户券：状态 1 → 2 并记录使用时间，同时累加券模板的已使用数量
         if (userCouponId != null) {
             UserCoupon update = new UserCoupon();
             update.setId(userCouponId);
@@ -129,6 +162,12 @@ public class OrderService {
         return toVO(order, List.of(item));
     }
 
+    /**
+     * 用户主动取消订单。
+     *
+     * <p>只允许本人取消；状态为 0（待支付）才可取消，已取消（2）的订单重复调用直接返回成功（幂等），
+     * 其他状态抛 CONFLICT。</p>
+     */
     @Transactional
     public void cancel(Long orderId) {
         Long userId = requireUser();
@@ -146,7 +185,10 @@ public class OrderService {
     }
 
     /**
-     * 每 5 分钟清理超过 30 分钟未支付的订单。
+     * 定时关单：每 5 分钟扫描一次，取消创建超过 30 分钟仍未支付的订单。
+     *
+     * <p>为保证单次执行时长可控，每次最多取 100 条；单笔取消失败只记录错误日志，不中断整批处理。
+     * 调度的开启依赖启动类上的 @EnableScheduling。</p>
      */
     @Scheduled(fixedDelay = 300_000)
     public void cancelTimeoutOrders() {
@@ -164,19 +206,31 @@ public class OrderService {
         }
     }
 
+    /**
+     * 取消订单的内部实现，供用户取消与超时关单共用。
+     *
+     * <p>只有 status = 0 的订单才会继续执行；状态更新带 eq(status, 0) 条件，避免与并发支付互相覆盖。
+     * 状态改为 2 之后按明细回补库存与销量，最后把已核销的用户券退回（2 → 1）并回退券模板核销数。</p>
+     *
+     * <p>注意：这里未判断状态更新的影响行数，并发取消同一订单时理论上存在重复回补库存的可能；
+     * 退券失败只记告警，不影响关单结果。</p>
+     */
     private void cancelInternal(SportOrder order) {
         if (order == null || order.getStatus() == null || order.getStatus() != 0) {
             return;
         }
         LocalDateTime now = LocalDateTime.now();
+        // 状态 0 → 2，带原状态条件避免与支付流程并发覆盖
         orderMapper.update(null, new LambdaUpdateWrapper<SportOrder>()
                 .set(SportOrder::getStatus, 2)
                 .set(SportOrder::getCloseTime, now)
                 .eq(SportOrder::getId, order.getId())
                 .eq(SportOrder::getStatus, 0));
+        // 按订单明细逐行回补库存与销量
         for (SportOrderItem item : itemsOf(order.getId())) {
             productMapper.incrStock(item.getProductId(), item.getQuantity() == null ? 1 : item.getQuantity());
         }
+        // 退还订单使用的用户券：状态 2 → 1、清空使用时间，并回退券模板的核销数量
         if (org.springframework.util.StringUtils.hasText(order.getCouponIds())) {
             try {
                 Long userCouponId = Long.valueOf(order.getCouponIds());
@@ -194,6 +248,14 @@ public class OrderService {
         }
     }
 
+    /**
+     * 模拟支付：把待支付订单直接置为已支付，不接入第三方支付渠道。
+     *
+     * <p>幂等：已支付（1）的订单重复调用直接返回当前订单；非待支付状态抛 CONFLICT。
+     * 本方法不加事务注解，只有一条 updateById，单语句本身原子。</p>
+     *
+     * @return 支付后的订单视图
+     */
     public OrderVO pay(Long orderId) {
         Long userId = requireUser();
         SportOrder order = orderMapper.selectById(orderId);
@@ -217,6 +279,11 @@ public class OrderService {
         return toVO(order, itemsOf(order.getId()));
     }
 
+    /**
+     * 分页查询当前用户的订单，按创建时间倒序。
+     *
+     * <p>先按订单 id 集合批量查询全部明细再分组回填，避免逐条订单查明细（N+1）。</p>
+     */
     public PageDTO<OrderVO> page(OrderQuery query) {
         Long userId = requireUser();
         Page<SportOrder> page = new Page<>(query.pageNo(), query.pageSize());
@@ -235,6 +302,11 @@ public class OrderService {
         return PageDTO.of(page.getTotal(), page.getPages(), list);
     }
 
+    /**
+     * 查询订单详情。
+     *
+     * <p>非本人订单与不存在统一返回 NOT_FOUND，避免通过错误码探测他人订单是否存在。</p>
+     */
     public OrderVO detail(Long orderId) {
         Long userId = requireUser();
         SportOrder order = orderMapper.selectById(orderId);
@@ -244,11 +316,17 @@ public class OrderService {
         return toVO(order, itemsOf(orderId));
     }
 
+    /**
+     * 按订单 id 查询全部明细，取消时用于逐行回补库存。
+     */
     private List<SportOrderItem> itemsOf(Long orderId) {
         return orderItemMapper.selectList(new LambdaQueryWrapper<SportOrderItem>()
                 .eq(SportOrderItem::getOrderId, orderId));
     }
 
+    /**
+     * 订单实体 + 明细转订单视图。
+     */
     private OrderVO toVO(SportOrder order, List<SportOrderItem> items) {
         OrderVO vo = new OrderVO();
         vo.setId(order.getId());
@@ -263,6 +341,9 @@ public class OrderService {
         return vo;
     }
 
+    /**
+     * 订单明细实体转明细视图。
+     */
     private OrderItemVO toItemVO(SportOrderItem item) {
         OrderItemVO vo = new OrderItemVO();
         vo.setProductId(item.getProductId());
@@ -275,11 +356,21 @@ public class OrderService {
         return vo;
     }
 
+    /**
+     * 生成订单号：YD + 毫秒时间戳 + 4 位随机数。
+     *
+     * <p>同一毫秒内随机冲突由 uk_order_no 唯一索引兜底，本方法不做重试。</p>
+     */
     private String orderNo() {
         return "YD" + System.currentTimeMillis()
                 + String.format("%04d", ThreadLocalRandom.current().nextInt(10000));
     }
 
+    /**
+     * 取当前登录用户 id，未登录时抛 UNAUTHORIZED。
+     *
+     * <p>用户 id 来自网关透传的 X-User-Id 头，经 UserContextFilter 写入 ThreadLocal。</p>
+     */
     private Long requireUser() {
         Long userId = UserContext.getUserId();
         if (userId == null) {
