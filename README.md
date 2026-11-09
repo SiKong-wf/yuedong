@@ -243,7 +243,7 @@ uv run python eval/run_eval.py
 - 回答完成后异步抽取稳定事实（偏好、约束、目标、画像）
 - 代码层校验：类型/键名/置信度/动态数据/敏感信息白名单
 - 长期记忆写入 `agent_memory`，`vector(512)` + HNSW 余弦索引
-- 记忆身份使用 `canonical_key`（如 `profile.name`），`memory_key` 保留模型原始命名；`agent_memory_key_alias` 把别名映射到统一身份
+- 记忆身份使用 `canonical_key`（如 `profile.name`），`memory_key` 保留模型原始命名；`agent_memory_key_alias` 把别名映射到统一身份，昵称/姓名类统一到 `profile.name`
 - 抽取上下文 = 全量 active key（最多 200）+ 相关 10 条 value + 最近 5 条 value，不再只塞最近 20 条完整记忆
 - 每轮按当前问题检索 top-k 记忆，带日期/类型注入上下文；以用户当前说法为准
 - forget 候选召回：精确 key/别名/value 优先，再用 pg_trgm/向量兜底；歧义时只返回候选，不自动删多条

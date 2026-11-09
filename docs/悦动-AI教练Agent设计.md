@@ -193,7 +193,7 @@ P0 先做会话级记忆，默认保存所有对话：
 记忆身份与抽取上下文：
 
 - `canonical_key` 是系统统一身份（如 `profile.name`），`memory_key` 保留模型原始命名
-- `agent_memory_key_alias` 维护别名到 canonical_key 的映射
+- `agent_memory_key_alias` 维护别名到 canonical_key 的映射；姓名类 nickname / preferred_name / display_name / 昵称 / 称呼统一到 `profile.name`
 - 抽取提示词包含：全量 active key（最多 200）+ 相关 10 条 value + 最近 5 条 value
 - 抽取召回使用 `track_access=False`，不污染聊天访问频率
 - forget 先用精确 key/别名/value，再用 pg_trgm/向量召回；多条候选只返回给用户确认，不自动删

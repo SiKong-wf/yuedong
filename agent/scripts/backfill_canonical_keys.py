@@ -34,10 +34,19 @@ from app.memory.canonical import (
 from app.memory.models import Memory, MemoryHistory, MemoryKeyAlias, utcnow
 
 
-def resolve_with_map(memory: Memory, aliases: dict[str, str]) -> tuple[str, str]:
-    # alias/canonical/manual 已经确定身份，直接保留
-    if memory.canonical_key and (memory.canonical_source or "") != "fallback":
-        return memory.canonical_key, memory.canonical_source or "manual"
+def resolve_with_map(
+        memory: Memory,
+        aliases: dict[str, str],
+        refresh_aliases: bool = False,
+) -> tuple[str, str]:
+    source = memory.canonical_source or ""
+    # manual/canonical 是人工或模型明确指定的身份，永远保留
+    if memory.canonical_key and source in {"manual", "canonical"}:
+        return memory.canonical_key, source
+    # 默认模式只补空/fallback；refresh 模式允许已标记 alias 的行重新解析
+    if memory.canonical_key and source != "fallback" and not refresh_aliases:
+        return memory.canonical_key, source
+
     raw = (memory.memory_key or "").strip()
     prefix = f"{(memory.memory_type or '').strip().lower()}."
     if raw.lower().startswith(prefix):
@@ -45,13 +54,13 @@ def resolve_with_map(memory: Memory, aliases: dict[str, str]) -> tuple[str, str]
     alias = aliases.get(normalize_alias(raw))
     if alias:
         return alias, "alias"
-    # 没有别名时保留已有 fallback，避免无意义改写
+    # 没有别名时保留已有身份，避免无意义改写
     if memory.canonical_key:
-        return memory.canonical_key, memory.canonical_source or "fallback"
+        return memory.canonical_key, source or "fallback"
     return fallback_canonical_key(memory.memory_type, raw), "fallback"
 
 
-async def main(apply: bool) -> None:
+async def main(apply: bool, refresh_aliases: bool = False) -> None:
     async with SessionLocal() as session:
         alias_rows = list(await session.scalars(
             select(MemoryKeyAlias).where(MemoryKeyAlias.status == "active")
@@ -64,7 +73,7 @@ async def main(apply: bool) -> None:
         groups: dict[tuple[int, str], list[Memory]] = defaultdict(list)
         resolved: list[tuple[Memory, str, str]] = []
         for memory in memories:
-            canonical_key, source = resolve_with_map(memory, aliases)
+            canonical_key, source = resolve_with_map(memory, aliases, refresh_aliases)
             resolved.append((memory, canonical_key, source))
             groups[(memory.user_id, canonical_key)].append(memory)
 
@@ -146,5 +155,13 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--apply", action="store_true", help="真正写入数据库")
     parser.add_argument("--dry-run", action="store_true", help="只输出报告")
+    parser.add_argument(
+        "--refresh-aliases",
+        action="store_true",
+        help="重新解析已标记 alias/fallback 的行（别名表变更后使用）",
+    )
     args = parser.parse_args()
-    asyncio.run(main(apply=args.apply and not args.dry_run))
+    asyncio.run(main(
+        apply=args.apply and not args.dry_run,
+        refresh_aliases=args.refresh_aliases,
+    ))

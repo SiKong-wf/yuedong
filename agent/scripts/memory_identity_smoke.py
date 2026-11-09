@@ -65,6 +65,10 @@ async def main() -> None:
             )
             assert weekly == "constraint.max_weekly_training_sessions"
             assert weekly_source == "alias"
+            nickname, nickname_source = await resolve_canonical_key(
+                session, "profile", "nickname",
+            )
+            assert nickname == "profile.name" and nickname_source == "alias"
 
             first = await MemoryRepository.upsert(
                 session, UID, "name", "profile", "张三",
@@ -74,8 +78,12 @@ async def main() -> None:
                 session, UID, "user_name", "profile", "张三丰",
                 confidence=0.92, canonical_key=canonical, canonical_source=source,
             )
+            third = await MemoryRepository.upsert(
+                session, UID, "nickname", "profile", "张三丰",
+                confidence=0.92, canonical_key=canonical, canonical_source="alias",
+            )
             await session.commit()
-            assert first.id == second.id
+            assert first.id == second.id == third.id
             count = int(await session.scalar(
                 select(func.count()).select_from(Memory).where(
                     Memory.user_id == UID,
@@ -85,7 +93,7 @@ async def main() -> None:
             ) or 0)
             assert count == 1, f"expected 1 canonical row, got {count}"
             refreshed = await session.get(Memory, first.id)
-            assert refreshed.version == 2 and refreshed.value == "张三丰"
+            assert refreshed.version == 3 and refreshed.value == "张三丰"
             keys = await MemoryRepository.list_keys(session, UID)
             assert any(item["canonical_key"] == "profile.name" for item in keys)
         print("PASS canonical: alias + update + list_keys")
