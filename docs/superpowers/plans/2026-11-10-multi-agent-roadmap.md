@@ -27,7 +27,7 @@
 | Phase 1 | Coordinator 路由 + Data + General | + Data + General | 数据问题走 Data，一般问题走 General，Training 不承接 general | [phase1](2026-11-10-multi-agent-phase1-coordinator-data-general.md) |
 | Phase 2 | Safety + Training 计划链 | + Safety + Training | 伤病约束生效，Safety 一票否决，计划合规 | [phase2](2026-11-10-multi-agent-phase2-safety-training.md) |
 | Phase 3 | 异步 outbox、可观测性 | 全服务 | outbox/重试/DLQ/追踪/指标可用 | [phase3](2026-11-10-multi-agent-phase3-outbox-observability.md) |
-| Phase 4 | Compose、CI、K8s 兼容 | 全服务 | 一条命令启动，单服务可独立发布 | 待 Phase 3 完成后拆分 |
+| Phase 4 | Compose、CI、K8s 兼容 | 全服务 | 一条命令启动，单服务可独立发布 | [phase4](2026-11-10-multi-agent-phase4-compose.md) |
 
 ## 3. 依赖关系
 
@@ -84,4 +84,6 @@ Phase 3 已拆成详细任务并完成实现：
 
 [2026-11-10-multi-agent-phase3-outbox-observability.md](2026-11-10-multi-agent-phase3-outbox-observability.md)
 
-Phase 4 的详细计划在对应 Phase 验收后创建，避免一份计划同时修改协议、数据和部署，导致无法定位回归。
+Phase 4 已拆成详细任务并完成实现（Compose 覆盖 Agent 多服务栈；Java/前端仍不在 Compose）：
+
+[2026-11-10-multi-agent-phase4-compose.md](2026-11-10-multi-agent-phase4-compose.md)
