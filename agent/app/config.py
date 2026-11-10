@@ -51,6 +51,8 @@ class Settings(BaseSettings):
     service_name: str = "coordinator"
     # Memory Service 是否在进程内启动记忆任务 worker；测试或纯 API 部署可关闭
     memory_worker_enabled: bool = True
+    # 启动时后台预热知识库向量；关闭后检索依赖已有 knowledge_chunk 数据
+    knowledge_ingest_on_startup: bool = True
 
     postgres_host: str = "127.0.0.1"
     postgres_port: int = 5432

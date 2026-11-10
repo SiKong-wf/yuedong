@@ -278,7 +278,7 @@ async def search_memory(
         return {"memories": []}
     # 向量化是 CPU 密集调用，放线程池执行，避免阻塞事件循环上的其他内部请求
     query_vector = (await asyncio.to_thread(
-        _embedder.embed_query, [query[:1000]],
+        _embedder.embed_query, [query],
     ))[0]
     async with SessionLocal() as session:
         memories = await MemoryRepository.search(
@@ -288,7 +288,7 @@ async def search_memory(
             top_k=body.topK,
             track_access=False,
         )
-    return {"memories": memories}
+    return {"memories": [_memory_search_dict(row) for row in memories]}
 
 
 @router.get("/memory/keys")
@@ -300,7 +300,14 @@ async def list_memory_keys(
     """返回紧凑的 active 记忆身份列表，供抽取提示词展示已有 key。"""
     async with SessionLocal() as session:
         keys = await MemoryRepository.list_keys(session, user_id, limit)
-    return {"keys": keys}
+    return {"keys": [
+        {
+            "canonicalKey": item["canonical_key"],
+            "key": item["memory_key"],
+            "type": item["memory_type"],
+        }
+        for item in keys
+    ]}
 
 
 @router.post("/memory/forget-preview")
@@ -370,6 +377,22 @@ def _memory_dict(memory: Any) -> dict:
         "lastAccessedAt": _iso(memory.last_accessed_at),
         "accessCount": memory.access_count or 0,
         "sourceConversationId": memory.source_conversation_id,
+    }
+
+
+def _memory_search_dict(row: dict[str, Any]) -> dict:
+    """检索结果转前端驼峰结构；不含访问统计，因为召回不更新访问频率。"""
+    return {
+        "id": row["id"],
+        "type": row["memory_type"],
+        "key": row["memory_key"],
+        "canonicalKey": row.get("canonical_key") or row["memory_key"],
+        "value": row["value"],
+        "confidence": row["confidence"],
+        "validFrom": row["valid_from"],
+        "expiresAt": row.get("expires_at"),
+        "distance": row.get("distance"),
+        "score": row.get("score"),
     }
 
 

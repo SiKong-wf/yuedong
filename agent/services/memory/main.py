@@ -36,29 +36,39 @@ logger = logging.getLogger(__name__)
 
 # 进程内唯一的记忆任务 worker 句柄，由 lifespan 创建与回收
 _worker_task: asyncio.Task | None = None
+# 知识库预热任务句柄：后台执行，不阻塞服务就绪
+_ingest_task: asyncio.Task | None = None
+
+
+async def _warmup_knowledge() -> None:
+    """后台预热知识库：入库失败只影响检索召回，不能拖垮 Memory Service。"""
+    try:
+        count = await rag_service.ingest()
+        logger.info("Memory Service 知识库切块就绪：%s", count)
+    except Exception:
+        logger.exception("Memory Service 知识库初始化失败")
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI) -> AsyncIterator[None]:
-    """应用生命周期：按配置启停记忆任务 worker，并完成知识库入库。
+    """应用生命周期：按配置启停记忆任务 worker，并在后台预热知识库。
 
     测试或纯 API 部署把 memory_worker_enabled 置 False，避免后台任务真的调用 LLM；
+    knowledge_ingest_on_startup=False 时跳过知识库预热（测试默认关闭）。
     关闭时先 cancel 再 await，保证协程正常退出、不遗留半完成的任务。
 
-    知识库入库放在 worker 启动之后并用 try/except 包住：RAG 失败只影响 search_knowledge
-    的召回结果，不能阻塞 worker 与内部接口启动。
+    知识库入库作为后台任务运行：向量化是慢操作，不能阻塞健康检查与内部接口就绪。
     """
-    global _worker_task
+    global _worker_task, _ingest_task
     if settings.memory_worker_enabled:
         logger.info("Memory Service 启动记忆任务 worker")
         _worker_task = asyncio.create_task(worker_loop())
     else:
         logger.info("Memory Service 记忆任务 worker 已禁用")
-    try:
-        count = await rag_service.ingest()
-        logger.info("Memory Service 知识库切块就绪：%s", count)
-    except Exception:
-        logger.exception("Memory Service 知识库初始化失败，检索将返回空结果")
+    if settings.knowledge_ingest_on_startup:
+        _ingest_task = asyncio.create_task(_warmup_knowledge())
+    else:
+        logger.info("Memory Service 知识库启动预热已禁用")
     try:
         yield
     finally:
@@ -70,6 +80,14 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
                 pass
             _worker_task = None
         logger.info("Memory Service 记忆任务 worker 已停止")
+        if _ingest_task is not None:
+            _ingest_task.cancel()
+            try:
+                await _ingest_task
+            except asyncio.CancelledError:
+                pass
+            _ingest_task = None
+            logger.info("Memory Service 知识库预热任务已停止")
 
 
 app = FastAPI(title="yuedong-memory-service", version="0.3.0", lifespan=lifespan)

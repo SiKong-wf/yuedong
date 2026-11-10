@@ -39,10 +39,12 @@ def test_user_id() -> int:
 def memory_client(monkeypatch):
     """带内部 token 的 Memory Service 测试客户端，退出时释放共享连接池。
 
-    同时关闭进程内记忆 worker：否则 TestClient 进入 lifespan 后会真的调用 LLM 跑抽取任务。
+    同时关闭进程内记忆 worker 与知识库启动预热：否则 TestClient 进入 lifespan 后会真的
+    调用 LLM 跑抽取任务、或后台跑 ONNX 向量化，既慢又污染测试结论。
     """
     monkeypatch.setattr(settings, "internal_token", "secret")
     monkeypatch.setattr(settings, "memory_worker_enabled", False)
+    monkeypatch.setattr(settings, "knowledge_ingest_on_startup", False)
     with TestClient(memory_app, headers={"X-Internal-Token": "secret"}) as client:
         yield client
         client.portal.call(engine.dispose)

@@ -3,19 +3,23 @@
 被测对象：services.memory.api_memory 与 services.memory.api_knowledge 注册到
 services.memory.main 的 /internal/* 路由。
 测试边界：只验证接口契约与数据落库结果；归档 worker 在测试中关闭，因此归档只断言任务入队，
-不验证归档文件内容。知识库检索允许返回空列表（取决于本地 knowledge_chunk 是否已入库）。
-依赖：真实 PostgreSQL，以及共享夹具 memory_client（内部 token、关闭 worker、连接池生命周期）
+归档元数据读取由用例直接插入 agent_archive 行来验证；知识库检索允许返回空列表
+（lifespan 的启动预热在测试中已关闭，取决于本地 knowledge_chunk 是否已入库）。
+依赖：真实 PostgreSQL、本地 fastembed 模型缓存（记忆语义检索用例会真实向量化），
+以及共享夹具 memory_client（内部 token、关闭 worker 与启动预热、连接池生命周期）
 与 conftest 中哨兵用户数据的自动清理。
 """
 
+import asyncio
 from uuid import uuid4
 
 from sqlalchemy import select
 
 from app.db import SessionLocal
+from app.embeddings import FastEmbedEmbeddingFunction
 from app.memory.cleanup import PURGE_AFTER_ARCHIVE_KEY
 from app.memory.memory_repository import MemoryRepository
-from app.memory.models import AgentJob
+from app.memory.models import AgentArchive, AgentJob, Memory, utcnow
 
 USER_ID = 999999
 OTHER_USER_ID = 999998
@@ -41,6 +45,61 @@ async def _create_memory_async(user_id: int, memory_key: str, value: str) -> int
         )
         await session.commit()
         return memory.id
+
+
+async def _create_memory_with_embedding_async(
+        user_id: int,
+        memory_key: str,
+        memory_type: str,
+        value: str,
+        canonical_key: str,
+) -> int:
+    """真实向量化后写入记忆，供语义检索用例使用；返回记忆 id。
+
+    ONNX 推理放在线程里执行，与生产代码的调用方式保持一致。
+    """
+    embedder = FastEmbedEmbeddingFunction()
+    vector = (await asyncio.to_thread(embedder, [value]))[0]
+    async with SessionLocal() as session:
+        memory = await MemoryRepository.upsert(
+            session,
+            user_id,
+            memory_key,
+            memory_type,
+            value,
+            embedding=vector,
+            canonical_key=canonical_key,
+        )
+        await session.commit()
+        return memory.id
+
+
+async def _access_count_async(memory_id: int) -> int:
+    """读取记忆的 access_count，用于断言候选召回不污染访问统计。"""
+    async with SessionLocal() as session:
+        memory = await session.get(Memory, memory_id)
+        return memory.access_count or 0
+
+
+async def _insert_archive_async(conversation_id: str, user_id: int) -> int:
+    """直接插入一条 ready 归档清单行，返回归档 id（不发真实归档文件）。"""
+    now = utcnow()
+    async with SessionLocal() as session:
+        archive = AgentArchive(
+            conversation_id=conversation_id,
+            user_id=user_id,
+            snapshot_version=1,
+            object_key="tenant=0/user=999999/conv/v1/messages.jsonl.gz",
+            format="jsonl.gz",
+            schema_version=1,
+            message_count=1,
+            status="ready",
+            archived_at=now,
+            created_at=now,
+        )
+        session.add(archive)
+        await session.commit()
+        return archive.id
 
 
 def _create_conversation(memory_client, title: str = "phase0 会话") -> dict:
@@ -174,7 +233,14 @@ def test_memory_list_search_keys_and_delete(memory_client):
     keys = memory_client.get("/internal/memory/keys", params={"userId": USER_ID})
     assert keys.status_code == 200
     key_rows = keys.json()["keys"]
-    assert any(item["memory_key"] == "phase0_crud_key" for item in key_rows)
+    # keys 也是驼峰结构，与其余内部接口保持一致（canonical 为空时回退到原始 key）
+    assert any(
+        item["key"] == "phase0_crud_key"
+        and item["canonicalKey"] == "phase0_crud_key"
+        and item["type"] == "preference"
+        for item in key_rows
+    )
+    assert all(set(item) == {"canonicalKey", "key", "type"} for item in key_rows)
 
     deleted = memory_client.delete(
         f"/internal/memories/{memory_id}",
@@ -191,6 +257,75 @@ def test_memory_list_search_keys_and_delete(memory_client):
         params={"userId": USER_ID},
     )
     assert again.status_code == 404
+
+
+def test_memory_search_returns_camel_case_without_touching_access_stats(
+        memory_client, test_user_id,
+):
+    """语义检索：真实向量化后能召回该记忆，返回驼峰字段，且 track_access=False 不增加访问次数。"""
+    value = "膝盖有伤，避免跑步"
+    memory_id = memory_client.portal.call(
+        _create_memory_with_embedding_async,
+        test_user_id,
+        "knee_injury",
+        "constraint",
+        value,
+        "constraint.knee_injury",
+    )
+
+    searched = memory_client.post(
+        "/internal/memory/search",
+        json={"userId": test_user_id, "query": value, "topK": 3},
+    )
+    assert searched.status_code == 200
+    memories = searched.json()["memories"]
+    assert memories
+
+    first = memories[0]
+    assert first["canonicalKey"] == "constraint.knee_injury"
+    assert first["key"] == "knee_injury"
+    assert first["type"] == "constraint"
+    # 检索结果统一驼峰，不再暴露仓储层的 snake_case
+    assert set(first) == {
+        "id",
+        "type",
+        "key",
+        "canonicalKey",
+        "value",
+        "confidence",
+        "validFrom",
+        "expiresAt",
+        "distance",
+        "score",
+    }
+    # track_access=False：候选召回不能污染访问频率排序
+    assert memory_client.portal.call(_access_count_async, memory_id) == 0
+
+
+def test_archive_metadata_returns_camel_case(memory_client, test_user_id):
+    """归档元数据：存在 ready 快照时返回 200，字段为前端使用的驼峰结构。"""
+    conversation_id = _create_conversation(memory_client, title="phase0 归档元数据")["id"]
+    archive_id = memory_client.portal.call(
+        _insert_archive_async, conversation_id, test_user_id,
+    )
+
+    response = memory_client.get(
+        f"/internal/conversations/{conversation_id}/archive",
+        params={"userId": test_user_id},
+    )
+    assert response.status_code == 200
+    body = response.json()
+    assert body["id"] == archive_id
+    assert body["conversationId"] == conversation_id
+    assert body["snapshotVersion"] == 1
+    assert body["objectKey"] == "tenant=0/user=999999/conv/v1/messages.jsonl.gz"
+    assert body["format"] == "jsonl.gz"
+    assert body["schemaVersion"] == 1
+    assert body["messageCount"] == 1
+    assert body["status"] == "ready"
+    # 不泄漏仓储层 snake_case 字段
+    assert "object_key" not in body
+    assert "snapshot_version" not in body
 
 
 def test_forget_preview_returns_candidates_and_auto_delete(memory_client):
