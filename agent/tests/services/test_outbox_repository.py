@@ -11,9 +11,14 @@ from app.memory.outbox_repository import OutboxRepository
 
 
 @pytest.fixture(autouse=True)
-async def _dispose_engine():
-    """用例结束释放连接池：asyncpg 连接绑定事件循环，跨用例复用会报 loop closed。"""
+async def _cleanup_and_dispose():
+    """用例结束清掉 outbox 测试数据并释放连接池。
+
+    这些用例不经过 memory_client 的哨兵用户清理；若留下 pending 事件，启用 RabbitMQ
+    后会被 publisher 真实发布出去。
+    """
     yield
+    await _cleanup()
     await engine.dispose()
 
 
