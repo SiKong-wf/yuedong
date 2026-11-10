@@ -259,10 +259,39 @@ def test_memory_list_search_keys_and_delete(memory_client):
     assert again.status_code == 404
 
 
+def test_memory_search_uses_track_access_false(memory_client, monkeypatch):
+    """候选召回必须显式传 track_access=False。
+
+    这是唯一真正校验该约定的用例：search_memory 不提交 session，ORM 里的访问计数改动会被
+    回滚，因此“读 access_count 仍为 0”无法证伪；这里直接截获传给仓储的实参，改动即失败。
+    假仓储返回空列表，避免依赖向量化与库内数据。
+    """
+    import services.memory.api_memory as memory_api
+
+    captured = {}
+
+    async def fake_search(*args, **kwargs):
+        captured["track_access"] = kwargs.get("track_access")
+        return []
+
+    monkeypatch.setattr(memory_api.MemoryRepository, "search", fake_search)
+    response = memory_client.post(
+        "/internal/memory/search",
+        json={"userId": 999999, "query": "膝盖", "topK": 5},
+    )
+    assert response.status_code == 200
+    assert response.json() == {"memories": []}
+    assert captured["track_access"] is False
+
+
 def test_memory_search_returns_camel_case_without_touching_access_stats(
         memory_client, test_user_id,
 ):
-    """语义检索：真实向量化后能召回该记忆，返回驼峰字段，且 track_access=False 不增加访问次数。"""
+    """语义检索：真实向量化后能召回该记忆，返回驼峰字段，且不增加访问次数。
+
+    access_count 断言只是补充检查：search_memory 不提交 session，计数即便被改动也会回滚，
+    所以“召回不写访问统计”的强校验由 test_memory_search_uses_track_access_false 承担。
+    """
     value = "膝盖有伤，避免跑步"
     memory_id = memory_client.portal.call(
         _create_memory_with_embedding_async,
