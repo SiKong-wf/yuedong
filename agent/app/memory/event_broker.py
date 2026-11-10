@@ -56,7 +56,12 @@ class RabbitMQBroker:
             message_id=str(event.get("eventId") or ""),
             delivery_mode=aio_pika.DeliveryMode.PERSISTENT,
         )
-        await self.exchange.publish(message, routing_key="")
+        try:
+            await self.exchange.publish(message, routing_key="")
+        except Exception:
+            # 连接/通道可能已坏，下一次 publish 重新建连，避免 publisher 永久卡在死连接上
+            await self.close()
+            raise
 
     async def close(self) -> None:
         if self.connection is not None:

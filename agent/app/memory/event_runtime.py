@@ -26,7 +26,7 @@ class EventRuntime:
             return
         self.tasks = [
             asyncio.create_task(self.publisher.run()),
-            asyncio.create_task(self.consumer.start()),
+            asyncio.create_task(self.consumer.run()),
         ]
         logger.info("RabbitMQ/outbox runtime started")
 

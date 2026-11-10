@@ -254,7 +254,7 @@ Safety 一票否决；Coordinator 对最终计划做禁用动作检查。
 Phase 3 事件：`RABBITMQ_ENABLED=true` 时，`complete` 在写助手消息的同一事务里插入 `agent_outbox`，
 Memory 进程内的 publisher 按 `OUTBOX_POLL_SECONDS` 轮询、按 `OUTBOX_BATCH_SIZE` 批量发布到
 `agent.events` fanout 交换机；consumer 消费 `agent.events.memory` 后执行记忆抽取与摘要，
-`agent_consumer_event` 保证同一 `eventId` 只处理一次。发布失败按 30/60/90 秒退避，
+`agent_event_consumed` 保证同一 `eventId` 只处理一次。发布失败按 30/60 秒退避（前两次），
 达到 `OUTBOX_MAX_ATTEMPTS`（默认 3）标记 `failed`；消费连续失败 3 次转入死信队列 `agent.events.dlq`
 （消息体带 `error` 便于排查）。开关为 false 时回退到 `agent_job` 进程内任务，行为与 Phase 2 一致。
 可观测性：各服务 `/health` 只表示进程存活、`/ready` 才探测依赖；
@@ -430,7 +430,7 @@ RAG 使用 `BAAI/bge-small-zh-v1.5` 中文向量模型（fastembed ONNX，无需
 - [x] Phase 1 smoke：Memory/Data/General 健康检查与会话接口（不调用 LLM）
 - [x] 多 Agent Phase 2：Safety Expert（8094）、Training Expert（8095），training 路由并行 Data+Safety，Safety 一票否决，Coordinator 最终禁用动作检查
 - [x] Phase 2 smoke：五个内部服务 + Coordinator 健康检查与会话接口（不调用 LLM）
-- [x] 多 Agent Phase 3：事务性 outbox + RabbitMQ 发布/消费，`agent_consumer_event` 幂等，失败退避与 DLQ
+- [x] 多 Agent Phase 3：事务性 outbox + RabbitMQ 发布/消费，`agent_event_consumed` 幂等，失败退避与 DLQ
 - [x] 多 Agent Phase 3：`X-Request-Id` 全链路透传，`/health`、`/ready`、`/internal/metrics`、`/internal/outbox/stats`
 - [x] Phase 3 smoke：健康/就绪、请求 ID 回显、指标、outbox 统计与 RabbitMQ 管理端（不调用 LLM）
 
@@ -451,7 +451,7 @@ RAG 使用 `BAAI/bge-small-zh-v1.5` 中文向量模型（fastembed ONNX，无需
 - 归档上线前需配置对象存储私有桶与生命周期规则；本地归档已实测，S3 适配器需按实际 OSS/MinIO 配置联调
 - 记忆合并只做同类型、key 有共同词的保守合并，避免把“晨跑/夜跑”误合并
 - Agent 事件消费按 `eventId` 幂等，重复投递不会重复抽取记忆；DLQ 只落盘不自动重放，需人工确认后重投
-- outbox 长期 `pending` 说明 broker 不可达，先查 RabbitMQ 与 `RABBITMQ_URL`，再查 publisher 日志
+- outbox 长期 `pending` 说明 broker 不可达，先查 RabbitMQ 与 `RABBITMQ_URL`，再查 publisher 日志；可用 `uv run python scripts/outbox_redrive.py` 把 failed 重置为 pending
 
 ## Gitee
 

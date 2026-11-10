@@ -9,6 +9,7 @@ import aio_pika
 
 from ..config import settings
 from .events import is_consumed, process_event
+from services.common.metrics import metrics
 
 logger = logging.getLogger(__name__)
 
@@ -20,6 +21,19 @@ class EventConsumer:
         self.consumer_name = consumer_name
         self.connection = None
         self.channel = None
+
+    async def run(self) -> None:
+        """RabbitMQ 启动失败时按 5 秒退避重连，避免任务静默死亡。"""
+        while True:
+            try:
+                await self.start()
+                return
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("event consumer 启动失败，5 秒后重试")
+                await self.close()
+                await asyncio.sleep(5)
 
     async def start(self) -> None:
         self.connection = await aio_pika.connect_robust(settings.rabbitmq_url)
@@ -47,8 +61,14 @@ class EventConsumer:
         async with message.process(requeue=False):
             try:
                 body = json.loads(message.body)
-            except json.JSONDecodeError:
+            except json.JSONDecodeError as exc:
                 logger.exception("事件体不是 JSON")
+                await self._publish_dlq({
+                    "eventId": "",
+                    "eventType": "invalid",
+                    "payload": {},
+                    "raw": message.body.decode("utf-8", errors="replace")[:1000],
+                }, str(exc))
                 return
             await self.handle_body(body)
 
@@ -61,12 +81,15 @@ class EventConsumer:
         for attempt in range(3):
             try:
                 await process_event(body)
+                metrics.inc("events_consumed_total")
                 return
             except Exception as exc:
                 last_error = str(exc)
+                metrics.inc("events_retry_total")
                 logger.exception("事件消费失败 attempt=%s event=%s", attempt + 1, event_id)
                 if attempt < 2:
                     await asyncio.sleep(attempt + 1)
+        metrics.inc("events_dlq_total")
         await self._publish_dlq(body, last_error)
 
     async def _publish_dlq(self, body: dict[str, Any], error: str) -> None:

@@ -47,7 +47,7 @@ async def _metrics_middleware(request: Request, call_next):
     """统计全部 HTTP 请求：按服务、方法、状态码聚合到 http_requests_total。"""
     response = await call_next(request)
     metrics.inc("http_requests_total", {
-        "service": request.app.title,
+        "service": getattr(request.app.state, "service_name", request.app.title),
         "method": request.method,
         "status": response.status_code,
     })
@@ -64,6 +64,7 @@ def install_observability(
     FastAPI/Starlette 后注册的中间件位于外层；先注册请求上下文、后注册 metrics，
     使 metrics 包住请求上下文，统计范围覆盖所有请求。
     """
+    app.state.service_name = service
     app.middleware("http")(request_context_middleware)
     app.middleware("http")(_metrics_middleware)
     app.include_router(observability_router(service, ready_check))
