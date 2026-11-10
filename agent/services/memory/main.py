@@ -8,7 +8,8 @@
 被谁调用：Coordinator 的 app/memory_service_client.py。
 依赖：app.db.SessionLocal、app.config.settings、app.memory.jobs.worker_loop、
 app.memory.event_runtime.EventRuntime、app.rag.rag_service（知识库入库）、
-services.common.auth、api_lease、api_context、api_chat、api_memory、api_knowledge。
+services.common.auth、services.common.observability、api_lease、api_context、api_chat、
+api_memory、api_knowledge、api_events。
 """
 
 import asyncio
@@ -25,9 +26,11 @@ from app.memory.event_runtime import EventRuntime
 from app.memory.jobs import worker_loop
 from app.rag import rag_service
 from services.common.auth import require_internal_token
+from services.common.observability import install_observability
 
 from .api_chat import router as chat_router
 from .api_context import router as context_router
+from .api_events import router as events_router
 from .api_knowledge import router as knowledge_router
 from .api_lease import router as lease_router
 from .api_memory import router as memory_router
@@ -107,12 +110,24 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
 
 app = FastAPI(title="yuedong-memory-service", version="0.3.0", lifespan=lifespan)
 
+
+async def _db_ready() -> None:
+    """就绪探针：执行 SELECT 1，数据库不可用时抛异常让 /ready 返回 5xx。"""
+    async with SessionLocal() as session:
+        await session.execute(text("SELECT 1"))
+
+
+# 统一挂载 /health、/ready、/internal/metrics 与请求上下文、请求计数中间件
+install_observability(app, "memory", _db_ready)
+
 # 路由自带 require_internal_token 依赖，保证所有内部接口口径一致
 app.include_router(lease_router)
 app.include_router(context_router)
 app.include_router(chat_router)
 app.include_router(memory_router)
 app.include_router(knowledge_router)
+# outbox 观测接口：/internal/outbox/stats
+app.include_router(events_router)
 
 
 @app.get("/internal/health")
