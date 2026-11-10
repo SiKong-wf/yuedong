@@ -475,6 +475,14 @@ docker compose --env-file .env.compose down -v
 - 归档默认写本地卷（`agent_archive`），生产可切 `ARCHIVE_BACKEND=s3` 指向对象存储；
 - 镜像不依赖宿主机路径，`pgdata` / `rabbitmq_data` / `agent_models` / `agent_archive`
   在 K8s 里对应 PVC。
+- 当前镜像以 root 运行、命名卷默认 root 属主；迁 K8s 时应设置
+  `securityContext.runAsNonRoot` / `fsGroup`，或改用对象存储与只读模型卷。
+- `extra_hosts: host.docker.internal` 只对 Docker 有效；K8s 中应把 Gateway 换成一个
+  Service DNS，或通过 Ingress/外部地址访问。
+- Java 业务服务、Gateway、Vue 前端仍不在本 Compose；`GATEWAY_BASE_URL` 只是把
+  Data 的业务查询指向宿主机 Gateway，不代表 Java 已容器化。
+- Compose 里的 PostgreSQL 密码 `yuedong123`、RabbitMQ `guest/guest` 都是本地开发默认值，
+  生产必须改成 Secret/环境变量注入。
 
 ## 开发状态
 

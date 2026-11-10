@@ -32,6 +32,24 @@ def _check(name: str, response: httpx.Response) -> None:
         failures.append(f"{name} 期望 200，实际 {response.status_code}: {response.text}")
 
 
+def _get(name: str, url: str, **kwargs) -> httpx.Response | None:
+    """包一层 httpx 异常，服务没起来时给可读失败而不是 traceback。"""
+    try:
+        response = httpx.get(url, timeout=10, **kwargs)
+    except httpx.HTTPError as exc:
+        failures.append(f"{name} 请求失败：{exc}")
+        print(f"{name}: ERROR {exc}")
+        return None
+    _check(name, response)
+    return response
+
+
+EXPECTED_SERVICES = {
+    "postgres", "rabbitmq", "memory", "mcp", "data",
+    "safety", "training", "general", "coordinator",
+}
+
+
 def _compose(*args: str) -> subprocess.CompletedProcess:
     """在仓库根目录执行 docker compose，统一带上 --env-file 与可选 project。"""
     command = ["docker", "compose", "--env-file", COMPOSE_ENV]
@@ -77,21 +95,18 @@ def _parse_ps(stdout: str) -> list[dict]:
 
 
 def main() -> int:
-    health = httpx.get(f"{BASE}/agent/health", timeout=10)
-    _check("coordinator agent health", health)
-    if health.status_code == 200 and health.json().get("memory") != "UP":
+    health = _get("coordinator agent health", f"{BASE}/agent/health")
+    if health is not None and health.status_code == 200 and health.json().get("memory") != "UP":
         failures.append(f"memory 非 UP：{health.text}")
 
-    ready = httpx.get(f"{BASE}/ready", timeout=10)
-    _check("coordinator ready", ready)
+    _get("coordinator ready", f"{BASE}/ready")
 
-    traced = httpx.get(
+    traced = _get(
+        "request id echo",
         f"{BASE}/health",
         headers={"X-Request-Id": "compose-smoke"},
-        timeout=10,
     )
-    _check("request id echo", traced)
-    if traced.headers.get("X-Request-Id") != "compose-smoke":
+    if traced is not None and traced.headers.get("X-Request-Id") != "compose-smoke":
         failures.append("X-Request-Id 未回显")
 
     ps = _compose("ps", "--format", "json")
@@ -99,6 +114,10 @@ def main() -> int:
         failures.append(f"docker compose ps 失败：{ps.stderr.strip()}")
     else:
         rows = _parse_ps(ps.stdout)
+        services = {row.get("Service") for row in rows if row.get("Service")}
+        missing = EXPECTED_SERVICES - services
+        if missing:
+            failures.append(f"Compose 服务缺失：{sorted(missing)}")
         unhealthy = [
             row.get("Service", row.get("Name"))
             for row in rows
