@@ -1,10 +1,11 @@
 """Coordinator 访问 Memory Service 的 HTTP 客户端。
 
 在架构中的角色：把聊天生命周期（prepare/complete/release）与租约续期封装成异步方法，
-Coordinator 通过它间接读写会话与消息，不再直连数据库；内部 token 与请求追踪 id 由
-ServiceClient 统一注入。
+并提供按 HTTP 方法代理内部 REST 接口的通用方法（get/post/patch/delete），Coordinator
+通过它间接读写会话与记忆，不再直连数据库；内部 token 与请求追踪 id 由 ServiceClient
+统一注入。
 
-被谁调用：app/chat_service.py。
+被谁调用：app/chat_service.py、app/main.py（对外接口透明代理）。
 依赖：config.settings.memory_service_url、services.common.http.ServiceClient、httpx。
 """
 
@@ -43,6 +44,41 @@ class MemoryServiceClient(ServiceClient):
         response = await self.request("POST", "/internal/lease/renew", json=payload)
         response.raise_for_status()
         return response.json()
+
+    async def get(self, path: str, params: dict | None = None) -> dict:
+        """代理 GET 内部接口，查询参数见 `_query` 的 None 过滤规则。"""
+        response = await self.request("GET", path, params=_query(params))
+        response.raise_for_status()
+        return response.json()
+
+    async def post(self, path: str, payload: dict | None = None, params: dict | None = None) -> dict:
+        """代理 POST 内部接口，body 缺省为空对象，避免上游把 null 当成非法请求体。"""
+        response = await self.request("POST", path, json=payload or {}, params=_query(params))
+        response.raise_for_status()
+        return response.json()
+
+    async def patch(self, path: str, payload: dict | None = None, params: dict | None = None) -> dict:
+        """代理 PATCH 内部接口，语义同 post。"""
+        response = await self.request("PATCH", path, json=payload or {}, params=_query(params))
+        response.raise_for_status()
+        return response.json()
+
+    async def delete(self, path: str, params: dict | None = None) -> dict:
+        """代理 DELETE 内部接口；删除语义的参数（如 userId）走 query。"""
+        response = await self.request("DELETE", path, params=_query(params))
+        response.raise_for_status()
+        return response.json()
+
+
+def _query(params: dict | None) -> dict | None:
+    """过滤值为 None 的查询参数。
+
+    httpx 会把 None 序列化成 `key=`，上游 FastAPI 的 `int | None` 校验会因此返回 422；
+    调用方用 None 表示“不传该参数”，这里统一丢弃，保持与直连数据库时的分页语义一致。
+    """
+    if params is None:
+        return None
+    return {key: value for key, value in params.items() if value is not None}
 
 
 # 模块级单例：只保存 base_url 与超时，连接按请求创建
