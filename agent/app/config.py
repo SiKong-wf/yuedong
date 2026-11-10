@@ -59,6 +59,8 @@ class Settings(BaseSettings):
     memory_worker_enabled: bool = True
     # 启动时后台预热知识库向量；关闭后检索依赖已有 knowledge_chunk 数据
     knowledge_ingest_on_startup: bool = True
+    # outbox publisher 单条事件最大尝试次数，达到后标记 failed 不再重试
+    outbox_max_attempts: int = 3
 
     postgres_host: str = "127.0.0.1"
     postgres_port: int = 5432

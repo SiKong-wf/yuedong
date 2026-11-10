@@ -7,6 +7,7 @@ repository 的数据契约，也是 Alembic 迁移的 target_metadata 来源。
 - Conversation.status: idle -> generating -> idle（由生成锁控制）
 - Memory.status: active -> expired / deleted / superseded
 - AgentJob.status: pending -> running -> completed / failed（失败重排回 pending）
+- OutboxEvent.status: pending -> published / failed（失败按退避重排回 pending）
 - AgentArchive.status: ready -> deleted（过期清理）
 
 依赖：pgvector.sqlalchemy、SQLAlchemy 2.0 声明式映射。
@@ -223,6 +224,43 @@ class AgentJob(Base):
         DateTime(timezone=True), nullable=False, default=utcnow
     )
     updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+
+
+class OutboxEvent(Base):
+    """事务性 outbox：助手消息完成后待发布的事件。"""
+
+    __tablename__ = "agent_outbox"
+    __table_args__ = (
+        Index("idx_outbox_poll", "status", "next_retry_at"),
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    event_type: Mapped[str] = mapped_column(String(64), nullable=False)
+    aggregate_id: Mapped[str | None] = mapped_column(String(64))
+    payload_json: Mapped[Any] = mapped_column(JSONB, nullable=False)
+    # pending / published / failed
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="pending")
+    attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    next_retry_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+    last_error: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+    published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class ConsumerEvent(Base):
+    """消费幂等表：同一 event_id 只处理一次。"""
+
+    __tablename__ = "agent_event_consumed"
+
+    event_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    event_type: Mapped[str] = mapped_column(String(64), nullable=False)
+    consumed_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=utcnow
     )
 

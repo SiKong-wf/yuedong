@@ -5,7 +5,8 @@ dispose 连接池，否则 asyncpg 连接会绑定到已关闭的循环，污染
 共享夹具里，用例文件不再各自管理 TestClient，避免测试执行顺序影响结果。
 
 另提供哨兵用户（999999/999998）的自动化清理：任务、摘要、审计、历史、消息、会话、记忆
-全部硬删，断言失败也不会残留脏数据；只对使用 memory_client 的用例生效，不影响纯逻辑测试。
+全部硬删，断言失败也不会残留脏数据；outbox 与消费幂等表没有 user_id，整体清空。清理只
+对使用 memory_client 的用例生效，不影响纯逻辑测试。
 """
 
 import pytest
@@ -17,12 +18,14 @@ from app.db import SessionLocal, engine
 from app.memory.models import (
     AgentArchive,
     AgentJob,
+    ConsumerEvent,
     Conversation,
     ConversationSummary,
     Memory,
     MemoryDecision,
     MemoryHistory,
     Message,
+    OutboxEvent,
 )
 from services.memory.main import app as memory_app
 
@@ -58,6 +61,9 @@ async def _cleanup_test_users_async() -> None:
     避免归档清单指向已删会话；会话被消息引用，故放在消息之后。
     """
     async with SessionLocal() as session:
+        # outbox 与消费幂等表没有 user_id，无法按用户过滤，测试库中整体清空
+        await session.execute(delete(ConsumerEvent))
+        await session.execute(delete(OutboxEvent))
         for model in (
                 AgentJob,
                 AgentArchive,
