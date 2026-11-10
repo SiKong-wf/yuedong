@@ -3,10 +3,12 @@
 在架构中的角色：为“训练建议/积分规则/平台使用”类问题提供带来源的依据，通过
 search_knowledge 工具暴露给模型。向量与业务数据同库（knowledge_chunk 表）。
 
-被谁调用：app/mcp_server.py（启动预热、search_knowledge 工具）、scripts/ingest.py（强制重建）。
+被谁调用：services/memory/api_knowledge.py（内部知识检索接口）、Memory Service 启动预热、
+scripts/ingest.py（强制重建）；MCP 的 search_knowledge 工具已改为代理 Memory Service。
 依赖：embeddings.FastEmbedEmbeddingFunction、db.SessionLocal、memory.models.KnowledgeChunk。
 """
 
+import asyncio
 import logging
 from typing import Any
 
@@ -51,7 +53,8 @@ class RagService:
                 logger.warning("knowledge dir has no markdown files: %s", settings.knowledge_path)
                 return 0
 
-            vectors = self.embedding(documents)
+            # 向量化是 CPU 密集的 ONNX 推理，放线程池执行，避免阻塞事件循环
+            vectors = await asyncio.to_thread(self.embedding, documents)
             if force:
                 await session.execute(delete(KnowledgeChunk))
             session.add_all([
@@ -75,7 +78,8 @@ class RagService:
         if not query.strip():
             return []
 
-        query_vector = self.embedding.embed_query([query])[0]
+        # 向量化是 CPU 密集的 ONNX 推理，放线程池执行，避免阻塞事件循环上的其他内部请求
+        query_vector = (await asyncio.to_thread(self.embedding.embed_query, [query]))[0]
         async with SessionLocal() as session:
             # ef_search 越大召回越全但越慢；iterative_scan=relaxed_order 让带过滤的
             # HNSW 查询在候选不足时继续扫描，避免结果数量不够

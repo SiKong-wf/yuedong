@@ -2,8 +2,8 @@
 
 在架构中的角色：agent_job 表的状态机实现，是整个后台处理链路的并发控制点。
 
-被谁调用：chat_service（对话后入队）、memory/jobs.py（claim/complete/fail/requeue）、
-app/main.py（手动归档）。
+被谁调用：services/memory/api_chat.py（对话后入队）、services/memory/api_memory.py
+（手动归档与删除后归档）、memory/jobs.py（claim/complete/fail/requeue）。
 依赖：models.AgentJob。
 """
 

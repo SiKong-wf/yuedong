@@ -1,10 +1,11 @@
 """会话与消息仓储：软删除、生成锁、seq 递增和幂等写入都在这里落地。
 
-在架构中的角色：chat_service 与 API 层的数据访问出口，所有查询都强制带 user_id，
+在架构中的角色：Memory Service 的数据访问出口，所有查询都强制带 user_id，
 把越权访问挡在 SQL 条件里而不是依赖调用方自觉。
 
-被谁调用：app/main.py（列表/详情/重命名/删除）、chat_service（准备与落库）、
-memory/context.py（取最近消息）。
+被谁调用：services/memory/api_memory.py（列表/详情/重命名/删除）、api_context.py、
+api_lease.py、api_chat.py，以及 memory/context.py（取最近消息）。
+app/chat_service.py 已改为调用 Memory Service，不再直接使用本模块。
 依赖：models.Conversation / models.Message。
 """
 
@@ -15,20 +16,17 @@ from typing import Any
 from sqlalchemy import and_, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ..chat_errors import ConversationBusy, ConversationNotFound, LeaseLost
 from ..config import settings
 from .models import Conversation, Message, utcnow
 
-
-class ConversationNotFound(Exception):
-    """会话不存在、已软删除或不属于当前用户。"""
-
-
-class ConversationBusy(Exception):
-    """会话正在生成回答，拒绝并发请求。"""
-
-
-class LeaseLost(Exception):
-    """当前请求已不是会话生成租约的持有者。"""
+__all__ = [
+    "ConversationBusy",
+    "ConversationNotFound",
+    "ConversationRepository",
+    "LeaseLost",
+    "MessageRepository",
+]
 
 
 class ConversationRepository:
@@ -234,11 +232,15 @@ class MessageRepository:
             model: str | None = None,
             client_message_id: str | None = None,
             lease_token: str | None = None,
+            commit: bool = True,
     ) -> Message:
         """追加一条消息并同步会话计数/最后活跃时间。
 
         带 client_message_id 时先查重，命中直接返回已有消息（幂等）；首条用户消息会
         自动生成会话标题。带 lease_token 时先校验租约，旧持有者不能再写入。
+
+        commit=False 时只 flush 不提交，事务保持打开，由调用方把消息与后置任务（如
+        agent_job 入队）放进同一个事务原子提交；默认 True 保持既有调用方行为不变。
         """
         if lease_token:
             fresh = await session.scalar(
@@ -255,10 +257,13 @@ class MessageRepository:
             conversation = fresh
 
         if client_message_id:
+            # 查重必须带角色：用户键 `foo:assistant` 与助手派生键 `foo:assistant` 会重合，
+            # 只按幂等键查会把另一角色的行当成本次幂等命中，静默吞掉本次写入
             existing = await session.scalar(
                 select(Message).where(
                     Message.conversation_id == conversation.id,
                     Message.client_message_id == client_message_id,
+                    Message.role == role,
                 )
             )
             if existing is not None:
@@ -284,8 +289,10 @@ class MessageRepository:
         conversation.updated_at = now
         if role == "user" and seq == 1 and conversation.title == "新对话":
             conversation.title = _title_from(content)
-        await session.commit()
-        await session.refresh(message)
+        await session.flush()
+        if commit:
+            await session.commit()
+            await session.refresh(message)
         return message
 
     @staticmethod
@@ -293,14 +300,21 @@ class MessageRepository:
             session: AsyncSession,
             conversation_id: str,
             client_message_id: str,
+            role: str | None = None,
     ) -> Message | None:
-        """按幂等键查已存在的消息，用于识别重复提交。"""
-        return await session.scalar(
-            select(Message).where(
-                Message.conversation_id == conversation_id,
-                Message.client_message_id == client_message_id,
-            )
+        """按幂等键查已存在的消息，用于识别重复提交与回放助手回答。
+
+        role 非空时额外限定角色：用户消息与助手消息共用 client_message_id 列，用户键
+        `foo:assistant` 与助手派生键 `foo:assistant` 存在字面重合，不隔离角色就会把用户行
+        当成助手回放返回。role=None 保持“只按幂等键查”的旧语义。
+        """
+        stmt = select(Message).where(
+            Message.conversation_id == conversation_id,
+            Message.client_message_id == client_message_id,
         )
+        if role is not None:
+            stmt = stmt.where(Message.role == role)
+        return await session.scalar(stmt)
 
     @staticmethod
     async def recent(

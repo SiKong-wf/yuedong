@@ -4,7 +4,7 @@
 读取由 context 在每轮对话前调用，召回时会顺带更新访问统计。
 
 被谁调用：memory/context.py、memory/extractor.py、memory/consolidation.py、
-memory/maintenance.py、app/main.py（列表与删除）。
+memory/maintenance.py、services/memory/api_memory.py（列表与删除）。
 依赖：models.Memory / MemoryHistory。
 """
 

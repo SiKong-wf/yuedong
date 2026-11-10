@@ -3,7 +3,7 @@
 在架构中的角色：上下文预算的唯一出口。优先级为 长期记忆 > 会话摘要 > 最近消息，
 最后按字符预算从最旧的消息开始裁剪，保证不超模型窗口。
 
-被谁调用：chat_service.prepare_chat（每轮对话开始前）。
+被谁调用：services/memory/api_chat.py 的 prepare 步骤（每轮对话开始前由 Memory Service 构建）。
 依赖：memory_repository（向量召回）、repository.MessageRepository、embeddings。
 """
 
@@ -31,11 +31,14 @@ async def build_context(
         user_id: int,
         conversation_id: str,
         current_message: str,
+        recent_limit: int | None = None,
 ) -> list[dict[str, Any]]:
     """拼装 L1 工作记忆：长期记忆 + 会话摘要 + 最近消息。
 
     有摘要时只取 covered_until_seq 之后的消息，避免重复喂入已被压缩的内容；
-    没有摘要时退化为最近 N 条消息。最后按 chat_max_context_chars 裁剪最旧消息。
+    没有摘要时退化为最近 N 条消息。recent_limit 可覆盖默认条数（内部裁剪到 1..50），
+    不传时沿用摘要分支 20 条 / 无摘要分支 chat_recent_messages。最后按
+    chat_max_context_chars 裁剪最旧消息。
     """
     latest_summary = await session.scalar(
         select(ConversationSummary)
@@ -53,14 +56,14 @@ async def build_context(
             user_id,
             conversation_id,
             latest_summary.covered_until_seq,
-            limit=20,
+            limit=max(1, min(recent_limit or 20, 50)),
         )
     else:
         messages = await MessageRepository.recent(
             session,
             user_id,
             conversation_id,
-            limit=settings.chat_recent_messages,
+            limit=max(1, min(recent_limit or settings.chat_recent_messages, 50)),
         )
 
     prefix: list[dict[str, Any]] = []
@@ -94,6 +97,9 @@ async def _memory_block(
         current_message: str,
 ) -> str | None:
     """按当前输入召回长期记忆并格式化为 system 文本，失败时静默降级。"""
+    # 空输入没有召回语义，直接跳过 embedding 与 HNSW 检索，避免无谓的 CPU 与数据库开销
+    if not current_message.strip():
+        return None
     try:
         # 向量化是 CPU 密集的同步调用，放到线程池避免阻塞事件循环
         query_vector = (await asyncio.to_thread(_embedder.embed_query, [current_message]))[0]

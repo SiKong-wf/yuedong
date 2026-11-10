@@ -1,54 +1,42 @@
-"""AI 教练 HTTP 入口（FastAPI 应用）。
+"""AI 教练 HTTP 入口（FastAPI 应用，Coordinator 薄层）。
 
-在架构中的角色：唯一对外暴露的 Agent 服务，负责会话/消息/长期记忆/归档等 REST 接口，
-以及 `/agent/chat` 与 `/agent/chat/stream` 两个对话入口。本模块只做参数校验、身份校验、
-响应序列化和后台任务投递，真正的 LLM 编排在 chat_service，存储访问在 memory 包下的
-repository。
+在架构中的角色：唯一对外暴露的 Agent 服务，只做参数校验、身份校验、请求代理与 SSE 编码。
+会话、消息、长期记忆与归档全部由 Memory Service 独占读写，本模块通过
+memory_service_client 调用其内部接口，不再直接访问数据库、也不再托管记忆任务 worker；
+真正的 LLM 与工具编排在 chat_service。
 
 身份信任边界：登录 token 由调用方以 `Authorization: Bearer` 传入并透传给 MCP 工具；
 用户身份取自网关鉴权后注入的 `X-User-Id` 请求头，Agent 不自行解析 JWT，未经过网关的
 请求必须被 401 拒绝。
 
 被谁调用：前端经网关访问 /agent/**；模块级 app 由 uvicorn 加载。
-依赖：chat_service、memory.repository、memory.memory_repository、memory.job_repository、
-memory.jobs、db.SessionLocal。
+依赖：chat_service、memory_service_client、config.settings、httpx。
 """
 
-import asyncio
 import json
 import logging
 from collections.abc import AsyncIterator
-from datetime import timezone
-from typing import Any
 
+import httpx
 from fastapi import FastAPI, Header, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
-from sqlalchemy import select
 
 from .agent import AgentError
-from .chat_service import (
+from .chat_errors import (
+    ConversationBusy,
+    ConversationNotFound,
     DuplicateRequest,
+    LeaseLost,
+)
+from .chat_service import (
     chat_events,
     prepare_chat,
     run_chat,
 )
 from .config import settings
-from .db import SessionLocal
-from .memory.cleanup import PURGE_AFTER_ARCHIVE_KEY
-from .memory.forget import resolve_forget_candidates
-from .memory.job_repository import JobRepository
-from .memory.jobs import worker_loop
-from .memory.memory_repository import MemoryRepository
-from .memory.models import AgentArchive
-from .memory.repository import (
-    ConversationBusy,
-    ConversationNotFound,
-    ConversationRepository,
-    LeaseLost,
-    MessageRepository,
-)
+from .memory_service_client import memory_client
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -85,39 +73,53 @@ class ForgetPreviewRequest(BaseModel):
     query: str = Field(min_length=1, max_length=500)
 
 
-# 进程内唯一的记忆任务 worker，跟应用生命周期绑定，避免多实例重复消费
-_worker_task: asyncio.Task | None = None
+async def _proxy(call, *args, **kwargs):
+    """把一次 Memory Service 调用翻译成对外响应。
 
+    Memory Service 的 4xx/5xx 不再由本进程解释：状态码原样透传，detail 优先取上游 JSON
+    里的 detail（会话不存在、记忆不存在等中文提示），解析失败或缺失时回退为通用文案，
+    避免代理层把业务错误统一压成 500。
 
-@app.on_event("startup")
-async def startup() -> None:
-    """启动后台记忆任务 worker；数据库连接按需创建，不在这里预热。"""
-    global _worker_task
-    logger.info("Agent 使用 MCP 工具服务：%s", settings.mcp_url)
-    logger.info("Agent 会话库：%s:%s/%s", settings.postgres_host, settings.postgres_port, settings.postgres_database)
-    _worker_task = asyncio.create_task(worker_loop())
-
-
-@app.on_event("shutdown")
-async def shutdown() -> None:
-    """停止 worker 并等待其退出，保证关闭时不遗留半完成的任务。"""
-    if _worker_task is not None:
-        _worker_task.cancel()
+    传输层异常（连接拒绝、超时等）统一返回 503：这类失败说明依赖服务不可用，
+    与业务错误区分开，调用方可以重试；排查时应先看 Memory Service 是否在线。
+    """
+    try:
+        return await call(*args, **kwargs)
+    except httpx.HTTPStatusError as exc:
+        detail = None
         try:
-            await _worker_task
-        except asyncio.CancelledError:
-            pass
+            payload = exc.response.json()
+        except ValueError:
+            payload = None
+        if isinstance(payload, dict):
+            detail = payload.get("detail")
+        if detail is None:
+            detail = "Memory Service 请求失败"
+        raise HTTPException(status_code=exc.response.status_code, detail=detail) from exc
+    except httpx.RequestError as exc:
+        logger.warning("Memory Service 不可用：%s", exc)
+        raise HTTPException(status_code=503, detail="Memory Service 不可用") from exc
 
 
 @app.get("/agent/health")
-def health() -> dict:
-    """健康检查：返回模型、LLM 是否已配置、MCP 工具地址和数据库名。"""
+async def health() -> dict:
+    """健康检查：探测 Memory Service，返回模型、LLM 配置与记忆服务连通性。
+
+    Memory Service 不可用时自身仍算存活，但整体标记为 DEGRADED，便于网关/监控区分
+    “进程挂了”和“依赖挂了”。探测用 2 秒短超时，避免对端卡住时健康检查被全局超时拖住；
+    失败原因写 warning 日志，避免只剩一个 DOWN 无从排查。
+    """
+    memory = "DOWN"
+    try:
+        await memory_client.get("/internal/health", timeout=2.0)
+        memory = "UP"
+    except Exception as exc:
+        logger.warning("Memory Service 健康检查失败：%s", exc)
     return {
-        "status": "UP",
+        "status": "UP" if memory == "UP" else "DEGRADED",
         "model": settings.deepseek_model,
         "llm_configured": bool(settings.deepseek_api_key),
-        "tools_source": settings.mcp_url,
-        "database": f"postgresql/{settings.postgres_database}",
+        "memory": memory,
     }
 
 
@@ -128,12 +130,15 @@ async def list_conversations(
 ) -> dict:
     """GET /agent/conversations：按最近活跃时间倒序列出当前用户未删除的会话。
 
-    鉴权：X-User-Id（由网关注入）。返回 {"conversations": [...]}。
+    鉴权：X-User-Id（由网关注入）。返回 {"conversations": [...]}，字段由 Memory Service
+    按前端驼峰结构序列化，本层不再二次加工。
     """
     user_id = _require_user(x_user_id)
-    async with SessionLocal() as session:
-        conversations = await ConversationRepository.list(session, user_id, limit)
-    return {"conversations": [_conversation_dict(item) for item in conversations]}
+    return await _proxy(
+        memory_client.get,
+        "/internal/conversations",
+        params={"userId": user_id, "limit": limit},
+    )
 
 
 @app.post("/agent/conversations")
@@ -145,9 +150,11 @@ async def create_conversation(
     鉴权：X-User-Id。创建即提交，前端可先拿 id 再发消息。
     """
     user_id = _require_user(x_user_id)
-    async with SessionLocal() as session:
-        conversation = await ConversationRepository.create(session, user_id)
-    return _conversation_dict(conversation)
+    return await _proxy(
+        memory_client.post,
+        "/internal/conversations",
+        payload={"userId": user_id},
+    )
 
 
 @app.get("/agent/conversations/{conversation_id}/messages")
@@ -159,24 +166,15 @@ async def list_messages(
 ) -> dict:
     """GET /agent/conversations/{id}/messages：按 seq 向前翻页拉取历史消息。
 
-    鉴权：X-User-Id，且会话必须属于该用户，否则 404。返回会话信息与消息列表。
+    鉴权：X-User-Id，且会话必须属于该用户，否则由 Memory Service 返回 404。返回会话信息
+    与消息列表。
     """
     user_id = _require_user(x_user_id)
-    async with SessionLocal() as session:
-        conversation = await ConversationRepository.get(session, user_id, conversation_id)
-        if conversation is None:
-            raise HTTPException(status_code=404, detail="会话不存在")
-        messages = await MessageRepository.page(
-            session,
-            user_id,
-            conversation_id,
-            before_seq,
-            limit,
-        )
-    return {
-        "conversation": _conversation_dict(conversation),
-        "messages": [_message_dict(item) for item in messages],
-    }
+    return await _proxy(
+        memory_client.get,
+        f"/internal/conversations/{conversation_id}/messages",
+        params={"userId": user_id, "before_seq": before_seq, "limit": limit},
+    )
 
 
 @app.patch("/agent/conversations/{conversation_id}")
@@ -187,20 +185,15 @@ async def rename_conversation(
 ) -> dict:
     """PATCH /agent/conversations/{id}：修改会话标题。
 
-    鉴权：X-User-Id；会话不存在或不属于该用户时 404。
+    鉴权：X-User-Id；会话不存在或不属于该用户时，上游 404 原样透传。
     """
     user_id = _require_user(x_user_id)
-    try:
-        async with SessionLocal() as session:
-            conversation = await ConversationRepository.rename(
-                session,
-                user_id,
-                conversation_id,
-                request.title,
-            )
-    except ConversationNotFound as exc:
-        raise HTTPException(status_code=404, detail="会话不存在") from exc
-    return _conversation_dict(conversation)
+    return await _proxy(
+        memory_client.patch,
+        f"/internal/conversations/{conversation_id}",
+        payload={"title": request.title},
+        params={"userId": user_id},
+    )
 
 
 @app.get("/agent/memories")
@@ -213,9 +206,11 @@ async def list_memories(
     鉴权：X-User-Id。返回 {"memories": [...]}，按更新时间倒序。
     """
     user_id = _require_user(x_user_id)
-    async with SessionLocal() as session:
-        memories = await MemoryRepository.list_active(session, user_id, limit)
-    return {"memories": [_memory_dict(item) for item in memories]}
+    return await _proxy(
+        memory_client.get,
+        "/internal/memories",
+        params={"userId": user_id, "limit": limit},
+    )
 
 
 @app.post("/agent/memories/forget-preview")
@@ -229,9 +224,11 @@ async def forget_preview(
     DELETE /agent/memories/{id}。
     """
     user_id = _require_user(x_user_id)
-    async with SessionLocal() as session:
-        resolution = await resolve_forget_candidates(session, user_id, request.query)
-    return resolution.to_dict()
+    return await _proxy(
+        memory_client.post,
+        "/internal/memory/forget-preview",
+        payload={"userId": user_id, "query": request.query},
+    )
 
 
 @app.delete("/agent/memories/{memory_id}")
@@ -241,15 +238,14 @@ async def delete_memory(
 ) -> dict:
     """DELETE /agent/memories/{id}：删除一条长期记忆（置为 deleted，保留历史版本）。
 
-    鉴权：X-User-Id；记忆不属于该用户或已删除时 404。
+    鉴权：X-User-Id；记忆不属于该用户或已删除时，上游 404 原样透传。
     """
     user_id = _require_user(x_user_id)
-    async with SessionLocal() as session:
-        deleted = await MemoryRepository.delete(session, user_id, memory_id)
-        if not deleted:
-            raise HTTPException(status_code=404, detail="记忆不存在")
-        await session.commit()
-    return {"ok": True}
+    return await _proxy(
+        memory_client.delete,
+        f"/internal/memories/{memory_id}",
+        params={"userId": user_id},
+    )
 
 
 @app.post("/agent/conversations/{conversation_id}/archive")
@@ -259,23 +255,15 @@ async def archive_conversation(
 ) -> dict:
     """POST /agent/conversations/{id}/archive：手动触发会话归档。
 
-    鉴权：X-User-Id；只投递 archive_conversation 任务，实际打包由 worker 异步完成，
-    返回 jobId 供前端轮询。
+    鉴权：X-User-Id；Memory Service 只投递 archive_conversation 任务，实际打包由它自己的
+    worker 异步完成，返回 jobId 供前端轮询。
     """
     user_id = _require_user(x_user_id)
-    async with SessionLocal() as session:
-        conversation = await ConversationRepository.get(session, user_id, conversation_id)
-        if conversation is None:
-            raise HTTPException(status_code=404, detail="会话不存在")
-        job = await JobRepository.enqueue(
-            session,
-            "archive_conversation",
-            user_id,
-            conversation_id,
-            {},
-        )
-        await session.commit()
-    return {"ok": True, "jobId": job.id}
+    return await _proxy(
+        memory_client.post,
+        f"/internal/conversations/{conversation_id}/archive",
+        payload={"userId": user_id},
+    )
 
 
 @app.get("/agent/conversations/{conversation_id}/archive")
@@ -285,22 +273,14 @@ async def get_archive(
 ) -> dict:
     """GET /agent/conversations/{id}/archive：返回最新一次归档快照的元数据。
 
-    鉴权：X-User-Id；没有归档记录时 404。只返回清单信息，不返回归档文件内容。
+    鉴权：X-User-Id；没有归档记录时上游返回 404。只返回清单信息，不返回归档文件内容。
     """
     user_id = _require_user(x_user_id)
-    async with SessionLocal() as session:
-        row = await session.scalar(
-            select(AgentArchive)
-            .where(
-                AgentArchive.conversation_id == conversation_id,
-                AgentArchive.user_id == user_id,
-            )
-            .order_by(AgentArchive.snapshot_version.desc())
-            .limit(1)
-        )
-    if row is None:
-        raise HTTPException(status_code=404, detail="归档不存在")
-    return _archive_dict(row)
+    return await _proxy(
+        memory_client.get,
+        f"/internal/conversations/{conversation_id}/archive",
+        params={"userId": user_id},
+    )
 
 
 @app.delete("/agent/conversations/{conversation_id}")
@@ -310,27 +290,16 @@ async def delete_conversation(
 ) -> dict:
     """DELETE /agent/conversations/{id}：软删除会话，归档成功后清理正文。
 
-    鉴权：X-User-Id。接口先写 deleted_at 并释放生成锁，让会话立刻从列表消失；
-    随后投递带 `purge_after_archive=true` 的归档任务。worker 只有在归档成功后才删除
-    消息、摘要、会话内任务、抽取审计和会话主记录；归档文件和长期记忆保留。
-
-    空闲归档、手动归档不会带这个标记，因此只归档、不清理数据库。
+    鉴权：X-User-Id。Memory Service 先写 deleted_at 并释放生成锁，让会话立刻从列表消失；
+    随后投递带 `purge_after_archive=true` 的归档任务，worker 归档成功后才删除消息、摘要、
+    会话内任务、抽取审计和会话主记录；归档文件和长期记忆保留。
     """
     user_id = _require_user(x_user_id)
-    try:
-        async with SessionLocal() as session:
-            await ConversationRepository.soft_delete(session, user_id, conversation_id)
-            await JobRepository.enqueue(
-                session,
-                "archive_conversation",
-                user_id,
-                conversation_id,
-                {PURGE_AFTER_ARCHIVE_KEY: True},
-            )
-            await session.commit()
-    except ConversationNotFound as exc:
-        raise HTTPException(status_code=404, detail="会话不存在") from exc
-    return {"ok": True}
+    return await _proxy(
+        memory_client.delete,
+        f"/internal/conversations/{conversation_id}",
+        params={"userId": user_id},
+    )
 
 
 def _sse(event: dict) -> str:
@@ -368,6 +337,9 @@ async def chat_stream(
         raise HTTPException(status_code=409, detail="重复的消息请求") from exc
     except LeaseLost as exc:
         raise HTTPException(status_code=409, detail="会话生成租约已失效，请重试") from exc
+    except httpx.RequestError as exc:
+        logger.warning("Memory Service 不可用：%s", exc)
+        raise HTTPException(status_code=503, detail="Memory Service 不可用") from exc
 
     async def events() -> AsyncIterator[str]:
         """把 chat_events 产生的事件逐个编码为 SSE 帧。"""
@@ -394,7 +366,7 @@ async def chat(
 ) -> dict:
     """POST /agent/chat：非流式对话，内部等待流结束并返回完整回答与工具步骤。
 
-    鉴权同流式接口；并发/幂等冲突返回 409，LLM 或 MCP 不可用返回 503。
+    鉴权同流式接口；并发/幂等/租约失效冲突返回 409，LLM 或 MCP 不可用返回 503。
     """
     token = _require_token(authorization)
     user_id = _require_user(x_user_id)
@@ -408,10 +380,15 @@ async def chat(
         )
     except ConversationNotFound as exc:
         raise HTTPException(status_code=404, detail="会话不存在") from exc
+    except LeaseLost as exc:
+        raise HTTPException(status_code=409, detail="会话生成租约已失效，请重试") from exc
     except (ConversationBusy, DuplicateRequest) as exc:
         raise HTTPException(status_code=409, detail=str(exc) or "请求冲突") from exc
     except AgentError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except httpx.RequestError as exc:
+        logger.warning("Memory Service 不可用：%s", exc)
+        raise HTTPException(status_code=503, detail="Memory Service 不可用") from exc
     except Exception as exc:
         logger.exception("Agent 调用失败")
         raise HTTPException(status_code=500, detail=f"Agent 调用失败：{exc}") from exc
@@ -436,76 +413,3 @@ def _require_user(x_user_id: str | None) -> int:
         return int(x_user_id)
     except ValueError as exc:
         raise HTTPException(status_code=401, detail="用户身份无效") from exc
-
-
-def _conversation_dict(conversation: Any) -> dict:
-    """会话 ORM 对象转前端使用的驼峰字段。"""
-    return {
-        "id": conversation.id,
-        "title": conversation.title,
-        "status": conversation.status,
-        "messageCount": conversation.message_count,
-        "lastMessageAt": _iso(conversation.last_message_at),
-        "createdAt": _iso(conversation.created_at),
-    }
-
-
-def _message_dict(message: Any) -> dict:
-    """消息 ORM 对象转前端结构，工具步骤原样返回。"""
-    return {
-        "id": message.id,
-        "seq": message.seq,
-        "role": message.role,
-        "content": message.content,
-        "status": message.status,
-        "steps": message.steps_json or [],
-        "createdAt": _iso(message.created_at),
-    }
-
-
-def _memory_dict(memory: Any) -> dict:
-    """长期记忆 ORM 对象转前端结构（含召回统计字段）。"""
-    return {
-        "id": memory.id,
-        "type": memory.memory_type,
-        "key": memory.memory_key,
-        "canonicalKey": memory.canonical_key or memory.memory_key,
-        "canonicalSource": memory.canonical_source,
-        "value": memory.value,
-        "confidence": float(memory.confidence),
-        "validFrom": _iso(memory.valid_from),
-        "expiresAt": _iso(memory.expires_at),
-        "lastAccessedAt": _iso(memory.last_accessed_at),
-        "accessCount": memory.access_count or 0,
-        "sourceConversationId": memory.source_conversation_id,
-    }
-
-
-def _archive_dict(row: AgentArchive) -> dict:
-    """归档记录 ORM 对象转前端结构，只暴露清单字段。"""
-    return {
-        "id": row.id,
-        "conversationId": row.conversation_id,
-        "snapshotVersion": row.snapshot_version,
-        "objectKey": row.object_key,
-        "manifestKey": row.manifest_key,
-        "format": row.format,
-        "schemaVersion": row.schema_version,
-        "messageFromSeq": row.message_from_seq,
-        "messageToSeq": row.message_to_seq,
-        "messageCount": row.message_count,
-        "sizeBytes": row.size_bytes,
-        "checksumSha256": row.checksum_sha256,
-        "status": row.status,
-        "archivedAt": _iso(row.archived_at),
-        "expiresAt": _iso(row.expires_at),
-    }
-
-
-def _iso(value: Any) -> str | None:
-    """时间统一输出为 UTC ISO8601（Z 结尾）；库里是 naive 时间时按 UTC 解释。"""
-    if value is None:
-        return None
-    if value.tzinfo is None:
-        value = value.replace(tzinfo=timezone.utc)
-    return value.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
