@@ -68,5 +68,64 @@ class GeneralExpertClient(ServiceClient):
         return response.json()
 
 
+class SafetyExpertClient(ServiceClient):
+    """Safety Expert 客户端；只传 X-User-Id，不携带用户 JWT。"""
+
+    def __init__(self) -> None:
+        super().__init__(settings.safety_service_url, timeout=settings.safety_timeout)
+
+    async def review(
+            self,
+            *,
+            user_id: int,
+            query: str,
+            conversation_brief: str,
+    ) -> dict:
+        """调用 POST /internal/review。"""
+        response = await self.request(
+            "POST",
+            "/internal/review",
+            json={"query": query, "conversationBrief": conversation_brief},
+            headers={"X-User-Id": str(user_id)},
+            timeout=self.timeout,
+        )
+        response.raise_for_status()
+        return response.json()
+
+
+class TrainingExpertClient(ServiceClient):
+    """Training Expert 客户端；不携带用户 JWT。"""
+
+    def __init__(self) -> None:
+        super().__init__(settings.training_service_url, timeout=settings.training_timeout)
+
+    async def plan(
+            self,
+            *,
+            user_id: int,
+            query: str,
+            conversation_brief: str,
+            data_result: dict | None = None,
+            safety_result: dict | None = None,
+    ) -> dict:
+        """调用 POST /internal/plan，Data/Safety 结果通过 body 回填。"""
+        response = await self.request(
+            "POST",
+            "/internal/plan",
+            json={
+                "query": query,
+                "conversationBrief": conversation_brief,
+                "dataResult": data_result,
+                "safetyResult": safety_result,
+            },
+            headers={"X-User-Id": str(user_id)},
+            timeout=self.timeout,
+        )
+        response.raise_for_status()
+        return response.json()
+
+
 data_client = DataExpertClient()
 general_client = GeneralExpertClient()
+safety_client = SafetyExpertClient()
+training_client = TrainingExpertClient()
