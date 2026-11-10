@@ -43,6 +43,8 @@ class Settings(BaseSettings):
     router_timeout: float = 5.0
     data_timeout: float = 10.0
     general_timeout: float = 10.0
+    safety_timeout: float = 8.0
+    training_timeout: float = 20.0
 
     # 多 Agent 拆分：服务间互调用同一内部 token 鉴权，为空时拒绝所有内部调用
     internal_token: str = ""
