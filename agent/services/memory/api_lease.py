@@ -11,6 +11,7 @@ from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException
 
+from app.config import settings
 from app.db import SessionLocal
 from app.memory.repository import ConversationRepository
 from services.common.auth import require_internal_token
@@ -24,8 +25,9 @@ router = APIRouter(prefix="/internal/lease", tags=["lease"])
 async def acquire(body: LeaseRequest, _: None = Depends(require_internal_token)) -> dict:
     """抢占会话生成租约。
 
-    token 由服务端生成，调用方只能拿回显的 token 续租/释放；抢占失败（会话不存在、
-    已软删除或他人持有未过期租约）统一返回 409，避免区分原因泄漏会话是否存在。
+    token 由服务端生成，调用方只能拿回显的 token 续租/释放。抢占失败时先做归属校验，
+    与 prepare 口径一致：会话不存在/已软删除/不属于该用户返回 404，只有被他人持有
+    未过期租约才返回 409。响应同时回显请求 TTL 与服务端实际生效的 TTL。
     """
     async with SessionLocal() as session:
         token = uuid4().hex
@@ -33,8 +35,17 @@ async def acquire(body: LeaseRequest, _: None = Depends(require_internal_token))
             session, body.userId, body.conversationId, token,
         )
         if not ok:
+            conversation = await ConversationRepository.get(
+                session, body.userId, body.conversationId,
+            )
+            if conversation is None:
+                raise HTTPException(status_code=404, detail="会话不存在")
             raise HTTPException(status_code=409, detail="该会话正在生成")
-        return {"token": token, "ttlSeconds": body.ttlSeconds}
+        return {
+            "token": token,
+            "ttlSeconds": settings.generation_lease_seconds,
+            "requestedTtlSeconds": body.ttlSeconds,
+        }
 
 
 @router.post("/renew")

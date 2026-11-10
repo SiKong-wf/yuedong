@@ -33,6 +33,10 @@ async def context(body: ContextRequest, _: None = Depends(require_internal_token
         if conversation is None:
             raise HTTPException(status_code=404, detail="会话不存在")
         history = await build_context(
-            session, body.userId, body.conversationId, body.query,
+            session,
+            body.userId,
+            body.conversationId,
+            body.query,
+            recent_limit=body.recentLimit,
         )
         return {"history": history}
