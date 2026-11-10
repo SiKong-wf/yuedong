@@ -1,0 +1,52 @@
+"""服务间 HTTP 客户端：统一携带内部 token 与请求追踪 id。
+
+在架构中的角色：Coordinator 与各专家服务互调时的薄封装，避免每个调用点重复拼接
+`X-Internal-Token` / `X-Request-Id` 头，也便于后续集中做超时与重试。
+
+被谁调用：Coordinator 及各服务的 route / worker。
+依赖：config.settings.internal_token、httpx。
+"""
+
+import uuid
+from typing import Any
+
+import httpx
+
+from app.config import settings
+
+
+def request_id(value: str | None = None) -> str:
+    """沿用上游传入的请求 id，缺失时生成新的 32 位十六进制 id。"""
+    return value or uuid.uuid4().hex
+
+
+class ServiceClient:
+    """面向单个服务 base_url 的异步 HTTP 客户端（每次请求新建短连接）。"""
+
+    def __init__(self, base_url: str, timeout: float = 30.0) -> None:
+        self.base_url = base_url.rstrip("/")
+        self.timeout = timeout
+
+    def headers(self, request_id_value: str | None = None) -> dict[str, str]:
+        """构造内部调用公共头，调用方可用 headers 参数覆盖。"""
+        return {
+            "X-Internal-Token": settings.internal_token,
+            "X-Request-Id": request_id(request_id_value),
+        }
+
+    async def request(
+            self,
+            method: str,
+            path: str,
+            *,
+            json: Any | None = None,
+            params: dict[str, Any] | None = None,
+            headers: dict[str, str] | None = None,
+            request_id_value: str | None = None,
+    ) -> httpx.Response:
+        """发起一次内部调用，返回原始 Response 由调用方决定状态码处理。"""
+        merged = self.headers(request_id_value)
+        if headers:
+            merged.update(headers)
+        async with httpx.AsyncClient(base_url=self.base_url, timeout=self.timeout) as client:
+            return await client.request(method, path, json=json, params=params, headers=merged)

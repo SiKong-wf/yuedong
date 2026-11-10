@@ -40,6 +40,16 @@ class Settings(BaseSettings):
     agent_max_steps: int = 5
     request_timeout: float = 30.0
 
+    # 多 Agent 拆分：服务间互调用同一内部 token 鉴权，为空时拒绝所有内部调用
+    internal_token: str = ""
+    memory_service_url: str = "http://127.0.0.1:8092"
+    data_service_url: str = "http://127.0.0.1:8093"
+    safety_service_url: str = "http://127.0.0.1:8094"
+    training_service_url: str = "http://127.0.0.1:8095"
+    general_service_url: str = "http://127.0.0.1:8096"
+    # 当前进程身份，用于日志与请求来源追踪
+    service_name: str = "coordinator"
+
     postgres_host: str = "127.0.0.1"
     postgres_port: int = 5432
     postgres_user: str = "yuedong"
