@@ -31,8 +31,8 @@ class LeaseRenewRequest(LeaseRequest):
 class ContextRequest(BaseModel):
     """上下文查询入参。
 
-    query 用于长期记忆召回（为空时仍返回摘要与最近消息）；recentLimit 为后续按需
-    覆盖最近消息条数保留的字段，本次由 build_context 的配置决定。
+    query 用于长期记忆召回（为空时仍返回摘要与最近消息）；recentLimit 作为最近消息
+    条数上限传给 build_context（由 build_context 裁剪到 1..50），不再是保留字段。
     """
 
     userId: int

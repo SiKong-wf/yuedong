@@ -12,6 +12,7 @@ import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import delete
 
+import app.memory.context as context_module
 from app.config import settings
 from app.db import SessionLocal
 from app.memory.models import Conversation, Message
@@ -61,7 +62,8 @@ def cleanup_test_users(memory_client):
 def test_lease_acquire_renew_release(memory_client):
     """第二次抢占返回 409；回显服务端生效 TTL 与请求 TTL；持有 token 可续租、可释放。"""
     conversation_id = _create_conversation(memory_client)
-    payload = {"userId": USER_ID, "conversationId": conversation_id, "ttlSeconds": 90}
+    # 故意用小于生效 TTL 的 30，保证“回显请求值”与“返回生效值”可区分
+    payload = {"userId": USER_ID, "conversationId": conversation_id, "ttlSeconds": 30}
 
     acquired = memory_client.post("/internal/lease/acquire", json=payload)
     assert acquired.status_code == 200
@@ -70,7 +72,7 @@ def test_lease_acquire_renew_release(memory_client):
     assert token
     # 服务端实际按 generation_lease_seconds 判定僵尸，响应必须回显生效值
     assert body["ttlSeconds"] == settings.generation_lease_seconds
-    assert body["requestedTtlSeconds"] == 90
+    assert body["requestedTtlSeconds"] == 30
 
     busy = memory_client.post("/internal/lease/acquire", json=payload)
     assert busy.status_code == 409
@@ -108,8 +110,8 @@ def test_lease_renew_with_wrong_token_returns_409(memory_client):
     assert renewed.status_code == 409
 
 
-def test_lease_release_is_idempotent_and_reacquirable(memory_client):
-    """释放后可以重新抢占；重复释放仍然幂等返回 200。"""
+def test_lease_release_then_reacquire(memory_client):
+    """释放后可以重新抢占；新拿到的 token 可以再次释放。"""
     conversation_id = _create_conversation(memory_client)
     payload = {"userId": USER_ID, "conversationId": conversation_id, "ttlSeconds": 90}
 
@@ -132,6 +134,44 @@ def test_lease_release_is_idempotent_and_reacquirable(memory_client):
         json={"userId": USER_ID, "conversationId": conversation_id, "token": second_token},
     )
     assert released_again.status_code == 200
+
+
+def test_lease_release_is_idempotent_and_ignores_stale_token(memory_client):
+    """旧 token 被接管后既不能续租也不能清掉新锁；重复释放同一 token 仍幂等返回 200。"""
+    conversation_id = _create_conversation(memory_client)
+
+    def acquire() -> str:
+        response = memory_client.post(
+            "/internal/lease/acquire",
+            json={"userId": USER_ID, "conversationId": conversation_id, "ttlSeconds": 30},
+        )
+        assert response.status_code == 200
+        return response.json()["token"]
+
+    def renew(token: str):
+        return memory_client.post(
+            "/internal/lease/renew",
+            json={"userId": USER_ID, "conversationId": conversation_id, "token": token},
+        )
+
+    def release(token: str):
+        return memory_client.post(
+            "/internal/lease/release",
+            json={"userId": USER_ID, "conversationId": conversation_id, "token": token},
+        )
+
+    token_a = acquire()
+    assert release(token_a).status_code == 200
+
+    token_b = acquire()
+    # A 已被 B 接管：旧 token 续租 409，释放虽返回 200 但不会清掉 B 的锁
+    assert renew(token_a).status_code == 409
+    assert release(token_a).status_code == 200
+    assert renew(token_b).status_code == 200
+
+    # 同一 token 重复释放（含租约已 idle 后）仍然幂等返回 200
+    assert release(token_b).status_code == 200
+    assert release(token_b).status_code == 200
 
 
 def test_lease_acquire_missing_conversation_returns_404(memory_client):
@@ -201,3 +241,29 @@ def test_context_cross_user_returns_404(memory_client):
         json={"userId": OTHER_USER_ID, "conversationId": conversation_id, "query": "任意"},
     )
     assert response.status_code == 404
+
+
+async def _memory_block_async(user_id: int, query: str) -> str | None:
+    """在 TestClient 的事件循环里直接调用 _memory_block，复用同一连接池。"""
+    async with SessionLocal() as session:
+        return await context_module._memory_block(session, user_id, query)
+
+
+def test_context_blank_query_skips_embedding_and_search(memory_client, monkeypatch):
+    """空白 query 没有召回语义：直接返回 None，不触发 embedding 与向量检索。"""
+    calls: list[str] = []
+
+    def fail_embed(*args, **kwargs):
+        calls.append("embed")
+        raise AssertionError("空白查询不应调用 embed_query")
+
+    async def fail_search(*args, **kwargs):
+        calls.append("search")
+        raise AssertionError("空白查询不应调用 MemoryRepository.search")
+
+    monkeypatch.setattr(context_module._embedder, "embed_query", fail_embed)
+    monkeypatch.setattr(context_module.MemoryRepository, "search", fail_search)
+
+    result = memory_client.portal.call(_memory_block_async, USER_ID, "   ")
+    assert result is None
+    assert calls == []
