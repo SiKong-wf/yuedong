@@ -3,7 +3,7 @@
 用法：
   python scripts/phase4_smoke.py
   COORDINATOR_URL=http://127.0.0.1:8090 COMPOSE_ENV=.env.compose \
-      python scripts/phase4_smoke.py
+      COMPOSE_PROJECT=yuedong-agent-p4 python scripts/phase4_smoke.py
 
 不调用 LLM、不创建真实消息。
 """
@@ -18,6 +18,8 @@ import httpx
 
 BASE = os.getenv("COORDINATOR_URL", "http://127.0.0.1:8090")
 COMPOSE_ENV = os.getenv("COMPOSE_ENV", ".env.compose")
+# 用 -p 启动时（例如验证端口冲突用了自定义 project）smoke 也要带同一个 project
+COMPOSE_PROJECT = os.getenv("COMPOSE_PROJECT", "")
 # scripts/ 的上一级就是仓库根目录，docker compose 必须在根目录执行才能读到 compose.yaml
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 failures: list[str] = []
@@ -31,13 +33,19 @@ def _check(name: str, response: httpx.Response) -> None:
 
 
 def _compose(*args: str) -> subprocess.CompletedProcess:
-    """在仓库根目录执行 docker compose，统一带上 --env-file。"""
+    """在仓库根目录执行 docker compose，统一带上 --env-file 与可选 project。"""
+    command = ["docker", "compose", "--env-file", COMPOSE_ENV]
+    if COMPOSE_PROJECT:
+        command.extend(["-p", COMPOSE_PROJECT])
+    command.extend(args)
     return subprocess.run(
-        ["docker", "compose", "--env-file", COMPOSE_ENV, *args],
+        command,
         cwd=ROOT,
         check=False,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
     )
 
 

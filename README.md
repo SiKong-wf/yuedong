@@ -437,11 +437,17 @@ Memory(8092)、MCP(8091)、Data(8093)、Safety(8094)、Training(8095)、General(
 python scripts/phase4_smoke.py
 # 端口改过时：
 # COORDINATOR_URL=http://127.0.0.1:18090 COMPOSE_ENV=.env.compose python scripts/phase4_smoke.py
+# 使用了自定义 project 名（docker compose -p xxx）时，再带 COMPOSE_PROJECT=xxx
 ```
 
 脚本检查 Coordinator `/agent/health`、`/ready`、`X-Request-Id` 回显，用
 `docker compose ps --format json` 判断九个服务是否 running/healthy，最后 `docker compose restart coordinator`
 并等待 60 秒内重新 ready；任何一项不过输出 FAIL 并返回 1。
+
+本次已在 `yuedong-agent-p4` project 上实测：九个容器全部 healthy，Memory 重启后
+Coordinator `/ready` 自动恢复；RabbitMQ 主队列与 DLQ 均为 0 条。测试使用
+`POSTGRES_HOST_PORT=55432`、`RABBITMQ_PORT=55672`、`COORDINATOR_HOST_PORT=18090`，
+避免与本机已有中间件冲突。
 
 ### 停止
 
