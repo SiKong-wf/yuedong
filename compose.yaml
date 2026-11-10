@@ -1,4 +1,4 @@
-name: yuedong-agent
+name: ${COMPOSE_PROJECT_NAME:-yuedong-agent}
 
 x-common-env: &common-env
   INTERNAL_TOKEN: ${INTERNAL_TOKEN:-dev-internal-token}
@@ -86,6 +86,7 @@ services:
         condition: service_healthy
       rabbitmq:
         condition: service_healthy
+        required: false
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8092/ready', timeout=3)"]
       interval: 10s

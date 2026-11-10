@@ -6,12 +6,13 @@ FROM python:3.11-slim
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
+    UV_NO_CACHE=1 \
     PATH="/app/.venv/bin:$PATH"
 
 WORKDIR /app
 
 # uv 只用于按 uv.lock 安装依赖；运行期不需要 uv 命令
-COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /bin/
+COPY --from=ghcr.io/astral-sh/uv:0.13.4 /uv /uvx /bin/
 
 # 先复制依赖清单，最大化利用 Docker layer cache
 COPY pyproject.toml uv.lock ./
