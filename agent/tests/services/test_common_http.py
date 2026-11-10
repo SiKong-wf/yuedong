@@ -5,6 +5,7 @@ import pytest
 
 from app.config import settings
 from services.common.http import ServiceClient
+from services.common.request_context import reset_request_id, set_request_id
 
 
 @pytest.fixture(autouse=True)
@@ -37,6 +38,17 @@ def test_headers_generates_32_char_hex_request_id():
     generated = client.headers()["X-Request-Id"]
     assert len(generated) == 32
     assert all(char in "0123456789abcdef" for char in generated)
+
+
+def test_headers_reuses_context_request_id():
+    """未显式传入时沿用请求上下文里的 id，显式传入值优先于上下文。"""
+    token = set_request_id("ctx-rid")
+    try:
+        client = ServiceClient("http://memory")
+        assert client.headers()["X-Request-Id"] == "ctx-rid"
+        assert client.headers("explicit-rid")["X-Request-Id"] == "explicit-rid"
+    finally:
+        reset_request_id(token)
 
 
 async def test_request_injects_internal_headers_and_keeps_extra_headers():

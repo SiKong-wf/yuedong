@@ -10,6 +10,11 @@ rem Agent 使用 PostgreSQL + pgvector，容器需提前创建
 docker start yuedong-postgres >nul 2>&1
 timeout /t 4 /nobreak >nul
 
+rem Agent 的 outbox 事件链路需要 RabbitMQ；容器未创建时先按 README 创建，容器不存在则本行静默失败
+rem（已用 D:\DevTools\middleware 自带的 RabbitMQ 时可直接复用同一地址 5672，无需另起容器）
+docker start yuedong-rabbitmq >nul 2>&1
+timeout /t 4 /nobreak >nul
+
 REM 先起用户服务：其他服务启动时会通过 Feign 调用它
 start "yuedong-user" java -jar %BASE%\yuedong-user\target\yuedong-user-1.0.0.jar
 timeout /t 6 /nobreak >nul
@@ -25,8 +30,9 @@ timeout /t 6 /nobreak >nul
 REM 网关最后启动：此时四个下游均已注册到 Nacos，避免首次路由 503
 start "yuedong-gateway" java -jar %BASE%\yuedong-gateway\target\yuedong-gateway-1.0.0.jar
 timeout /t 8 /nobreak >nul
-REM Memory Service（8092）：唯一访问 yuedong_agent 库，先迁移再启动，Coordinator 依赖它
-start "yuedong-memory" cmd /c "cd /d %BASE%\agent && if not exist .env copy .env.example .env && .venv\Scripts\python.exe -m alembic upgrade head && .venv\Scripts\python.exe -m uvicorn services.memory.main:app --host 127.0.0.1 --port 8092"
+REM Memory Service（8092）：唯一访问 yuedong_agent 库，先迁移再启动，Coordinator 依赖它；
+REM RABBITMQ_ENABLED=true 让 complete 改写 outbox，由 publisher/consumer 异步消费
+start "yuedong-memory" cmd /c "cd /d %BASE%\agent && if not exist .env copy .env.example .env && set RABBITMQ_ENABLED=true&& .venv\Scripts\python.exe -m alembic upgrade head && .venv\Scripts\python.exe -m uvicorn services.memory.main:app --host 127.0.0.1 --port 8092"
 timeout /t 4 /nobreak >nul
 REM MCP 工具服务（8091）：知识库与业务工具
 start "yuedong-mcp" cmd /c "cd /d %BASE%\agent && .venv\Scripts\python.exe -m app.mcp_server"

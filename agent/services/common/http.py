@@ -4,24 +4,20 @@
 `X-Internal-Token` / `X-Request-Id` 头，也便于后续集中做超时与重试。
 
 被谁调用：Coordinator 及各服务的 route / worker。
-依赖：config.settings.internal_token、httpx。
+依赖：config.settings.internal_token、request_context.request_id、httpx。
 """
 
-import uuid
 from typing import Any
 
 import httpx
 
 from app.config import settings
 
+from .request_context import request_id
+
 # 保留头：由本客户端独占写入，调用方同名的 headers（含大小写变体）一律丢弃，
 # 防止外部参数伪造内部身份或改写追踪 id。
 RESERVED_HEADERS = {"x-internal-token", "x-request-id"}
-
-
-def request_id(value: str | None = None) -> str:
-    """沿用上游传入的请求 id，缺失时生成新的 32 位十六进制 id。"""
-    return value or uuid.uuid4().hex
 
 
 class ServiceClient:

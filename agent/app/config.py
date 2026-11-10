@@ -59,6 +59,8 @@ class Settings(BaseSettings):
     memory_worker_enabled: bool = True
     # 启动时后台预热知识库向量；关闭后检索依赖已有 knowledge_chunk 数据
     knowledge_ingest_on_startup: bool = True
+    # outbox publisher 单条事件最大尝试次数，达到后标记 failed 不再重试
+    outbox_max_attempts: int = 3
 
     postgres_host: str = "127.0.0.1"
     postgres_port: int = 5432
@@ -96,6 +98,15 @@ class Settings(BaseSettings):
     memory_min_confidence_floor: float = 0.30
     memory_maintenance_interval_seconds: int = 3600
     memory_consolidate_interval_seconds: int = 21600
+
+    # RabbitMQ / outbox：本地开发可关闭，启用后 complete 写 outbox 而不是 agent_job
+    rabbitmq_enabled: bool = False
+    rabbitmq_url: str = "amqp://guest:guest@127.0.0.1:5672/"
+    rabbitmq_exchange: str = "agent.events"
+    rabbitmq_queue: str = "agent.events.memory"
+    rabbitmq_dlq: str = "agent.events.dlq"
+    outbox_poll_seconds: float = 2.0
+    outbox_batch_size: int = 20
 
     archive_backend: str = "local"
     archive_dir: str = "data/archive"

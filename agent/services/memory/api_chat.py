@@ -3,12 +3,13 @@
 在架构中的角色：多 Agent 拆分后，会话、消息与任务队列都归 Memory Service 独占，Coordinator
 只负责调用 LLM 与工具，不再直接写 conversation/message/agent_job 表。一次对话的三步是：
 prepare（找/建会话、幂等检查、抢租约、构建上下文、落库用户消息）→ Coordinator 生成回答 →
-complete（落库助手消息、投递记忆抽取与摘要任务）→ release（释放生成租约）。
+complete（落库助手消息、投递记忆抽取与摘要任务；启用 RabbitMQ 时改写 outbox 事件）→
+release（释放生成租约）。
 
 被谁调用：Coordinator 的 app/memory_service_client.py。
 依赖：app.db.SessionLocal、app.memory.context.build_context、
 app.memory.repository（ConversationRepository/MessageRepository/LeaseLost）、
-app.memory.job_repository.JobRepository。
+app.memory.job_repository.JobRepository、app.memory.outbox_repository.OutboxRepository。
 
 409 统一返回结构化 detail：{"code": ..., "message": ...}，code 取 DUPLICATE_MESSAGE
 （重复提交）、LEASE_BUSY（他人正在生成）、LEASE_LOST（租约已失效），调用方据此分流处理。
@@ -26,6 +27,7 @@ from app.db import SessionLocal
 from app.memory.context import build_context
 from app.memory.job_repository import JobRepository
 from app.memory.models import Conversation, Message
+from app.memory.outbox_repository import OutboxRepository
 from app.memory.repository import (
     ConversationRepository,
     LeaseLost,
@@ -191,11 +193,29 @@ async def _enqueue_post_chat(
         conversation: Conversation,
         assistant: Message,
 ) -> None:
-    """投递后置任务：每条助手消息做记忆抽取，助手消息序号每满 N 条再压缩一次摘要。
+    """投递后置处理：启用 RabbitMQ 时写 outbox，否则保持 agent_job 兼容路径。
 
-    append 以 commit=False 调用，只 flush 不 commit，因此这里的入队与助手消息处于同一个
-    事务，由 complete 统一提交：任一步失败整体回滚，重试不会留下孤立消息或半套任务。
+    append 以 commit=False 调用，只 flush 不 commit，因此这里的入队/写事件与助手消息处于
+    同一事务，由 complete 统一提交：任一步失败整体回滚，重试不会留下孤立消息或半套任务。
+    outbox 路径把“记忆抽取 + 摘要”整体委托给事件消费者，complete 不再直接投递 agent_job。
     """
+    # 按助手消息序号取模定期摘要；下限 2 防止配置为 0/1 时每轮都触发或除零
+    every = max(2, settings.summary_every_messages)
+    should_summarize = assistant.seq >= every and assistant.seq % every == 0
+
+    if settings.rabbitmq_enabled:
+        await OutboxRepository.enqueue(
+            session,
+            "conversation.completed",
+            conversation.id,
+            {
+                "userId": conversation.user_id,
+                "assistantMessageId": assistant.id,
+                "shouldSummarize": should_summarize,
+            },
+        )
+        return
+
     await JobRepository.enqueue(
         session,
         "memory_extract",
@@ -203,9 +223,7 @@ async def _enqueue_post_chat(
         conversation.id,
         {"assistant_message_id": assistant.id},
     )
-    # 按助手消息序号取模定期摘要；下限 2 防止配置为 0/1 时每轮都触发或除零
-    every = max(2, settings.summary_every_messages)
-    if assistant.seq >= every and assistant.seq % every == 0:
+    if should_summarize:
         await JobRepository.enqueue(
             session,
             "summary",

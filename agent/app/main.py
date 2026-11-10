@@ -23,6 +23,8 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
+from services.common.observability import install_observability
+
 from .agent import AgentError
 from .chat_errors import (
     ConversationBusy,
@@ -50,6 +52,19 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+async def _deps_ready() -> None:
+    """Coordinator 就绪探针：Memory Service 的内部健康检查通过才算就绪。
+
+    用 2 秒短超时，避免依赖方卡住时 /ready 被全局超时拖住；失败时抛出异常，
+    由 /ready 返回 5xx，与只表示进程存活的 /health 区分开。
+    """
+    await memory_client.get("/internal/health", timeout=2.0)
+
+
+# 统一挂载 /health、/ready、/internal/metrics 与请求追踪、请求计数中间件
+install_observability(app, "coordinator", _deps_ready)
 
 
 class ChatRequest(BaseModel):
