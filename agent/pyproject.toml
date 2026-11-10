@@ -27,6 +27,7 @@ dependencies = [
     "pgvector>=0.5.1",
     # 归档：S3 兼容对象存储（ARCHIVE_BACKEND=s3 时才加载）
     "boto3>=1.43.124",
+    "aio-pika>=9.5",
 ]
 
 [tool.uv]
