@@ -18,6 +18,7 @@ from app.chat_errors import (
     LeaseLost,
 )
 from app.routing import RouteDecision
+from app.safety_guard import conservative_safety
 
 
 def _status_error(status_code: int, detail) -> httpx.HTTPStatusError:
@@ -173,7 +174,7 @@ async def test_chat_events_completes_and_releases(
         yield {"event": "done", "data": {"answer": "你好", "steps": [{"tool": "x"}]}}
 
     monkeypatch.setattr(chat_service, "stream_agent", fake_stream_agent)
-    monkeypatch.setattr(chat_service, "route_query", lambda message: _route("safety"))
+    monkeypatch.setattr(chat_service, "route_query", lambda message: _route("legacy"))
 
     events = [event async for event in chat_service.chat_events(_prepared(), "tok")]
 
@@ -183,7 +184,7 @@ async def test_chat_events_completes_and_releases(
     assert events[0]["data"]["conversation_id"] == "c1"
     assert events[0]["data"]["title"] == "test"
     assert events[0]["data"]["user_message_id"] == 1
-    assert events[1]["data"]["route"] == "safety"
+    assert events[1]["data"]["route"] == "legacy"
 
     done = events[-1]["data"]
     assert done["assistant_message_id"] == 2
@@ -231,7 +232,7 @@ async def test_chat_events_releases_on_error(
         raise RuntimeError("agent boom")
 
     monkeypatch.setattr(chat_service, "stream_agent", fake_stream_agent)
-    monkeypatch.setattr(chat_service, "route_query", lambda message: _route("safety"))
+    monkeypatch.setattr(chat_service, "route_query", lambda message: _route("legacy"))
 
     events = [event async for event in chat_service.chat_events(_prepared(), "tok")]
 
@@ -264,7 +265,7 @@ async def test_chat_events_releases_on_cancel(
         yield {"event": "done", "data": {}}
 
     monkeypatch.setattr(chat_service, "stream_agent", fake_stream_agent)
-    monkeypatch.setattr(chat_service, "route_query", lambda message: _route("safety"))
+    monkeypatch.setattr(chat_service, "route_query", lambda message: _route("legacy"))
 
     async def consume() -> None:
         async for _ in chat_service.chat_events(_prepared(), "tok"):
@@ -324,7 +325,7 @@ async def test_run_chat_maps_lease_lost_event_to_exception(
 
     monkeypatch.setattr(chat_service, "prepare_chat", fake_prepare)
     monkeypatch.setattr(chat_service, "stream_agent", fake_stream_agent)
-    monkeypatch.setattr(chat_service, "route_query", lambda message: _route("safety"))
+    monkeypatch.setattr(chat_service, "route_query", lambda message: _route("legacy"))
 
     with pytest.raises(LeaseLost):
         await chat_service.run_chat(7, "hi", "tok")
@@ -369,6 +370,49 @@ class FakeGeneralClient:
         if isinstance(item, Exception):
             raise item
         return item
+
+
+class FakeSafetyClient:
+    """记录调用并可预置 SafetyResult 的替身。"""
+
+    def __init__(self) -> None:
+        self.calls: list[dict] = []
+        self.result = {
+            "allowed": True,
+            "riskLevel": "medium",
+            "constraints": ["避免跑步"],
+            "blockedReasons": [],
+            "safeAlternatives": ["游泳"],
+            "sources": [],
+        }
+        self.error: Exception | None = None
+
+    async def review(self, **payload):
+        self.calls.append(payload)
+        if self.error is not None:
+            raise self.error
+        return self.result
+
+
+class FakeTrainingClient:
+    """记录调用并可预置 TrainingResult 的替身。"""
+
+    def __init__(self) -> None:
+        self.calls: list[dict] = []
+        self.result = {
+            "plan": "周一游泳 30 分钟，周三骑行 40 分钟。",
+            "rationale": "低冲击，符合膝盖限制。",
+            "sources": ["memory:constraint.knee"],
+            "respectsConstraints": True,
+            "latencyMs": 20,
+        }
+        self.error: Exception | None = None
+
+    async def plan(self, **payload):
+        self.calls.append(payload)
+        if self.error is not None:
+            raise self.error
+        return self.result
 
 
 async def _route(route: str) -> RouteDecision:
@@ -475,52 +519,6 @@ async def test_general_route_stops_after_one_supplement(
     assert events[-1]["data"]["answer"] == "还是没有数据，但先给你一般建议。"
 
 
-async def test_general_needs_safety_falls_back_to_legacy(
-        fake_client: FakeMemoryClient,
-        monkeypatch,
-) -> None:
-    """Phase 1 没有 Safety 服务：needsSafety 时交给单 Agent 保守处理。"""
-    fake_general = FakeGeneralClient([
-        {"answer": "需要安全评估", "needsData": False, "needsSafety": True},
-    ])
-    monkeypatch.setattr(chat_service, "route_query", lambda message: _route("general"))
-    monkeypatch.setattr(chat_service, "general_client", fake_general)
-
-    async def fake_stream_agent(message, token, history=None, **kwargs):
-        yield {"event": "start", "data": {}}
-        yield {"event": "done", "data": {"answer": "安全兜底回答", "steps": []}}
-
-    monkeypatch.setattr(chat_service, "stream_agent", fake_stream_agent)
-
-    events = [event async for event in chat_service.chat_events(_prepared(), "tok")]
-
-    assert events[-1]["data"]["answer"] == "安全兜底回答"
-
-
-async def test_safety_and_training_routes_use_legacy_agent(
-        fake_client: FakeMemoryClient,
-        monkeypatch,
-) -> None:
-    """Phase 1 的 safety/training 都回退单 Agent，不调用 Data/General。"""
-    fake_data = FakeDataClient()
-    fake_general = FakeGeneralClient([])
-    monkeypatch.setattr(chat_service, "route_query", lambda message: _route("training"))
-    monkeypatch.setattr(chat_service, "data_client", fake_data)
-    monkeypatch.setattr(chat_service, "general_client", fake_general)
-
-    async def fake_stream_agent(message, token, history=None, **kwargs):
-        yield {"event": "start", "data": {}}
-        yield {"event": "done", "data": {"answer": "legacy training", "steps": []}}
-
-    monkeypatch.setattr(chat_service, "stream_agent", fake_stream_agent)
-
-    events = [event async for event in chat_service.chat_events(_prepared(), "tok")]
-
-    assert events[-1]["data"]["answer"] == "legacy training"
-    assert fake_data.calls == []
-    assert fake_general.calls == []
-
-
 async def test_data_unavailable_returns_partial_without_legacy(
         fake_client: FakeMemoryClient,
         monkeypatch,
@@ -573,3 +571,184 @@ async def test_general_transport_error_falls_back_to_legacy(
     assert any(item["agent"] == "general" and item["status"] == "failed"
                for item in done["expert_statuses"])
     assert any(item["agent"] == "legacy" for item in done["expert_statuses"])
+
+
+async def test_safety_route_calls_safety_and_returns_answer(
+        fake_client: FakeMemoryClient,
+        monkeypatch,
+) -> None:
+    """safety 路由：只调用 Safety，返回安全文案并落库。"""
+    fake_safety = FakeSafetyClient()
+    fake_data = FakeDataClient()
+    fake_training = FakeTrainingClient()
+    monkeypatch.setattr(chat_service, "route_query", lambda message: _route("safety"))
+    monkeypatch.setattr(chat_service, "safety_client", fake_safety)
+    monkeypatch.setattr(chat_service, "data_client", fake_data)
+    monkeypatch.setattr(chat_service, "training_client", fake_training)
+
+    events = [event async for event in chat_service.chat_events(_prepared(), "tok")]
+
+    done = events[-1]["data"]
+    assert "可以进行" in done["answer"]
+    assert "避免跑步" in done["answer"]
+    assert len(fake_safety.calls) == 1
+    assert fake_data.calls == []
+    assert fake_training.calls == []
+
+
+async def test_safety_veto_skips_training(
+        fake_client: FakeMemoryClient,
+        monkeypatch,
+) -> None:
+    """Safety allowed=false 时一票否决，不再调用 Training。"""
+    fake_safety = FakeSafetyClient()
+    fake_safety.result = {
+        "allowed": False,
+        "riskLevel": "high",
+        "constraints": ["避免跑步"],
+        "blockedReasons": ["膝关节急性疼痛"],
+        "safeAlternatives": ["游泳"],
+        "sources": [],
+    }
+    fake_data = FakeDataClient()
+    fake_training = FakeTrainingClient()
+    monkeypatch.setattr(chat_service, "route_query", lambda message: _route("training"))
+    monkeypatch.setattr(chat_service, "data_client", fake_data)
+    monkeypatch.setattr(chat_service, "safety_client", fake_safety)
+    monkeypatch.setattr(chat_service, "training_client", fake_training)
+
+    events = [event async for event in chat_service.chat_events(_prepared(), "tok")]
+
+    done = events[-1]["data"]
+    assert "暂不建议" in done["answer"]
+    assert "膝关节急性疼痛" in done["answer"]
+    assert fake_training.calls == []
+    assert any(item["agent"] == "safety" and item["status"] == "ok"
+               for item in done["expert_statuses"])
+
+
+async def test_training_route_calls_data_safety_then_training(
+        fake_client: FakeMemoryClient,
+        monkeypatch,
+) -> None:
+    """training 路由：Data + Safety 后调用 Training，并把两边结果传过去。"""
+    fake_data = FakeDataClient()
+    fake_safety = FakeSafetyClient()
+    fake_training = FakeTrainingClient()
+    monkeypatch.setattr(chat_service, "route_query", lambda message: _route("training"))
+    monkeypatch.setattr(chat_service, "data_client", fake_data)
+    monkeypatch.setattr(chat_service, "safety_client", fake_safety)
+    monkeypatch.setattr(chat_service, "training_client", fake_training)
+
+    events = [event async for event in chat_service.chat_events(_prepared(), "tok")]
+
+    done = events[-1]["data"]
+    assert "周一游泳" in done["answer"]
+    assert len(fake_data.calls) == 1
+    assert len(fake_safety.calls) == 1
+    assert len(fake_training.calls) == 1
+    assert fake_training.calls[0]["data_result"] == fake_data.result
+    assert fake_training.calls[0]["safety_result"] == fake_safety.result
+    assert any(item["agent"] == "training" for item in done["expert_statuses"])
+
+
+async def test_training_plan_violation_is_discarded(
+        fake_client: FakeMemoryClient,
+        monkeypatch,
+) -> None:
+    """Training 声称合规但包含禁用动作时，Coordinator 最终检查必须丢弃计划。"""
+    fake_data = FakeDataClient()
+    fake_safety = FakeSafetyClient()
+    fake_training = FakeTrainingClient()
+    fake_training.result = {
+        "plan": "周一跑步 5 公里。",
+        "rationale": "提升心肺",
+        "sources": [],
+        "respectsConstraints": True,
+        "latencyMs": 20,
+    }
+    monkeypatch.setattr(chat_service, "route_query", lambda message: _route("training"))
+    monkeypatch.setattr(chat_service, "data_client", fake_data)
+    monkeypatch.setattr(chat_service, "safety_client", fake_safety)
+    monkeypatch.setattr(chat_service, "training_client", fake_training)
+
+    events = [event async for event in chat_service.chat_events(_prepared(), "tok")]
+
+    done = events[-1]["data"]
+    assert "周一跑步 5 公里" not in done["answer"]
+    assert "暂不建议" not in done["answer"]
+    assert "避免跑步" in done["answer"]
+    assert any(item["agent"] == "training" and item["status"] == "failed"
+               for item in done["expert_statuses"])
+
+
+async def test_safety_transport_error_is_conservative(
+        fake_client: FakeMemoryClient,
+        monkeypatch,
+) -> None:
+    """Safety 服务不可用时返回保守拒答，而不是回退普通单 Agent。"""
+    fake_safety = FakeSafetyClient()
+    fake_safety.error = httpx.ConnectError("safety down")
+    monkeypatch.setattr(chat_service, "route_query", lambda message: _route("safety"))
+    monkeypatch.setattr(chat_service, "safety_client", fake_safety)
+
+    events = [event async for event in chat_service.chat_events(_prepared(), "tok")]
+
+    done = events[-1]["data"]
+    assert "暂不建议" in done["answer"]
+    assert "安全评估服务不可用" in done["answer"]
+    # 兜底结果本身默认不允许，文案与 safety_guard 保持一致
+    assert conservative_safety()["allowed"] is False
+    assert any(item["agent"] == "safety" and item["status"] == "failed"
+               for item in done["expert_statuses"])
+
+
+async def test_general_needs_safety_calls_safety_then_general(
+        fake_client: FakeMemoryClient,
+        monkeypatch,
+) -> None:
+    """General 判定 needsSafety 时补调 Safety，再带结果回答。"""
+    fake_general = FakeGeneralClient([
+        {"answer": "需要安全评估", "needsData": False, "needsSafety": True},
+        {"answer": "可以做游泳和骑行，避免跑步。", "needsData": False, "needsSafety": False},
+    ])
+    fake_safety = FakeSafetyClient()
+    monkeypatch.setattr(chat_service, "route_query", lambda message: _route("general"))
+    monkeypatch.setattr(chat_service, "general_client", fake_general)
+    monkeypatch.setattr(chat_service, "safety_client", fake_safety)
+
+    events = [event async for event in chat_service.chat_events(_prepared(), "tok")]
+
+    done = events[-1]["data"]
+    assert done["answer"] == "可以做游泳和骑行，避免跑步。"
+    assert len(fake_general.calls) == 2
+    assert fake_general.calls[1]["safety_result"] == fake_safety.result
+    assert len(fake_safety.calls) == 1
+
+
+async def test_general_needs_safety_veto_returns_safety_answer(
+        fake_client: FakeMemoryClient,
+        monkeypatch,
+) -> None:
+    """General 需要安全评估且 Safety 否决时，直接返回安全文案，不再调 General。"""
+    fake_general = FakeGeneralClient([
+        {"answer": "需要安全评估", "needsData": False, "needsSafety": True},
+    ])
+    fake_safety = FakeSafetyClient()
+    fake_safety.result = {
+        "allowed": False,
+        "riskLevel": "high",
+        "constraints": ["避免跑步"],
+        "blockedReasons": ["急性疼痛"],
+        "safeAlternatives": ["游泳"],
+        "sources": [],
+    }
+    monkeypatch.setattr(chat_service, "route_query", lambda message: _route("general"))
+    monkeypatch.setattr(chat_service, "general_client", fake_general)
+    monkeypatch.setattr(chat_service, "safety_client", fake_safety)
+
+    events = [event async for event in chat_service.chat_events(_prepared(), "tok")]
+
+    done = events[-1]["data"]
+    assert "暂不建议" in done["answer"]
+    assert len(fake_general.calls) == 1
