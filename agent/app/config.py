@@ -99,6 +99,15 @@ class Settings(BaseSettings):
     memory_maintenance_interval_seconds: int = 3600
     memory_consolidate_interval_seconds: int = 21600
 
+    # RabbitMQ / outbox：本地开发可关闭，启用后 complete 写 outbox 而不是 agent_job
+    rabbitmq_enabled: bool = False
+    rabbitmq_url: str = "amqp://guest:guest@127.0.0.1:5672/"
+    rabbitmq_exchange: str = "agent.events"
+    rabbitmq_queue: str = "agent.events.memory"
+    rabbitmq_dlq: str = "agent.events.dlq"
+    outbox_poll_seconds: float = 2.0
+    outbox_batch_size: int = 20
+
     archive_backend: str = "local"
     archive_dir: str = "data/archive"
     # 归档文件保留天数，以及会话空闲多久后自动归档
