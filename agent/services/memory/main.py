@@ -10,7 +10,7 @@
 
 import logging
 
-from fastapi import Depends, FastAPI
+from fastapi import Depends, FastAPI, HTTPException
 from sqlalchemy import text
 
 from app.db import SessionLocal
@@ -24,7 +24,14 @@ app = FastAPI(title="yuedong-memory-service", version="0.1.0")
 
 @app.get("/internal/health")
 async def health(_: None = Depends(require_internal_token)) -> dict:
-    """健康检查：token 通过后执行 SELECT 1，确认数据库可用才返回 UP。"""
-    async with SessionLocal() as session:
-        await session.execute(text("SELECT 1"))
+    """健康检查：token 通过后执行 SELECT 1，确认数据库可用才返回 UP。
+
+    数据库不可用时抛 503 并带 JSON detail，与未配置 INTERNAL_TOKEN 的 500 部署错误区分。
+    """
+    try:
+        async with SessionLocal() as session:
+            await session.execute(text("SELECT 1"))
+    except Exception as exc:
+        logger.exception("Memory Service 健康检查数据库不可用")
+        raise HTTPException(status_code=503, detail="数据库不可用") from exc
     return {"status": "UP", "service": "memory"}

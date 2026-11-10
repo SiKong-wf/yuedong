@@ -12,7 +12,7 @@ from services.memory.main import app
 
 
 def test_health(monkeypatch):
-    """正确 token 时返回 200，且 status 为 UP。"""
+    """正确 token 时返回 200，且 status 为 UP、service 标识为 memory。"""
     monkeypatch.setattr(settings, "internal_token", "secret")
     client = TestClient(app)
     response = client.get(
@@ -21,6 +21,7 @@ def test_health(monkeypatch):
     )
     assert response.status_code == 200
     assert response.json()["status"] == "UP"
+    assert response.json()["service"] == "memory"
 
 
 def test_health_rejects_wrong_token(monkeypatch):
@@ -51,3 +52,29 @@ def test_health_without_configured_token_returns_500(monkeypatch):
         headers={"X-Internal-Token": "secret"},
     )
     assert response.status_code == 500
+
+
+def test_health_db_down(monkeypatch):
+    """数据库不可用时返回 503 + JSON detail，与未配置 token 的 500 区分开。
+
+    通过 monkeypatch 替换 services.memory.main.SessionLocal，无需真实数据库。
+    """
+    monkeypatch.setattr(settings, "internal_token", "secret")
+
+    class BrokenSession:
+        async def __aenter__(self):
+            raise RuntimeError("db down")
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+    import services.memory.main as memory_main
+
+    monkeypatch.setattr(memory_main, "SessionLocal", lambda: BrokenSession())
+    client = TestClient(app)
+    response = client.get(
+        "/internal/health",
+        headers={"X-Internal-Token": "secret"},
+    )
+    assert response.status_code == 503
+    assert response.json()["detail"] == "数据库不可用"
