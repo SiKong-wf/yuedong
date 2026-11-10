@@ -30,3 +30,25 @@ def test_main_has_no_startup_worker():
     text = Path("app/main.py").read_text(encoding="utf-8")
     assert "@app.on_event" not in text
     assert "worker_loop" not in text
+
+
+def test_phase1_coordinator_files_have_no_db_access():
+    """路由/专家客户端/编排层都不得引入数据库访问或 worker。"""
+    files = [
+        Path("app/main.py"),
+        Path("app/chat_service.py"),
+        Path("app/routing.py"),
+        Path("app/expert_client.py"),
+    ]
+    text = "\n".join(path.read_text(encoding="utf-8") for path in files)
+    for forbidden in (
+        "SessionLocal",
+        "app.memory.repository",
+        "app.memory.context",
+        "app.memory.job_repository",
+        "MemoryRepository",
+        "ConversationRepository",
+        "MessageRepository",
+        "worker_loop",
+    ):
+        assert forbidden not in text, forbidden

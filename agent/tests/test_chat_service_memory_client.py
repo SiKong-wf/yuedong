@@ -17,6 +17,7 @@ from app.chat_errors import (
     DuplicateRequest,
     LeaseLost,
 )
+from app.routing import RouteDecision
 
 
 def _status_error(status_code: int, detail) -> httpx.HTTPStatusError:
@@ -172,13 +173,17 @@ async def test_chat_events_completes_and_releases(
         yield {"event": "done", "data": {"answer": "你好", "steps": [{"tool": "x"}]}}
 
     monkeypatch.setattr(chat_service, "stream_agent", fake_stream_agent)
+    monkeypatch.setattr(chat_service, "route_query", lambda message: _route("safety"))
 
     events = [event async for event in chat_service.chat_events(_prepared(), "tok")]
 
-    assert [event["event"] for event in events] == ["start", "delta", "delta", "done"]
+    assert [event["event"] for event in events] == [
+        "start", "route", "agent_status", "delta", "delta", "agent_status", "done",
+    ]
     assert events[0]["data"]["conversation_id"] == "c1"
     assert events[0]["data"]["title"] == "test"
     assert events[0]["data"]["user_message_id"] == 1
+    assert events[1]["data"]["route"] == "safety"
 
     done = events[-1]["data"]
     assert done["assistant_message_id"] == 2
@@ -226,11 +231,14 @@ async def test_chat_events_releases_on_error(
         raise RuntimeError("agent boom")
 
     monkeypatch.setattr(chat_service, "stream_agent", fake_stream_agent)
+    monkeypatch.setattr(chat_service, "route_query", lambda message: _route("safety"))
 
     events = [event async for event in chat_service.chat_events(_prepared(), "tok")]
 
     # 异常被吞成 error 事件，不会向上冒泡打断 SSE 连接
-    assert [event["event"] for event in events] == ["start", "error"]
+    assert [event["event"] for event in events] == [
+        "start", "route", "agent_status", "error",
+    ]
     assert "agent boom" in events[-1]["data"]["message"]
 
     assert len(fake_client.complete_calls) == 1
@@ -256,6 +264,7 @@ async def test_chat_events_releases_on_cancel(
         yield {"event": "done", "data": {}}
 
     monkeypatch.setattr(chat_service, "stream_agent", fake_stream_agent)
+    monkeypatch.setattr(chat_service, "route_query", lambda message: _route("safety"))
 
     async def consume() -> None:
         async for _ in chat_service.chat_events(_prepared(), "tok"):
@@ -315,6 +324,7 @@ async def test_run_chat_maps_lease_lost_event_to_exception(
 
     monkeypatch.setattr(chat_service, "prepare_chat", fake_prepare)
     monkeypatch.setattr(chat_service, "stream_agent", fake_stream_agent)
+    monkeypatch.setattr(chat_service, "route_query", lambda message: _route("safety"))
 
     with pytest.raises(LeaseLost):
         await chat_service.run_chat(7, "hi", "tok")
@@ -323,3 +333,189 @@ async def test_run_chat_maps_lease_lost_event_to_exception(
     assert fake_client.release_calls == [
         {"userId": 7, "conversationId": "c1", "token": "lease-1"},
     ]
+
+
+class FakeDataClient:
+    """记录调用并可预置结果/异常的 Data 专家替身。"""
+
+    def __init__(self) -> None:
+        self.calls: list[dict] = []
+        self.result = {
+            "available": True,
+            "summary": "今日运动积分 20，签到积分 5。",
+            "facts": [],
+            "toolCalls": [{"tool": "get_today_points", "status": "ok"}],
+            "latencyMs": 5,
+        }
+        self.error: Exception | None = None
+
+    async def query(self, **payload):
+        self.calls.append(payload)
+        if self.error is not None:
+            raise self.error
+        return self.result
+
+
+class FakeGeneralClient:
+    """按顺序回放结果或异常的 General 专家替身。"""
+
+    def __init__(self, results: list[dict | Exception]) -> None:
+        self.results = list(results)
+        self.calls: list[dict] = []
+
+    async def answer(self, **payload):
+        self.calls.append(payload)
+        item = self.results.pop(0) if self.results else {"answer": "默认回答"}
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+
+async def _route(route: str) -> RouteDecision:
+    return RouteDecision(route, route == "training", route in ("safety", "training"), "测试", "rule")
+
+
+async def test_data_route_calls_expert_and_saves(
+        fake_client: FakeMemoryClient,
+        monkeypatch,
+) -> None:
+    """data 路由：调用 Data Expert、输出 route/agent_status/delta/done 并落库。"""
+    fake_data = FakeDataClient()
+    monkeypatch.setattr(chat_service, "route_query", lambda message: _route("data"))
+    monkeypatch.setattr(chat_service, "data_client", fake_data)
+
+    events = [event async for event in chat_service.chat_events(_prepared(), "tok")]
+
+    names = [event["event"] for event in events]
+    assert names == ["start", "route", "agent_status", "agent_status", "delta", "done"]
+    assert events[1]["data"]["route"] == "data"
+    assert events[4]["data"]["content"].startswith("今日运动积分")
+    done = events[-1]["data"]
+    assert done["route"] == "data"
+    assert done["assistant_message_id"] == 2
+    assert done["expert_statuses"][0]["agent"] == "data"
+
+    assert fake_data.calls == [
+        {
+            "user_id": 7,
+            "query": "hi",
+            "conversation_brief": "",
+            "token": "tok",
+        },
+    ]
+    assert fake_client.complete_calls[0]["content"].startswith("今日运动积分")
+
+
+async def test_data_route_falls_back_to_legacy_on_transport_error(
+        fake_client: FakeMemoryClient,
+        monkeypatch,
+) -> None:
+    """Data 客户端异常时回退单 Agent，保证用户仍能得到回答。"""
+    fake_data = FakeDataClient()
+    fake_data.error = httpx.ConnectError("data down")
+    monkeypatch.setattr(chat_service, "route_query", lambda message: _route("data"))
+    monkeypatch.setattr(chat_service, "data_client", fake_data)
+
+    async def fake_stream_agent(message, token, history=None, **kwargs):
+        yield {"event": "start", "data": {"model": "m", "tools": 1}}
+        yield {"event": "delta", "data": {"content": "兜底回答"}}
+        yield {"event": "done", "data": {"answer": "兜底回答", "steps": []}}
+
+    monkeypatch.setattr(chat_service, "stream_agent", fake_stream_agent)
+
+    events = [event async for event in chat_service.chat_events(_prepared(), "tok")]
+
+    done = events[-1]["data"]
+    assert done["answer"] == "兜底回答"
+    assert done["route"] == "data"
+    assert any(item["agent"] == "legacy" for item in done["expert_statuses"])
+    assert fake_client.complete_calls[0]["content"] == "兜底回答"
+
+
+async def test_general_route_supplements_data_once(
+        fake_client: FakeMemoryClient,
+        monkeypatch,
+) -> None:
+    """General 返回 needsData 时补调 Data 一次，再把结果交回 General。"""
+    fake_data = FakeDataClient()
+    fake_general = FakeGeneralClient([
+        {"answer": "需要先查积分", "needsData": True, "needsSafety": False, "sources": []},
+        {"answer": "你的今日积分是 25。", "needsData": False, "needsSafety": False, "sources": []},
+    ])
+    monkeypatch.setattr(chat_service, "route_query", lambda message: _route("general"))
+    monkeypatch.setattr(chat_service, "data_client", fake_data)
+    monkeypatch.setattr(chat_service, "general_client", fake_general)
+
+    events = [event async for event in chat_service.chat_events(_prepared(), "tok")]
+
+    done = events[-1]["data"]
+    assert done["answer"] == "你的今日积分是 25。"
+    assert len(fake_general.calls) == 2
+    assert fake_general.calls[1]["data_result"] == fake_data.result
+    assert len(fake_data.calls) == 1
+
+
+async def test_general_route_stops_after_one_supplement(
+        fake_client: FakeMemoryClient,
+        monkeypatch,
+) -> None:
+    """第二次仍 needsData 时不再第三次调用，直接使用第二次回答。"""
+    fake_general = FakeGeneralClient([
+        {"answer": "需要数据", "needsData": True},
+        {"answer": "还是没有数据，但先给你一般建议。", "needsData": True},
+    ])
+    fake_data = FakeDataClient()
+    monkeypatch.setattr(chat_service, "route_query", lambda message: _route("general"))
+    monkeypatch.setattr(chat_service, "data_client", fake_data)
+    monkeypatch.setattr(chat_service, "general_client", fake_general)
+
+    events = [event async for event in chat_service.chat_events(_prepared(), "tok")]
+
+    assert len(fake_general.calls) == 2
+    assert events[-1]["data"]["answer"] == "还是没有数据，但先给你一般建议。"
+
+
+async def test_general_needs_safety_falls_back_to_legacy(
+        fake_client: FakeMemoryClient,
+        monkeypatch,
+) -> None:
+    """Phase 1 没有 Safety 服务：needsSafety 时交给单 Agent 保守处理。"""
+    fake_general = FakeGeneralClient([
+        {"answer": "需要安全评估", "needsData": False, "needsSafety": True},
+    ])
+    monkeypatch.setattr(chat_service, "route_query", lambda message: _route("general"))
+    monkeypatch.setattr(chat_service, "general_client", fake_general)
+
+    async def fake_stream_agent(message, token, history=None, **kwargs):
+        yield {"event": "start", "data": {}}
+        yield {"event": "done", "data": {"answer": "安全兜底回答", "steps": []}}
+
+    monkeypatch.setattr(chat_service, "stream_agent", fake_stream_agent)
+
+    events = [event async for event in chat_service.chat_events(_prepared(), "tok")]
+
+    assert events[-1]["data"]["answer"] == "安全兜底回答"
+
+
+async def test_safety_and_training_routes_use_legacy_agent(
+        fake_client: FakeMemoryClient,
+        monkeypatch,
+) -> None:
+    """Phase 1 的 safety/training 都回退单 Agent，不调用 Data/General。"""
+    fake_data = FakeDataClient()
+    fake_general = FakeGeneralClient([])
+    monkeypatch.setattr(chat_service, "route_query", lambda message: _route("training"))
+    monkeypatch.setattr(chat_service, "data_client", fake_data)
+    monkeypatch.setattr(chat_service, "general_client", fake_general)
+
+    async def fake_stream_agent(message, token, history=None, **kwargs):
+        yield {"event": "start", "data": {}}
+        yield {"event": "done", "data": {"answer": "legacy training", "steps": []}}
+
+    monkeypatch.setattr(chat_service, "stream_agent", fake_stream_agent)
+
+    events = [event async for event in chat_service.chat_events(_prepared(), "tok")]
+
+    assert events[-1]["data"]["answer"] == "legacy training"
+    assert fake_data.calls == []
+    assert fake_general.calls == []
