@@ -1,6 +1,8 @@
 @echo off
 REM 仅启动 Agent 相关进程，适合单独调试；全链路启动请用仓库根目录的 start-services.bat
-REM Phase 0 起拆成两个进程：Memory Service（唯一访问 yuedong_agent 库）与 Coordinator（对外 /agent/**）。
+REM Phase 1 起拆成五个进程：Memory Service（唯一访问 yuedong_agent 库）、MCP 工具、
+REM Data Expert（8093）、General Expert（8096）与对外 Coordinator（8090，/agent/**）。
+REM 启动顺序：Memory -> MCP -> Data -> General -> Coordinator，Coordinator 依赖前四个。
 REM 前置中间件：Docker 中的 yuedong-postgres（PostgreSQL + pgvector）需已创建，脚本只负责 start
 cd /d C:\Users\86189\Desktop\yuedong\agent
 REM 首次运行复制 .env.example 为 .env，需自行填写 DEEPSEEK_API_KEY 等配置
@@ -17,8 +19,14 @@ REM 1. 先起 Memory Service（8092）：唯一访问 yuedong_agent 的进程，
 REM    子进程把 SERVICE_NAME 改成 memory，避免与 Coordinator 的日志来源混淆
 start "yuedong-memory" cmd /c "set SERVICE_NAME=memory&& %CD%\.venv\Scripts\python.exe -m uvicorn services.memory.main:app --host 127.0.0.1 --port 8092"
 timeout /t 6 /nobreak >nul
-REM 2. 再起 MCP 工具服务（8091），供 Coordinator 通过 Streamable HTTP 调用
+REM 2. 再起 MCP 工具服务（8091），供 Data Expert 通过 Streamable HTTP 调用
 start "yuedong-mcp" cmd /c "set SERVICE_NAME=mcp&& %CD%\.venv\Scripts\python.exe -m app.mcp_server"
 timeout /t 4 /nobreak >nul
-REM 3. 最后起 Coordinator（uvicorn，8090），前台运行便于查看日志
+REM 3. Data Expert（8093）：业务只读工具，用户 JWT 只在这里使用
+start "yuedong-data" cmd /c "set SERVICE_NAME=data&& %CD%\.venv\Scripts\python.exe -m uvicorn services.data.main:app --host 127.0.0.1 --port 8093"
+timeout /t 3 /nobreak >nul
+REM 4. General Expert（8096）：通用问答，不访问 MCP
+start "yuedong-general" cmd /c "set SERVICE_NAME=general&& %CD%\.venv\Scripts\python.exe -m uvicorn services.general.main:app --host 127.0.0.1 --port 8096"
+timeout /t 3 /nobreak >nul
+REM 5. 最后起 Coordinator（8090），前台运行便于查看日志
 .venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8090

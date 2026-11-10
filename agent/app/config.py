@@ -39,6 +39,10 @@ class Settings(BaseSettings):
     # 单次回答允许的最大 LLM/工具往返轮数，防止工具循环失控
     agent_max_steps: int = 5
     request_timeout: float = 30.0
+    # 各专家初始超时预算；后续按真实 P95 调整
+    router_timeout: float = 5.0
+    data_timeout: float = 10.0
+    general_timeout: float = 10.0
 
     # 多 Agent 拆分：服务间互调用同一内部 token 鉴权，为空时拒绝所有内部调用
     internal_token: str = ""

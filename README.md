@@ -26,9 +26,11 @@
 | `yuedong-sport` | 8082 | 运动类型、积分规则、运动记录、审核 |
 | `yuedong-points` | 8083 | 积分、签到、赛季总榜、榜单重建 |
 | `yuedong-product` | 8084 | 运动产品、优惠券、订单、模拟支付 |
-| `yuedong-agent` | 8090 | Coordinator：FastAPI AI 教练、DeepSeek、SSE、对外 `/agent/**` |
+| `yuedong-agent` | 8090 | Coordinator：FastAPI AI 教练、DeepSeek、SSE、规则路由、对外 `/agent/**` |
 | `yuedong-mcp` | 8091 | MCP 只读工具服务，知识检索经 Memory Service 代理 |
 | `yuedong-memory` | 8092 | Memory Service：会话、消息、长期记忆、归档与记忆任务 worker，唯一访问 `yuedong_agent` 库 |
+| `yuedong-data` | 8093 | Data Expert：积分、排名、记录、商品等只读查询 |
+| `yuedong-general` | 8096 | General Expert：寒暄、一般健身问答与路由兜底 |
 | `yuedong-web` | 5173 | Vue 3 + Element Plus 前端 |
 
 ## 架构
@@ -45,11 +47,14 @@ yuedong-gateway :8080
 
 yuedong-agent :8090（Coordinator，FastAPI）
   |-- DeepSeek OpenAI 兼容接口（SSE 流式）
+  |-- 规则路由：data / general / safety / training / memory
   |-- 内部 HTTP（X-Internal-Token）--> yuedong-memory :8092
   |                                      |-- 会话、消息、摘要、长期记忆、归档
   |                                      |-- 记忆任务 worker（抽取/摘要/维护/归档）
   |                                      |-- PostgreSQL + pgvector（yuedong_agent）
   |                                      |-- knowledge_chunk 向量检索
+  |-- 内部 HTTP --> yuedong-data    :8093 -> MCP / Java Gateway
+  |-- 内部 HTTP --> yuedong-general :8096 -> DeepSeek
   |-- MCP Client --(Streamable HTTP)--> yuedong-mcp :8091
                                            |-- 只读工具
                                            |-- httpx -> Gateway
@@ -162,7 +167,7 @@ npm run dev
 
 访问 http://127.0.0.1:5173
 
-也可以直接双击根目录 `start-services.bat` 启动四个 Java 服务、网关、Agent 的 Memory/MCP/Coordinator 三个进程和前端。
+也可以直接双击根目录 `start-services.bat` 启动四个 Java 服务、网关、Agent 的 Memory/MCP/Data/General/Coordinator 五个进程和前端。
 
 ### Swagger
 
@@ -205,15 +210,25 @@ uv run uvicorn services.memory.main:app --host 127.0.0.1 --port 8092
 # 终端 2：MCP 工具服务 :8091
 uv run python -m app.mcp_server
 
-# 终端 3：Coordinator :8090（对外 /agent/**）
+# 终端 3：Data Expert :8093（业务只读查询，用户 JWT 只在这里使用）
+uv run uvicorn services.data.main:app --host 127.0.0.1 --port 8093
+
+# 终端 4：General Expert :8096（寒暄与通用问答，不访问 MCP）
+uv run uvicorn services.general.main:app --host 127.0.0.1 --port 8096
+
+# 终端 5：Coordinator :8090（对外 /agent/**）
 uv run uvicorn app.main:app --host 127.0.0.1 --port 8090
 ```
 
-启动顺序必须是 Memory Service → MCP → Coordinator：Coordinator 的健康检查与会话接口都依赖 Memory Service，MCP 工具在对话时才会被调用。三个进程共用 `.env` 里的 `INTERNAL_TOKEN`（本地默认 `dev-internal-token`），每个进程可用 `SERVICE_NAME` 标识自己的身份（`coordinator` / `memory` / `mcp`）。
+启动顺序必须是 Memory Service → MCP → Data → General → Coordinator：Coordinator 的健康检查与会话接口都依赖 Memory Service，Data Expert 依赖 MCP 工具，对话时的路由与专家调用才需要 Data/General 在线。五个进程共用 `.env` 里的 `INTERNAL_TOKEN`（本地默认 `dev-internal-token`），每个进程可用 `SERVICE_NAME` 标识自己的身份（`coordinator` / `memory` / `mcp` / `data` / `general`）。
+
+Phase 1 路由：规则命中 `data` 走 Data Expert，`general` 走 General Expert；
+`safety`/`training` 暂由单 Agent 兜底，Phase 2 再接 Safety/Training。
+Data Expert 内部通过 MCP / Gateway 取只读业务数据，General Expert 只调 DeepSeek，两者都不直接访问 `yuedong_agent` 库。
 
 Agent 的 `/agent/**` 现在通过网关访问，网关校验 JWT 后注入 `X-User-Id`，Agent 不再信任前端直接传的用户身份。前端 Vite 的 `/agent` 代理已指向网关 8080。
 
-也可以直接执行 `agent\start-agent.bat`，会按 Memory Service → MCP → Coordinator 的顺序启动三者。
+也可以直接执行 `agent\start-agent.bat`，会按 Memory Service → MCP → Data → General → Coordinator 的顺序启动五个进程。
 
 前端入口：http://127.0.0.1:5173/assistant
 
@@ -221,7 +236,10 @@ Agent 的 `/agent/**` 现在通过网关访问，网关校验 JWT 后注入 `X-U
 
 ```bash
 cd agent
+# Phase 0：会话、记忆、归档与健康检查
 uv run python scripts/phase0_smoke.py
+# Phase 1：Memory/Data/General 健康 + 空会话创建/删除，仍不触发任何 LLM 调用
+uv run python scripts/phase1_smoke.py
 ```
 
 会话生成租约（抢占/续租/释放/旧 token 失效）的行为由 `agent/tests/services/test_memory_api.py` 覆盖，原来的 `scripts/lease_smoke.py` 直连数据库、且依赖已改为字典的 `PreparedChat`，已删除维护。
@@ -357,6 +375,9 @@ RAG 使用 `BAAI/bge-small-zh-v1.5` 中文向量模型（fastembed ONNX，无需
 - [x] P2 周期维护任务与手动/删除归档
 - [x] Agent 会话库 Alembic 迁移
 - [x] Agent 工具选择评测 6/6
+- [x] 多 Agent Phase 0：Memory Service 独立进程（8092），Coordinator 只做编排
+- [x] 多 Agent Phase 1：规则 + LLM 路由，Data Expert（8093）、General Expert（8096），safety/training 单 Agent 兜底
+- [x] Phase 1 smoke：Memory/Data/General 健康检查与会话接口（不调用 LLM）
 
 ## P0/P1 工程边界
 
