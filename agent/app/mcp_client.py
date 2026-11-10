@@ -45,11 +45,20 @@ async def open_session(stack: AsyncExitStack, token: str) -> ClientSession:
     return session
 
 
-async def list_openai_tools(session: ClientSession) -> list[dict[str, Any]]:
-    """把 MCP 工具描述转换成 DeepSeek/OpenAI tools 参数。"""
+async def list_openai_tools(
+        session: ClientSession,
+        allowed_tools: set[str] | None = None,
+) -> list[dict[str, Any]]:
+    """把 MCP 工具描述转换成 DeepSeek/OpenAI tools 参数。
+
+    allowed_tools 为 None 时保留全部工具（单 Agent / 兼容旧行为）；否则只保留白名单，
+    Data Expert 用它排除 search_knowledge，避免数据专家承担知识库问答。
+    """
     listed = await session.list_tools()
     tools: list[dict[str, Any]] = []
     for tool in listed.tools:
+        if allowed_tools is not None and tool.name not in allowed_tools:
+            continue
         tools.append({
             "type": "function",
             "function": {

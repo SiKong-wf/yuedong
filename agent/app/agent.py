@@ -51,6 +51,8 @@ async def stream_agent(
         message: str,
         token: str,
         history: list[dict[str, Any]] | None = None,
+        system_prompt: str = SYSTEM_PROMPT,
+        allowed_tools: set[str] | None = None,
 ) -> AsyncIterator[dict[str, Any]]:
     """执行带工具调用的 Agent 循环，并以事件流的形式产出结果。
 
@@ -67,19 +69,21 @@ async def stream_agent(
         message: 本轮用户输入。
         token: 用户登录 token，仅用于建立 MCP 会话，不会被写进 messages。
         history: 上下文构建结果（记忆/摘要/最近消息），直接拼在 system 之后。
+        system_prompt: 系统提示词，默认使用单 Agent 教练提示，专家服务可传入自己的提示词。
+        allowed_tools: 工具白名单；None 表示暴露全部工具，Data Expert 用它排除知识库工具。
     """
     client = _client()
 
     async with AsyncExitStack() as stack:
         try:
             session = await open_session(stack, token)
-            tools = await list_openai_tools(session)
+            tools = await list_openai_tools(session, allowed_tools)
         except Exception as exc:
             # MCP 不可用时整个 Agent 无法凭空回答用户数据，直接失败而不是编造
             raise AgentError(f"MCP 工具服务不可用（{settings.mcp_url}）：{exc}") from exc
 
         messages: list[dict[str, Any]] = [
-            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "system", "content": system_prompt},
             *(history or []),
             {"role": "user", "content": message},
         ]
@@ -188,6 +192,8 @@ async def run_agent(
         message: str,
         token: str,
         history: list[dict[str, Any]] | None = None,
+        system_prompt: str = SYSTEM_PROMPT,
+        allowed_tools: set[str] | None = None,
 ) -> dict[str, Any]:
     """非流式入口，内部复用 stream_agent。
 
@@ -195,7 +201,13 @@ async def run_agent(
     """
     result: dict[str, Any] = {"answer": "", "steps": []}
     # 只取收尾的 done 事件，中间的 delta/tool 对非流式调用方无意义
-    async for event in stream_agent(message, token, history=history):
+    async for event in stream_agent(
+            message,
+            token,
+            history=history,
+            system_prompt=system_prompt,
+            allowed_tools=allowed_tools,
+    ):
         if event["event"] == "done":
             result = event["data"]
     return result
