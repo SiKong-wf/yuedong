@@ -7,6 +7,8 @@
 依赖：config.settings.internal_token。
 """
 
+import secrets
+
 from fastapi import Header, HTTPException
 
 from app.config import settings
@@ -15,8 +17,11 @@ from app.config import settings
 def require_internal_token(
         x_internal_token: str | None = Header(default=None, alias="X-Internal-Token"),
 ) -> None:
-    """校验内部调用 token；未配置 token 视为部署错误，直接 500。"""
+    """校验内部调用 token；未配置 token 视为部署错误，直接 500。
+
+    用 secrets.compare_digest 做定长比较，避免响应时间泄漏 token 前缀信息。
+    """
     if not settings.internal_token:
         raise HTTPException(status_code=500, detail="INTERNAL_TOKEN 未配置")
-    if x_internal_token != settings.internal_token:
+    if not secrets.compare_digest(x_internal_token or "", settings.internal_token):
         raise HTTPException(status_code=401, detail="内部服务 token 无效")
