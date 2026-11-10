@@ -61,12 +61,13 @@ class ChatCompleteRequest(BaseModel):
 
     leaseToken 必须是 prepare 时拿到的 token，用于确认本次回答仍由当前请求持有会话；
     steps 为 Agent 工具调用轨迹，status 区分正常完成、中断与失败（三种都要保留记录）。
-    clientMessageId 预留给后续幂等重放，当前 complete 不做去重。
+    content 上限放到 100000，避免长回答或错误回执在完成阶段被 422 拒绝而丢掉落库；
+    clientMessageId 用于派生助手消息幂等键（`:assistant` 命名空间），重复重试直接回放。
     """
 
     userId: int
     conversationId: str
-    content: str = Field(min_length=1, max_length=20000)
+    content: str = Field(min_length=1, max_length=100000)
     status: Literal["completed", "aborted", "error"] = "completed"
     steps: list[dict[str, Any]] = Field(default_factory=list)
     leaseToken: str = Field(min_length=1)

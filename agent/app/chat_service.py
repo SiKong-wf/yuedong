@@ -70,8 +70,13 @@ async def prepare_chat(
             clientMessageId=client_message_id,
         )
     except httpx.HTTPStatusError as exc:
-        # 409 的 detail 是结构化对象 {code, message}，据此区分重复请求与并发占用
-        detail = exc.response.json().get("detail") if exc.response.content else None
+        # 409 的 detail 是结构化对象 {code, message}，据此区分重复请求与并发占用；
+        # 上游 500/502 可能返回非 JSON 正文，解析失败按无 detail 处理
+        try:
+            payload = exc.response.json()
+        except ValueError:
+            payload = {}
+        detail = payload.get("detail")
         code = detail.get("code") if isinstance(detail, dict) else None
         if exc.response.status_code == 404:
             raise ConversationNotFound(conversation_id or "") from exc
@@ -137,14 +142,15 @@ async def chat_events(prepared: PreparedChat, token: str) -> AsyncIterator[dict[
                 # 记忆抽取与摘要任务已由 Memory Service 在 complete 内同事务投递，这里不再入队
             yield event
     except asyncio.CancelledError:
-        # 前端断开会取消任务：把已生成内容按 aborted 状态保存，便于续聊
+        # 前端断开会取消任务：把已生成内容按 aborted 状态保存，便于续聊；
+        # shield 保证第二次取消不会打断落库，已生成的半截回答仍能保存
         try:
-            await _save_assistant(
+            await asyncio.shield(_save_assistant(
                 prepared,
                 partial or "（本次回答被中断）",
                 steps=None,
                 status="aborted",
-            )
+            ))
         except LeaseLost:
             logger.warning("租约已丢失，放弃保存中断回答 conversation=%s", conversation_id)
         raise
@@ -153,13 +159,14 @@ async def chat_events(prepared: PreparedChat, token: str) -> AsyncIterator[dict[
         yield {"event": "error", "data": {"message": "该会话已由新的请求接管，请重试"}}
     except Exception as exc:
         logger.exception("Agent 流式调用失败")
+        # 同理：失败回答也要落库，shield 防止取消/超时打断写入
         try:
-            await _save_assistant(
+            await asyncio.shield(_save_assistant(
                 prepared,
                 partial or "（本次回答失败）",
                 steps=None,
                 status="error",
-            )
+            ))
         except LeaseLost:
             logger.warning("租约已丢失，放弃保存失败回答 conversation=%s", conversation_id)
         yield {"event": "error", "data": {"message": f"Agent 调用失败：{exc}"}}
@@ -169,13 +176,17 @@ async def chat_events(prepared: PreparedChat, token: str) -> AsyncIterator[dict[
             await heartbeat
         except asyncio.CancelledError:
             pass
-        # 只释放自己持有的租约，旧请求不能清掉新请求的锁；释放失败不影响本轮结果
+        # 只释放自己持有的租约，旧请求不能清掉新请求的锁；释放失败不影响本轮结果。
+        # shield 保证 finally 里再被取消时 release 仍能跑完，否则会话会一直卡在 generating
         try:
-            await memory_client.release(
+            await asyncio.shield(memory_client.release(
                 userId=user_id,
                 conversationId=conversation_id,
                 token=prepared.lease_token,
-            )
+            ))
+        except asyncio.CancelledError:
+            logger.warning("释放租约时被取消 conversation=%s", conversation_id)
+            raise
         except Exception:
             logger.exception("释放生成租约失败 conversation=%s", conversation_id)
 
@@ -235,7 +246,14 @@ async def _save_assistant(
     """经 Memory Service 落库助手消息；404/409 表示会话或租约已失效。
 
     steps 为 None（中断/失败场景）时归一为空列表，避免向服务端发送 null 触发校验失败。
+    clientMessageId 透传本轮用户消息的幂等键，Memory Service 以 `:assistant` 命名空间
+    派生助手消息的幂等键，保证超时重试不会写出重复助手消息与重复后置任务。
+    用户消息没有幂等键时不附加该字段，保持请求体与旧调用方一致。
     """
+    client_message_id = prepared.user_message.get("clientMessageId")
+    idempotency: dict[str, Any] = {}
+    if client_message_id:
+        idempotency["clientMessageId"] = client_message_id
     try:
         result = await memory_client.complete(
             userId=prepared.conversation["userId"],
@@ -244,6 +262,7 @@ async def _save_assistant(
             status=status,
             steps=steps or [],
             leaseToken=prepared.lease_token,
+            **idempotency,
         )
     except httpx.HTTPStatusError as exc:
         if exc.response.status_code in (404, 409):

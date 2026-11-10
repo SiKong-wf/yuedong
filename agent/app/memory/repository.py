@@ -15,20 +15,17 @@ from typing import Any
 from sqlalchemy import and_, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ..chat_errors import ConversationBusy, ConversationNotFound, LeaseLost
 from ..config import settings
 from .models import Conversation, Message, utcnow
 
-
-class ConversationNotFound(Exception):
-    """会话不存在、已软删除或不属于当前用户。"""
-
-
-class ConversationBusy(Exception):
-    """会话正在生成回答，拒绝并发请求。"""
-
-
-class LeaseLost(Exception):
-    """当前请求已不是会话生成租约的持有者。"""
+__all__ = [
+    "ConversationBusy",
+    "ConversationNotFound",
+    "ConversationRepository",
+    "LeaseLost",
+    "MessageRepository",
+]
 
 
 class ConversationRepository:

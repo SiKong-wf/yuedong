@@ -62,7 +62,13 @@ def _prepare(memory_client, message: str, client_message_id: str | None = None) 
     return prepared.json()
 
 
-def _complete(memory_client, conversation_id: str, lease_token: str, content: str):
+def _complete(
+        memory_client,
+        conversation_id: str,
+        lease_token: str,
+        content: str,
+        client_message_id: str | None = None,
+):
     """调用 complete 落库助手消息，返回响应对象供调用方断言状态码。"""
     return memory_client.post(
         "/internal/chat/complete",
@@ -73,7 +79,7 @@ def _complete(memory_client, conversation_id: str, lease_token: str, content: st
             "status": "completed",
             "steps": [],
             "leaseToken": lease_token,
-            "clientMessageId": None,
+            "clientMessageId": client_message_id,
         },
     )
 
@@ -201,6 +207,57 @@ def test_complete_rolls_back_message_when_enqueue_fails(memory_client, monkeypat
     assert memory_client.portal.call(_list_jobs_async, conversation_id) == []
 
     # complete 不释放租约，用例结束前手动归还，避免影响后续用例
+    _release(memory_client, conversation_id, lease_token)
+
+
+def test_complete_is_idempotent_with_client_message_id(memory_client):
+    """同一条用户消息重复 complete（超时重试）只落库一条助手消息、只投递一次抽取任务。"""
+    body = _prepare(memory_client, "phase0 幂等完成", "dup-1")
+    conversation_id = body["conversation"]["id"]
+    lease_token = body["leaseToken"]
+
+    first = _complete(memory_client, conversation_id, lease_token, "唯一回答", "dup-1")
+    second = _complete(memory_client, conversation_id, lease_token, "唯一回答", "dup-1")
+
+    # 重试也返回 200，且回放的是同一条助手消息（以 `:assistant` 命名空间去重）
+    assert first.status_code == 200
+    assert second.status_code == 200
+    assistant = first.json()["assistantMessage"]
+    assert second.json()["assistantMessage"]["id"] == assistant["id"]
+    assert assistant["clientMessageId"] == "dup-1:assistant"
+
+    # 用户消息 + 一条助手消息，没有重复行
+    assert memory_client.portal.call(_list_message_roles_async, conversation_id) == [
+        "user", "assistant",
+    ]
+    jobs = memory_client.portal.call(_list_jobs_async, conversation_id)
+    extract_jobs = [job for job in jobs if job[0] == "memory_extract"]
+    assert len(extract_jobs) == 1
+    assert extract_jobs[0][1] == {"assistant_message_id": assistant["id"]}
+
+    _release(memory_client, conversation_id, lease_token)
+
+
+def test_complete_idempotent_with_uuid_client_message_id(memory_client):
+    """36 位 UUID 幂等键派生助手键后会超出 varchar(36)，必须仍能落库且只写一条。"""
+    client_id = "3f2b1c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d"
+    body = _prepare(memory_client, "phase0 uuid 幂等", client_id)
+    conversation_id = body["conversation"]["id"]
+    lease_token = body["leaseToken"]
+    # prepare 回显幂等键，Coordinator 才能把它透传给 complete
+    assert body["userMessage"]["clientMessageId"] == client_id
+
+    first = _complete(memory_client, conversation_id, lease_token, "长键回答", client_id)
+    second = _complete(memory_client, conversation_id, lease_token, "长键回答", client_id)
+
+    assert first.status_code == 200
+    assert second.status_code == 200
+    assert second.json()["assistantMessage"]["id"] == first.json()["assistantMessage"]["id"]
+    assert len(first.json()["assistantMessage"]["clientMessageId"]) <= 36
+    assert memory_client.portal.call(_count_messages_async, conversation_id) == 2
+    jobs = memory_client.portal.call(_list_jobs_async, conversation_id)
+    assert len([job for job in jobs if job[0] == "memory_extract"]) == 1
+
     _release(memory_client, conversation_id, lease_token)
 
 

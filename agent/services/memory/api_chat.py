@@ -14,6 +14,7 @@ app.memory.job_repository.JobRepository。
 （重复提交）、LEASE_BUSY（他人正在生成）、LEASE_LOST（租约已失效），调用方据此分流处理。
 """
 
+import hashlib
 from typing import Any
 from uuid import uuid4
 
@@ -136,6 +137,17 @@ async def complete(body: ChatCompleteRequest, _: None = Depends(require_internal
                 detail={"code": "LEASE_LOST", "message": "租约已失效"},
             )
 
+        # 助手消息的幂等键 = 用户消息 clientMessageId + ":assistant"，与用户消息命名空间
+        # 隔离；超时重试时直接回放已落库的助手消息，不重复写行、不重复投递后置任务
+        assistant_client_id = None
+        if body.clientMessageId:
+            assistant_client_id = _assistant_client_id(body.clientMessageId)
+            existing = await MessageRepository.find_by_client_id(
+                session, body.conversationId, assistant_client_id,
+            )
+            if existing is not None:
+                return {"assistantMessage": _message_dict(existing)}
+
         try:
             # commit=False：助手消息先留在当前事务里，等后置任务一并入队后再原子提交
             assistant = await MessageRepository.append(
@@ -146,6 +158,7 @@ async def complete(body: ChatCompleteRequest, _: None = Depends(require_internal
                 status=body.status,
                 steps=body.steps or None,
                 model=settings.deepseek_model,
+                client_message_id=assistant_client_id,
                 lease_token=body.leaseToken,
                 commit=False,
             )
@@ -201,6 +214,19 @@ async def _enqueue_post_chat(
         )
 
 
+def _assistant_client_id(client_message_id: str) -> str:
+    """派生助手消息幂等键：`<clientMessageId>:assistant`，并保证不超过列宽 36。
+
+    前端用 crypto.randomUUID() 生成 36 位幂等键，直接加后缀会超出 varchar(36)，
+    因此超长时改用 sha1 摘要并保留独立前缀；前缀保证不会与用户消息的幂等键碰撞。
+    """
+    candidate = f"{client_message_id}:assistant"
+    if len(candidate) <= 36:
+        return candidate
+    digest = hashlib.sha1(client_message_id.encode("utf-8")).hexdigest()
+    return f"a:{digest[:34]}"
+
+
 def _conversation_dict(conversation: Conversation) -> dict[str, Any]:
     """会话回显字段：只暴露 Coordinator 需要的标识与标题。"""
     return {
@@ -211,7 +237,11 @@ def _conversation_dict(conversation: Conversation) -> dict[str, Any]:
 
 
 def _message_dict(message: Message) -> dict[str, Any]:
-    """消息回显字段：id/所属会话/序号/角色/内容/状态，字段名与 Coordinator 对齐。"""
+    """消息回显字段：id/所属会话/序号/角色/内容/状态与幂等键。
+
+    clientMessageId 回传给 Coordinator 便于重放同一幂等键；prepare 返回的用户消息也会
+    带上它，complete 据此派生助手消息幂等键。
+    """
     return {
         "id": message.id,
         "conversationId": message.conversation_id,
@@ -219,6 +249,7 @@ def _message_dict(message: Message) -> dict[str, Any]:
         "role": message.role,
         "content": message.content,
         "status": message.status,
+        "clientMessageId": message.client_message_id,
     }
 
 
