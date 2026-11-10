@@ -19,8 +19,10 @@ logger = logging.getLogger(__name__)
 
 ROUTES = frozenset({"data", "safety", "training", "general"})
 
-# 顺序即优先级：数据关键词最具体，训练次之，安全最后；未命中才交给 LLM
-DATA_KEYWORDS = ("积分", "排名", "记录", "商品", "优惠券", "订单", "数据", "榜单")
+# 顺序即优先级：数据关键词最具体，训练次之，安全最后；未命中才交给 LLM。
+# 训练与伤病同时命中时走 training：Phase 2 的 Training 会接收 SafetyResult，
+# 这样既能给计划，又能把伤病约束带进去。
+DATA_KEYWORDS = ("积分", "排名", "运动记录", "商品", "优惠券", "订单", "榜单")
 TRAINING_KEYWORDS = ("训练计划", "计划", "训练", "怎么练", "安排", "强度", "动作", "组数", "次数")
 SAFETY_KEYWORDS = ("疼", "痛", "伤", "受伤", "风险", "禁忌", "能不能", "可以吗", "安全")
 

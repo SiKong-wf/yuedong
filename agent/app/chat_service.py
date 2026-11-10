@@ -113,6 +113,8 @@ async def chat_events(prepared: PreparedChat, token: str) -> AsyncIterator[dict[
     user_id = conversation["userId"]
     # 累积增量文本：流被取消或报错时用它落库半截回答
     partial = ""
+    # 助手消息是否已经落库；专家路径在 done 前后被取消时避免再写一条 aborted/error
+    saved = [False]
     heartbeat = asyncio.create_task(_heartbeat(prepared))
 
     try:
@@ -133,7 +135,7 @@ async def chat_events(prepared: PreparedChat, token: str) -> AsyncIterator[dict[
             yield _agent_status("data", "running")
             answer, steps, status, _ = await _run_data(prepared, token, brief)
             if answer is None:
-                async for event in _legacy_events(prepared, token, decision.route, [status]):
+                async for event in _legacy_events(prepared, token, decision.route, [status], saved):
                     if event["event"] == "delta":
                         partial += event["data"].get("content", "")
                     yield event
@@ -141,15 +143,14 @@ async def chat_events(prepared: PreparedChat, token: str) -> AsyncIterator[dict[
                 yield _agent_status("data", status["status"], latencyMs=status.get("latencyMs"))
                 partial = answer
                 yield {"event": "delta", "data": {"content": answer}}
-                yield {
-                    "event": "done",
-                    "data": await _done_payload(prepared, answer, steps, decision.route, [status]),
-                }
+                payload = await _done_payload(prepared, answer, steps, decision.route, [status])
+                saved[0] = True
+                yield {"event": "done", "data": payload}
         elif decision.route == "general":
             yield _agent_status("general", "running")
             answer, steps, statuses = await _run_general(prepared, token, brief)
             if answer is None:
-                async for event in _legacy_events(prepared, token, decision.route, statuses):
+                async for event in _legacy_events(prepared, token, decision.route, statuses, saved):
                     if event["event"] == "delta":
                         partial += event["data"].get("content", "")
                     yield event
@@ -158,28 +159,29 @@ async def chat_events(prepared: PreparedChat, token: str) -> AsyncIterator[dict[
                 yield _agent_status("general", last_status)
                 partial = answer
                 yield {"event": "delta", "data": {"content": answer}}
-                yield {
-                    "event": "done",
-                    "data": await _done_payload(prepared, answer, steps, decision.route, statuses),
-                }
+                payload = await _done_payload(prepared, answer, steps, decision.route, statuses)
+                saved[0] = True
+                yield {"event": "done", "data": payload}
         else:
             # Phase 1 尚未上线 Safety/Training：直接回退单 Agent
-            async for event in _legacy_events(prepared, token, decision.route, []):
+            async for event in _legacy_events(prepared, token, decision.route, [], saved):
                 if event["event"] == "delta":
                     partial += event["data"].get("content", "")
                 yield event
     except asyncio.CancelledError:
         # 前端断开会取消任务：把已生成内容按 aborted 状态保存，便于续聊；
-        # shield 保证第二次取消不会打断落库，已生成的半截回答仍能保存
-        try:
-            await asyncio.shield(_save_assistant(
-                prepared,
-                partial or "（本次回答被中断）",
-                steps=None,
-                status="aborted",
-            ))
-        except LeaseLost:
-            logger.warning("租约已丢失，放弃保存中断回答 conversation=%s", conversation_id)
+        # shield 保证第二次取消不会打断落库，已生成的半截回答仍能保存。
+        # 若 done 已经落库，取消只发生在收尾事件阶段，不能再写 aborted。
+        if not saved[0]:
+            try:
+                await asyncio.shield(_save_assistant(
+                    prepared,
+                    partial or "（本次回答被中断）",
+                    steps=None,
+                    status="aborted",
+                ))
+            except LeaseLost:
+                logger.warning("租约已丢失，放弃保存中断回答 conversation=%s", conversation_id)
         raise
     except LeaseLost:
         logger.warning("生成租约已失效 conversation=%s", conversation_id)
@@ -190,16 +192,17 @@ async def chat_events(prepared: PreparedChat, token: str) -> AsyncIterator[dict[
         }
     except Exception as exc:
         logger.exception("多 Agent 编排失败")
-        # 同理：失败回答也要落库，shield 防止取消/超时打断写入
-        try:
-            await asyncio.shield(_save_assistant(
-                prepared,
-                partial or "（本次回答失败）",
-                steps=None,
-                status="error",
-            ))
-        except LeaseLost:
-            logger.warning("租约已丢失，放弃保存失败回答 conversation=%s", conversation_id)
+        # 同理：失败回答也要落库，shield 防止取消/超时打断写入；已落库则跳过
+        if not saved[0]:
+            try:
+                await asyncio.shield(_save_assistant(
+                    prepared,
+                    partial or "（本次回答失败）",
+                    steps=None,
+                    status="error",
+                ))
+            except LeaseLost:
+                logger.warning("租约已丢失，放弃保存失败回答 conversation=%s", conversation_id)
         yield {"event": "error", "data": {"message": f"Agent 调用失败：{exc}"}}
     finally:
         heartbeat.cancel()
@@ -344,7 +347,7 @@ async def _run_general(
         return None, [], [{"agent": "general", "status": "failed"}]
     statuses.append({
         "agent": "general",
-        "status": "ok",
+        "status": "ok" if result.get("available", True) else "failed",
         "latencyMs": result.get("latencyMs"),
     })
 
@@ -364,7 +367,7 @@ async def _run_general(
             )
             statuses.append({
                 "agent": "general",
-                "status": "ok",
+                "status": "ok" if result.get("available", True) else "failed",
                 "latencyMs": result.get("latencyMs"),
             })
         except Exception:
@@ -402,6 +405,7 @@ async def _legacy_events(
         token: str,
         route: str,
         statuses: list[dict[str, Any]],
+        saved: list[bool],
 ) -> AsyncIterator[dict[str, Any]]:
     """运行单 Agent 并把 done 事件补成统一结构；start 由外层统一发出。"""
     yield _agent_status("legacy", "running")
@@ -424,6 +428,7 @@ async def _legacy_events(
                 route,
                 statuses + [{"agent": "legacy", "status": "ok"}],
             )
+            saved[0] = True
             data.update(payload)
             yield _agent_status("legacy", "done")
             yield event

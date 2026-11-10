@@ -71,6 +71,7 @@ async def test_expert_parses_json_and_data_result(monkeypatch):
     assert result["answer"].startswith("结合你的数据")
     assert "今天积分 25" in captured["prompt"]
     assert result["needsData"] is False
+    assert result["available"] is True
 
 
 async def test_expert_falls_back_when_llm_fails(monkeypatch):
@@ -82,5 +83,6 @@ async def test_expert_falls_back_when_llm_fails(monkeypatch):
     result = await expert_module.answer_question("你好", "")
 
     assert "暂时无法回答" in result["answer"]
+    assert result["available"] is False
     assert result["needsData"] is False
     assert result["needsSafety"] is False

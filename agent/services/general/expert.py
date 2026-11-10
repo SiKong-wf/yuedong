@@ -60,6 +60,7 @@ async def answer_question(
             raise ValueError("General Expert 没有返回 answer")
         sources = data.get("sources")
         return {
+            "available": True,
             "answer": answer[:1000],
             "sources": [str(item) for item in sources] if isinstance(sources, list) else [],
             "needsData": bool(data.get("needsData")),
@@ -69,6 +70,7 @@ async def answer_question(
     except Exception:
         logger.exception("General Expert 回答失败")
         return {
+            "available": False,
             "answer": "我暂时无法回答这个问题，请稍后再试。",
             "sources": [],
             "needsData": False,

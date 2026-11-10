@@ -519,3 +519,57 @@ async def test_safety_and_training_routes_use_legacy_agent(
     assert events[-1]["data"]["answer"] == "legacy training"
     assert fake_data.calls == []
     assert fake_general.calls == []
+
+
+async def test_data_unavailable_returns_partial_without_legacy(
+        fake_client: FakeMemoryClient,
+        monkeypatch,
+) -> None:
+    """Data 返回 available=false 时给部分回答，不再回退单 Agent 重复查询。"""
+    fake_data = FakeDataClient()
+    fake_data.result = {
+        "available": False,
+        "summary": "暂时无法查询你的运动数据，请稍后再试。",
+        "facts": [],
+        "toolCalls": [],
+        "latencyMs": 3,
+    }
+    monkeypatch.setattr(chat_service, "route_query", lambda message: _route("data"))
+    monkeypatch.setattr(chat_service, "data_client", fake_data)
+
+    async def fail_stream_agent(*args, **kwargs):
+        raise AssertionError("available=false 时不应回退单 Agent")
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(chat_service, "stream_agent", fail_stream_agent)
+
+    events = [event async for event in chat_service.chat_events(_prepared(), "tok")]
+
+    done = events[-1]["data"]
+    assert done["answer"].startswith("暂时无法查询")
+    assert done["expert_statuses"][0]["status"] == "failed"
+    assert fake_client.complete_calls[0]["status"] == "completed"
+
+
+async def test_general_transport_error_falls_back_to_legacy(
+        fake_client: FakeMemoryClient,
+        monkeypatch,
+) -> None:
+    """General 传输异常时回退单 Agent，避免用户拿不到任何回答。"""
+    fake_general = FakeGeneralClient([httpx.ConnectError("general down")])
+    monkeypatch.setattr(chat_service, "route_query", lambda message: _route("general"))
+    monkeypatch.setattr(chat_service, "general_client", fake_general)
+
+    async def fake_stream_agent(message, token, history=None, **kwargs):
+        yield {"event": "start", "data": {}}
+        yield {"event": "done", "data": {"answer": "legacy fallback", "steps": []}}
+
+    monkeypatch.setattr(chat_service, "stream_agent", fake_stream_agent)
+
+    events = [event async for event in chat_service.chat_events(_prepared(), "tok")]
+
+    done = events[-1]["data"]
+    assert done["answer"] == "legacy fallback"
+    assert any(item["agent"] == "general" and item["status"] == "failed"
+               for item in done["expert_statuses"])
+    assert any(item["agent"] == "legacy" for item in done["expert_statuses"])

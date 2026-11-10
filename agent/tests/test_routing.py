@@ -11,7 +11,7 @@ from app import routing
         ("我今天多少积分", "data"),
         ("我的排名是多少", "data"),
         ("推荐一些商品", "data"),
-        ("我的训练记录", "data"),
+        ("我的运动记录", "data"),
         ("这周怎么安排训练", "training"),
         ("给我一个训练计划", "training"),
         ("膝盖疼能不能跑步", "safety"),
