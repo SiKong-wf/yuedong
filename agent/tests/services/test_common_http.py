@@ -63,6 +63,22 @@ async def test_request_injects_internal_headers_and_keeps_extra_headers():
     assert captured["x-custom"] == "1"
 
 
+async def test_request_timeout_override_applies_per_call():
+    """单次请求可覆盖超时（健康探测用 2 秒），且不影响客户端后续请求的默认超时。"""
+    seen: list[dict[str, float]] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.extensions["timeout"])
+        return httpx.Response(200, json={"ok": True})
+
+    client = ServiceClient("http://memory", timeout=30.0, transport=httpx.MockTransport(handler))
+    await client.request("GET", "/internal/health", timeout=2.0)
+    await client.request("GET", "/internal/memories")
+
+    assert seen[0]["connect"] == 2.0
+    assert seen[1]["connect"] == 30.0
+
+
 async def test_request_rejects_caller_spoofing_of_reserved_headers():
     """调用方伪造保留头（含大小写变体）必须被丢弃，内部头获胜且不产生重复。"""
     seen: dict[str, httpx.Headers] = {}

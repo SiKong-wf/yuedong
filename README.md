@@ -26,8 +26,9 @@
 | `yuedong-sport` | 8082 | 运动类型、积分规则、运动记录、审核 |
 | `yuedong-points` | 8083 | 积分、签到、赛季总榜、榜单重建 |
 | `yuedong-product` | 8084 | 运动产品、优惠券、订单、模拟支付 |
-| `yuedong-agent` | 8090 | FastAPI AI 教练、DeepSeek、SSE |
-| `yuedong-mcp` | 8091 | MCP 只读工具服务、pgvector 知识库检索 |
+| `yuedong-agent` | 8090 | Coordinator：FastAPI AI 教练、DeepSeek、SSE、对外 `/agent/**` |
+| `yuedong-mcp` | 8091 | MCP 只读工具服务，知识检索经 Memory Service 代理 |
+| `yuedong-memory` | 8092 | Memory Service：会话、消息、长期记忆、归档与记忆任务 worker，唯一访问 `yuedong_agent` 库 |
 | `yuedong-web` | 5173 | Vue 3 + Element Plus 前端 |
 
 ## 架构
@@ -42,18 +43,22 @@ yuedong-gateway :8080
   |-- /api/points, /api/boards   -> yuedong-points :8083 -> yuedong_points
   |-- /api/products, /api/orders -> yuedong-product:8084 -> yuedong_product
 
-yuedong-agent :8090（FastAPI）
+yuedong-agent :8090（Coordinator，FastAPI）
   |-- DeepSeek OpenAI 兼容接口（SSE 流式）
+  |-- 内部 HTTP（X-Internal-Token）--> yuedong-memory :8092
+  |                                      |-- 会话、消息、摘要、长期记忆、归档
+  |                                      |-- 记忆任务 worker（抽取/摘要/维护/归档）
+  |                                      |-- PostgreSQL + pgvector（yuedong_agent）
+  |                                      |-- knowledge_chunk 向量检索
   |-- MCP Client --(Streamable HTTP)--> yuedong-mcp :8091
-  |                                        |-- 只读工具
-  |                                        |-- PostgreSQL + pgvector 知识库（HNSW）
-  |                                        |-- httpx -> Gateway
+                                           |-- 只读工具
+                                           |-- httpx -> Gateway
 
 Nacos：服务注册发现
 RabbitMQ：运动记录 -> 积分异步链路
 Redis：登录限流、积分日上限、签到 BitMap、赛季总榜 ZSet
 MySQL：业务微服务一服务一库
-PostgreSQL + pgvector：Agent 会话、摘要、长期记忆与知识库
+PostgreSQL + pgvector：Agent 会话、摘要、长期记忆与知识库（只有 Memory Service 直连）
 ```
 
 ## 页面预览
@@ -194,18 +199,32 @@ uv run alembic upgrade head
 uv run python scripts/ingest.py
 uv run python scripts/pgvector_smoke.py
 
-# 终端 1：MCP 工具服务 :8091
+# 终端 1：Memory Service :8092（唯一访问 yuedong_agent 库，进程内跑记忆任务 worker）
+uv run uvicorn services.memory.main:app --host 127.0.0.1 --port 8092
+
+# 终端 2：MCP 工具服务 :8091
 uv run python -m app.mcp_server
 
-# 终端 2：Agent :8090
+# 终端 3：Coordinator :8090（对外 /agent/**）
 uv run uvicorn app.main:app --host 127.0.0.1 --port 8090
 ```
 
+启动顺序必须是 Memory Service → MCP → Coordinator：Coordinator 的健康检查与会话接口都依赖 Memory Service，MCP 工具在对话时才会被调用。三个进程共用 `.env` 里的 `INTERNAL_TOKEN`（本地默认 `dev-internal-token`），每个进程可用 `SERVICE_NAME` 标识自己的身份（`coordinator` / `memory` / `mcp`）。
+
 Agent 的 `/agent/**` 现在通过网关访问，网关校验 JWT 后注入 `X-User-Id`，Agent 不再信任前端直接传的用户身份。前端 Vite 的 `/agent` 代理已指向网关 8080。
 
-也可以直接执行 `agent\start-agent.bat`，会同时启动 MCP 与 Agent。
+也可以直接执行 `agent\start-agent.bat`，会按 Memory Service → MCP → Coordinator 的顺序启动三者。
 
 前端入口：http://127.0.0.1:5173/assistant
+
+冒烟验证（服务都已启动后执行，使用测试用户 999999，不调用 LLM）：
+
+```bash
+cd agent
+uv run python scripts/phase0_smoke.py
+```
+
+会话生成租约（抢占/续租/释放/旧 token 失效）的行为由 `agent/tests/services/test_memory_api.py` 覆盖，原来的 `scripts/lease_smoke.py` 直连数据库、且依赖已改为字典的 `PreparedChat`，已删除维护。
 
 工具选择评测：
 
@@ -220,18 +239,21 @@ uv run python eval/run_eval.py
 
 - `POST /agent/chat`：同步返回完整回答（兜底/调试用）
 - `POST /agent/chat/stream`：SSE 流式返回，事件依次为 `start -> tool -> delta -> done`
-- `GET /agent/health`：模型、LLM key、MCP 地址、会话库
+- `GET /agent/health`：返回 `status`（`UP` / `DEGRADED`）、`model`、`llm_configured`、`memory`（`UP` / `DOWN`）；Memory Service 探测使用 2 秒短超时，失败只降级不拖垮自身
 - `GET /agent/conversations`：当前用户会话列表
+- `POST /agent/conversations`：新建空会话，返回会话对象（前端先拿 id 再发消息）
 - `GET /agent/conversations/{id}/messages`：历史消息分页
 - `PATCH /agent/conversations/{id}`：重命名
 - `DELETE /agent/conversations/{id}`：软删除 → 后台归档 → 归档成功后清理会话正文（长期记忆保留）
+- `POST /agent/conversations/{id}/archive`：手动触发归档，返回 `jobId` 供前端轮询
+- `GET /agent/conversations/{id}/archive`：查询最新归档快照元数据，没有记录时返回 404
 - `GET /agent/memories`：查看当前用户长期记忆
 - `POST /agent/memories/forget-preview`：用自然语言查找待忘记忆候选，不直接删除
 - `DELETE /agent/memories/{id}`：删除某条长期记忆
 
 ### P0 会话记忆
 
-- 对话默认保存到 PostgreSQL `yuedong_agent`
+- 对话默认保存到 PostgreSQL `yuedong_agent`，由 Memory Service（:8092）独占读写，Coordinator 只做代理与 LLM/工具编排
 - 每次请求加载最近 12 条消息作为上下文，支持多轮连续对话
 - 会话归属只认网关注入的 `X-User-Id`，跨用户访问返回 404
 - 同一会话并发生成返回 409，`client_message_id` 防重复提交

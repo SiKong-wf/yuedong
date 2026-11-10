@@ -3,9 +3,9 @@
 在架构中的角色：多 Agent 拆分后数据库归 Memory Service 独占，Coordinator 不再直接访问
 conversation/message/agent_memory/agent_archive 表，而是通过这些内部接口完成列表、新建、
 改名、软删除、归档、记忆查询与 forget。行为与旧 app/main.py 的对外接口保持一致，
-序列化字段也沿用前端的驼峰结构，后续 Coordinator 只需做透明代理。
+序列化字段也沿用前端的驼峰结构，Coordinator 只做透明代理。
 
-被谁调用：Coordinator 的 app/memory_service_client.py（后续任务），以及 MCP 的知识检索链路。
+被谁调用：Coordinator 的 app/memory_service_client.py，以及 MCP 的知识检索链路。
 依赖：app.db.SessionLocal、app.memory.repository（会话/消息）、
 app.memory.memory_repository（长期记忆）、app.memory.job_repository（归档任务）、
 app.memory.forget（forget 候选）。

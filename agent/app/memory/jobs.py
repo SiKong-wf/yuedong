@@ -3,7 +3,7 @@
 在架构中的角色：与 HTTP 链路解耦的异步执行器。对话结束只入队，worker 在后台慢慢处理，
 因此 LLM 抽取变慢或失败不会影响用户等待回答。
 
-被谁调用：app/main.py startup 时以 asyncio 任务启动。
+被谁调用：services/memory/main.py 的 lifespan 以 asyncio 任务启动 worker_loop。
 依赖：job_repository（claim/complete/fail）、extractor、summarizer、maintenance、
 consolidation、archive_service。
 """

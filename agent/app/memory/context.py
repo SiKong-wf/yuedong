@@ -3,7 +3,7 @@
 在架构中的角色：上下文预算的唯一出口。优先级为 长期记忆 > 会话摘要 > 最近消息，
 最后按字符预算从最旧的消息开始裁剪，保证不超模型窗口。
 
-被谁调用：chat_service.prepare_chat（每轮对话开始前）。
+被谁调用：services/memory/api_chat.py 的 prepare 步骤（每轮对话开始前由 Memory Service 构建）。
 依赖：memory_repository（向量召回）、repository.MessageRepository、embeddings。
 """
 

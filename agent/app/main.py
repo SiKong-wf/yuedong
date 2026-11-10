@@ -79,6 +79,9 @@ async def _proxy(call, *args, **kwargs):
     Memory Service 的 4xx/5xx 不再由本进程解释：状态码原样透传，detail 优先取上游 JSON
     里的 detail（会话不存在、记忆不存在等中文提示），解析失败或缺失时回退为通用文案，
     避免代理层把业务错误统一压成 500。
+
+    传输层异常（连接拒绝、超时等）不在此处改写，保持原样冒泡为 500：这类失败说明依赖
+    服务不可用，与业务错误区分开，排查时应先看 Memory Service 是否在线。
     """
     try:
         return await call(*args, **kwargs)
@@ -100,14 +103,15 @@ async def health() -> dict:
     """健康检查：探测 Memory Service，返回模型、LLM 配置与记忆服务连通性。
 
     Memory Service 不可用时自身仍算存活，但整体标记为 DEGRADED，便于网关/监控区分
-    “进程挂了”和“依赖挂了”。
+    “进程挂了”和“依赖挂了”。探测用 2 秒短超时，避免对端卡住时健康检查被全局超时拖住；
+    失败原因写 warning 日志，避免只剩一个 DOWN 无从排查。
     """
     memory = "DOWN"
     try:
-        await memory_client.get("/internal/health")
+        await memory_client.get("/internal/health", timeout=2.0)
         memory = "UP"
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.warning("Memory Service 健康检查失败：%s", exc)
     return {
         "status": "UP" if memory == "UP" else "DEGRADED",
         "model": settings.deepseek_model,

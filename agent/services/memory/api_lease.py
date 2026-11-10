@@ -3,7 +3,7 @@
 在架构中的角色：多 Agent 拆分后数据库归 Memory Service 独占，Coordinator 不能再直接改
 conversation 表，因此用 HTTP 租约接口代为执行抢占、心跳续租与释放。
 
-被谁调用：Coordinator 的 app/memory_service_client.py（后续任务）。
+被谁调用：Coordinator 的 app/memory_service_client.py。
 依赖：app.db.SessionLocal、ConversationRepository 的 acquire/renew/release_generation。
 """
 

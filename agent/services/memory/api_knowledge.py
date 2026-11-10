@@ -4,7 +4,7 @@
 连接与向量化模型，只把 search_knowledge 作为代理转发到这里；知识库入库同样由 Memory
 Service 启动时完成，保证只有一处写 knowledge_chunk。
 
-被谁调用：Coordinator 的 app/memory_service_client.py（后续任务）与 app/tools.py 的
+被谁调用：Coordinator 的 app/memory_service_client.py 与 app/tools.py 的
 search_knowledge（MCP 工具代理）。
 依赖：app.rag.rag_service（切块、向量化与 HNSW 检索）、services.common.auth。
 """

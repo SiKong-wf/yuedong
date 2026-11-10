@@ -4,11 +4,15 @@
 通用代理方法。测试边界：用假客户端替换 app.main.memory_client，并用 httpx.MockTransport
 接管真实客户端的传输层，全程不连数据库、不发真实网络请求。
 
-覆盖重点：请求参数与 body 透传、分页参数（含 None 过滤）、上游 404 透传而不是被压成
-500、健康检查对 Memory Service 状态聚合，以及非流式对话的租约失效映射。
+覆盖重点：请求参数与 body 透传、分页参数（含 None 过滤）、上游 404/409/422 透传而不是被
+压成 500、健康检查的短超时与对 Memory Service 状态聚合、代理路径与 Memory Service 路由的
+契约一致性，以及非流式对话的租约失效映射。
 """
 
+import ast
 import json
+import re
+from pathlib import Path
 
 import httpx
 import pytest
@@ -19,6 +23,7 @@ from app.chat_errors import LeaseLost
 from app.config import settings
 from app.main import app
 from app.memory_service_client import MemoryServiceClient
+from services.memory.main import app as memory_app
 
 # 网关注入的用户身份；用例只验证透传，不做真实鉴权
 HEADERS = {"X-User-Id": "999999"}
@@ -34,24 +39,49 @@ def _status_error(status_code: int, detail) -> httpx.HTTPStatusError:
 class FakeMemoryClient:
     """按 (method, path) 预置返回或异常的假客户端，并记录每次调用。
 
-    调用记录格式为 (method, path, params, payload)，payload 取 None 表示该请求没有 body。
+    调用记录格式为 (method, path, params, payload)，payload 取 None 表示该请求没有 body；
+    GET 的 timeout 单独记在 get_timeouts 里，便于断言健康探测使用了短超时。
     """
 
     def __init__(self) -> None:
         self.calls: list[tuple[str, str, dict | None, dict | None]] = []
+        self.get_timeouts: list[tuple[str, float | None]] = []
         self.results: dict[tuple[str, str], dict] = {}
         self.errors: dict[tuple[str, str], Exception] = {}
 
-    async def get(self, path: str, params: dict | None = None) -> dict:
+    async def get(
+            self,
+            path: str,
+            params: dict | None = None,
+            timeout: float | None = None,
+    ) -> dict:
+        self.get_timeouts.append((path, timeout))
         return self._handle("GET", path, params=params)
 
-    async def post(self, path: str, payload: dict | None = None, params: dict | None = None) -> dict:
+    async def post(
+            self,
+            path: str,
+            payload: dict | None = None,
+            params: dict | None = None,
+            timeout: float | None = None,
+    ) -> dict:
         return self._handle("POST", path, params=params, payload=payload)
 
-    async def patch(self, path: str, payload: dict | None = None, params: dict | None = None) -> dict:
+    async def patch(
+            self,
+            path: str,
+            payload: dict | None = None,
+            params: dict | None = None,
+            timeout: float | None = None,
+    ) -> dict:
         return self._handle("PATCH", path, params=params, payload=payload)
 
-    async def delete(self, path: str, params: dict | None = None) -> dict:
+    async def delete(
+            self,
+            path: str,
+            params: dict | None = None,
+            timeout: float | None = None,
+    ) -> dict:
         return self._handle("DELETE", path, params=params)
 
     def _handle(
@@ -254,6 +284,137 @@ def test_health_degrades_when_memory_down(client, fake_client: FakeMemoryClient)
     body = response.json()
     assert body["status"] == "DEGRADED"
     assert body["memory"] == "DOWN"
+
+
+def test_health_probe_uses_short_timeout(client, fake_client: FakeMemoryClient) -> None:
+    """健康探测固定用 2 秒超时，避免 Memory Service 卡住时拖垮整条健康检查。"""
+    fake_client.results[("GET", "/internal/health")] = {"status": "UP"}
+
+    response = client.get("/agent/health")
+
+    assert response.status_code == 200
+    assert fake_client.get_timeouts == [("/internal/health", 2.0)]
+
+
+def test_conflict_detail_passthrough(client, fake_client: FakeMemoryClient) -> None:
+    """上游 409 的结构化 detail（code/message）原样透传，供前端区分租约冲突类型。"""
+    detail = {"code": "LEASE_BUSY", "message": "该会话正在生成回复"}
+    fake_client.errors[("POST", "/internal/conversations/c1/archive")] = _status_error(409, detail)
+
+    response = client.post("/agent/conversations/c1/archive", headers=HEADERS)
+
+    assert response.status_code == 409
+    assert response.json()["detail"] == detail
+
+
+def test_validation_error_list_detail_passthrough(client, fake_client: FakeMemoryClient) -> None:
+    """上游 422 的校验错误是列表结构，代理层不能把它改写成字符串或 500。"""
+    detail = [
+        {
+            "loc": ["query", "limit"],
+            "msg": "Input should be less than or equal to 100",
+            "type": "less_than_equal",
+        },
+    ]
+    fake_client.errors[("GET", "/internal/conversations")] = _status_error(422, detail)
+
+    response = client.get("/agent/conversations", headers=HEADERS)
+
+    assert response.status_code == 422
+    assert response.json()["detail"] == detail
+
+
+def test_transport_failure_surfaces_as_500(fake_client: FakeMemoryClient) -> None:
+    """Memory Service 连不上时保留现有 500 行为，不做额外改写。
+
+    `_proxy` 只解释 HTTPStatusError；httpx.ConnectError 属于依赖不可用，保持原样冒泡，
+    由 uvicorn 统一记日志并返回 500。这里用 raise_server_exceptions=False 观察真实线上形态，
+    避免测试替身把异常直接抛给用例本身。
+    """
+    fake_client.errors[("GET", "/internal/conversations")] = httpx.ConnectError("连接被拒绝")
+
+    with TestClient(app, raise_server_exceptions=False) as error_client:
+        response = error_client.get("/agent/conversations", headers=HEADERS)
+
+    assert response.status_code == 500
+
+
+def _normalize_route_path(path: str) -> str:
+    """把路径参数名抹平，便于比较 Coordinator 与 Memory Service 的路径是否同构。"""
+    return re.sub(r"\{[^}/]+\}", "{}", path)
+
+
+def _render_proxy_path(node: ast.expr) -> str:
+    """把字符串字面量或 f-string 渲染成可比较的路径，占位符统一成 {}。"""
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return _normalize_route_path(node.value)
+    if isinstance(node, ast.JoinedStr):
+        parts: list[str] = []
+        for value in node.values:
+            if isinstance(value, ast.Constant):
+                parts.append(str(value.value))
+            else:
+                parts.append("{}")
+        return _normalize_route_path("".join(parts))
+    raise AssertionError(f"无法静态解析代理路径：{ast.dump(node)}")
+
+
+def _collect_proxy_calls() -> set[tuple[str, str]]:
+    """静态扫描 app/main.py，收集本层实际代理到 Memory Service 的 (方法, 路径)。
+
+    代理有两种写法：`_proxy(memory_client.get, "/internal/...")` 和健康检查里的
+    `memory_client.get("/internal/health")`，两种都要覆盖，否则漏检就是漏掉一个拼写错误。
+    """
+    source = Path(main_module.__file__).read_text(encoding="utf-8")
+    calls: set[tuple[str, str]] = set()
+    for node in ast.walk(ast.parse(source)):
+        if not isinstance(node, ast.Call):
+            continue
+        target = node.func
+        is_memory_attr = (
+                isinstance(target, ast.Attribute)
+                and isinstance(target.value, ast.Name)
+                and target.value.id == "memory_client"
+        )
+        if is_memory_attr and node.args:
+            calls.add((target.attr.upper(), _render_proxy_path(node.args[0])))
+        elif isinstance(target, ast.Name) and target.id == "_proxy" and len(node.args) >= 2:
+            client_ref = node.args[0]
+            if (
+                    isinstance(client_ref, ast.Attribute)
+                    and isinstance(client_ref.value, ast.Name)
+                    and client_ref.value.id == "memory_client"
+            ):
+                calls.add((client_ref.attr.upper(), _render_proxy_path(node.args[1])))
+    return calls
+
+
+def _memory_service_routes() -> set[tuple[str, str]]:
+    """Memory Service 实际注册的 (方法, 归一化路径) 集合。
+
+    走 OpenAPI schema 而不是遍历 app.routes：当前 FastAPI 版本把 include_router 的结果
+    包成内部包装对象，直接遍历拿不到子路由的 path/methods。
+    """
+    schema = memory_app.openapi()
+    return {
+        (method.upper(), _normalize_route_path(path))
+        for path, operations in schema["paths"].items()
+        for method in operations
+    }
+
+
+def test_all_proxy_paths_exist_in_memory_service() -> None:
+    """路由契约：Coordinator 代理的每个 (方法, 路径) 都必须在 Memory Service 里存在。
+
+    这条用例专门抓 `/internal/memories` 写成 `/internal/memory` 之类的笔误：这种错误在
+    单测里因为假客户端按字符串匹配而无法暴露，只会在联调时变成 404。
+    """
+    proxy_calls = _collect_proxy_calls()
+    # 至少有会话、消息、记忆、归档、健康检查这些代理，防止扫描逻辑失效后空集合误通过
+    assert len(proxy_calls) >= 11
+
+    missing = proxy_calls - _memory_service_routes()
+    assert not missing, f"Coordinator 代理了 Memory Service 不存在的接口：{sorted(missing)}"
 
 
 def test_chat_maps_lease_lost_to_409(client, monkeypatch) -> None:

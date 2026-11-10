@@ -3,7 +3,7 @@
 在架构中的角色：上下文预算逻辑（长期记忆 + 摘要 + 最近消息）留在 Memory Service，Coordinator
 只拿到最终 messages 列表，避免两边各写一套裁剪规则导致口径漂移。
 
-被谁调用：Coordinator 的 app/memory_service_client.py（后续任务）。
+被谁调用：Coordinator 的 app/memory_service_client.py。
 依赖：app.db.SessionLocal、ConversationRepository.get（归属校验）、app.memory.context.build_context。
 """
 

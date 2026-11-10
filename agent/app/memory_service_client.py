@@ -45,27 +45,57 @@ class MemoryServiceClient(ServiceClient):
         response.raise_for_status()
         return response.json()
 
-    async def get(self, path: str, params: dict | None = None) -> dict:
-        """代理 GET 内部接口，查询参数见 `_query` 的 None 过滤规则。"""
-        response = await self.request("GET", path, params=_query(params))
+    async def get(
+            self,
+            path: str,
+            params: dict | None = None,
+            timeout: float | None = None,
+    ) -> dict:
+        """代理 GET 内部接口，查询参数见 `_query` 的 None 过滤规则。
+
+        timeout 透传给 ServiceClient：健康探测用 2 秒短超时，避免 Memory Service 卡住时
+        健康检查被全局超时拖住；普通查询不传即沿用默认超时。
+        """
+        response = await self.request("GET", path, params=_query(params), timeout=timeout)
         response.raise_for_status()
         return response.json()
 
-    async def post(self, path: str, payload: dict | None = None, params: dict | None = None) -> dict:
+    async def post(
+            self,
+            path: str,
+            payload: dict | None = None,
+            params: dict | None = None,
+            timeout: float | None = None,
+    ) -> dict:
         """代理 POST 内部接口，body 缺省为空对象，避免上游把 null 当成非法请求体。"""
-        response = await self.request("POST", path, json=payload or {}, params=_query(params))
+        response = await self.request(
+            "POST", path, json=payload or {}, params=_query(params), timeout=timeout,
+        )
         response.raise_for_status()
         return response.json()
 
-    async def patch(self, path: str, payload: dict | None = None, params: dict | None = None) -> dict:
+    async def patch(
+            self,
+            path: str,
+            payload: dict | None = None,
+            params: dict | None = None,
+            timeout: float | None = None,
+    ) -> dict:
         """代理 PATCH 内部接口，语义同 post。"""
-        response = await self.request("PATCH", path, json=payload or {}, params=_query(params))
+        response = await self.request(
+            "PATCH", path, json=payload or {}, params=_query(params), timeout=timeout,
+        )
         response.raise_for_status()
         return response.json()
 
-    async def delete(self, path: str, params: dict | None = None) -> dict:
+    async def delete(
+            self,
+            path: str,
+            params: dict | None = None,
+            timeout: float | None = None,
+    ) -> dict:
         """代理 DELETE 内部接口；删除语义的参数（如 userId）走 query。"""
-        response = await self.request("DELETE", path, params=_query(params))
+        response = await self.request("DELETE", path, params=_query(params), timeout=timeout)
         response.raise_for_status()
         return response.json()
 

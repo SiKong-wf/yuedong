@@ -1,10 +1,11 @@
 """会话与消息仓储：软删除、生成锁、seq 递增和幂等写入都在这里落地。
 
-在架构中的角色：chat_service 与 API 层的数据访问出口，所有查询都强制带 user_id，
+在架构中的角色：Memory Service 的数据访问出口，所有查询都强制带 user_id，
 把越权访问挡在 SQL 条件里而不是依赖调用方自觉。
 
-被谁调用：app/main.py（列表/详情/重命名/删除）、chat_service（准备与落库）、
-memory/context.py（取最近消息）。
+被谁调用：services/memory/api_memory.py（列表/详情/重命名/删除）、api_context.py、
+api_lease.py、api_chat.py，以及 memory/context.py（取最近消息）。
+app/chat_service.py 已改为调用 Memory Service，不再直接使用本模块。
 依赖：models.Conversation / models.Message。
 """
 

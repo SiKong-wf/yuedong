@@ -55,8 +55,13 @@ class ServiceClient:
             params: dict[str, Any] | None = None,
             headers: dict[str, str] | None = None,
             request_id_value: str | None = None,
+            timeout: float | None = None,
     ) -> httpx.Response:
-        """发起一次内部调用，返回原始 Response 由调用方决定状态码处理。"""
+        """发起一次内部调用，返回原始 Response 由调用方决定状态码处理。
+
+        timeout 为单次请求的覆盖值：健康探测等短平快调用传入更小超时，避免被全局
+        30 秒拖住；不传时沿用客户端创建时的超时，保持既有调用点行为不变。
+        """
         # 先剔除调用方的保留头（含大小写变体），再写入权威内部头，保证内部头必胜
         merged = {
             key: value
@@ -66,7 +71,7 @@ class ServiceClient:
         merged.update(self.headers(request_id_value))
         async with httpx.AsyncClient(
                 base_url=self.base_url,
-                timeout=self.timeout,
+                timeout=timeout if timeout is not None else self.timeout,
                 transport=self.transport,
         ) as client:
             return await client.request(method, path, json=json, params=params, headers=merged)

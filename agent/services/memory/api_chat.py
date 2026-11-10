@@ -5,7 +5,7 @@
 prepare（找/建会话、幂等检查、抢租约、构建上下文、落库用户消息）→ Coordinator 生成回答 →
 complete（落库助手消息、投递记忆抽取与摘要任务）→ release（释放生成租约）。
 
-被谁调用：Coordinator 的 app/memory_service_client.py（后续任务）。
+被谁调用：Coordinator 的 app/memory_service_client.py。
 依赖：app.db.SessionLocal、app.memory.context.build_context、
 app.memory.repository（ConversationRepository/MessageRepository/LeaseLost）、
 app.memory.job_repository.JobRepository。

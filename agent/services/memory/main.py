@@ -5,7 +5,7 @@
 内部 HTTP（X-Internal-Token 鉴权）调用，自身不再直连数据库。worker 与 HTTP 链路解耦，
 对话完成只入队，记忆抽取/摘要/维护在后台慢慢处理。
 
-被谁调用：Coordinator 的 app/memory_service_client.py（后续任务）。
+被谁调用：Coordinator 的 app/memory_service_client.py。
 依赖：app.db.SessionLocal、app.config.settings、app.memory.jobs.worker_loop、
 app.rag.rag_service（知识库入库）、services.common.auth、api_lease、api_context、
 api_chat、api_memory、api_knowledge。
