@@ -2,7 +2,9 @@
 REM 仅启动 Agent 相关进程，适合单独调试；全链路启动请用仓库根目录的 start-services.bat
 REM Phase 1 起拆成五个进程：Memory Service（唯一访问 yuedong_agent 库）、MCP 工具、
 REM Data Expert（8093）、General Expert（8096）与对外 Coordinator（8090，/agent/**）。
-REM 启动顺序：Memory -> MCP -> Data -> General -> Coordinator，Coordinator 依赖前四个。
+REM Phase 2 再增加 Safety Expert（8094）与 Training Expert（8095）。
+REM 启动顺序：Memory -> MCP -> Data -> General -> Safety -> Training -> Coordinator，
+REM Coordinator 依赖前六个；Safety/Training 依赖 Memory 的只读接口。
 REM 前置中间件：Docker 中的 yuedong-postgres（PostgreSQL + pgvector）需已创建，脚本只负责 start
 cd /d C:\Users\86189\Desktop\yuedong\agent
 REM 首次运行复制 .env.example 为 .env，需自行填写 DEEPSEEK_API_KEY 等配置
@@ -28,5 +30,11 @@ timeout /t 3 /nobreak >nul
 REM 4. General Expert（8096）：通用问答，不访问 MCP
 start "yuedong-general" cmd /c "set SERVICE_NAME=general&& %CD%\.venv\Scripts\python.exe -m uvicorn services.general.main:app --host 127.0.0.1 --port 8096"
 timeout /t 3 /nobreak >nul
-REM 5. 最后起 Coordinator（8090），前台运行便于查看日志
+REM 5. Safety Expert（8094）：伤病/风险判断，只读记忆与知识库
+start "yuedong-safety" cmd /c "set SERVICE_NAME=safety&& %CD%\.venv\Scripts\python.exe -m uvicorn services.safety.main:app --host 127.0.0.1 --port 8094"
+timeout /t 3 /nobreak >nul
+REM 6. Training Expert（8095）：结构化训练计划
+start "yuedong-training" cmd /c "set SERVICE_NAME=training&& %CD%\.venv\Scripts\python.exe -m uvicorn services.training.main:app --host 127.0.0.1 --port 8095"
+timeout /t 3 /nobreak >nul
+REM 7. 最后起 Coordinator（8090），前台运行便于查看日志
 .venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8090

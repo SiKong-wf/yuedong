@@ -1,12 +1,13 @@
 """一次对话的完整生命周期编排。
 
 流程：prepare_chat 经 Memory Service 做前置准备（找/建会话、幂等检查、抢生成锁、构建
-上下文、落库用户消息）→ chat_events 先路由，再按路由交给 Data/General 专家，未覆盖的
-场景回退单 Agent；无论哪条链路都经 complete 落库助手消息 → finally 经 release 释放生成锁。
+上下文、落库用户消息）→ chat_events 先路由，再按路由交给 Data/Safety/Training/General
+专家组合，未覆盖或专家不可用的场景回退单 Agent；无论哪条链路都经 complete 落库助手消息
+→ finally 经 release 释放生成锁。
 记忆抽取与摘要任务由 Memory Service 在 complete 内同事务投递，Coordinator 不再直接访问会话库。
 
 被谁调用：app/main.py 的 /agent/chat 与 /agent/chat/stream。
-依赖：agent.stream_agent、routing.route_query、expert_client 的专家客户端、
+依赖：agent.stream_agent、routing.route_query、expert_client 的专家客户端、safety_guard、
 config.settings、memory_service_client、chat_errors、httpx。
 """
 
@@ -28,9 +29,10 @@ from .chat_errors import (
     LeaseLost,
 )
 from .config import settings
-from .expert_client import data_client, general_client
+from .expert_client import data_client, general_client, safety_client, training_client
 from .memory_service_client import memory_client
 from .routing import RouteDecision, route_query
+from .safety_guard import conservative_safety, find_violation, safety_answer
 
 logger = logging.getLogger(__name__)
 
@@ -102,11 +104,12 @@ async def prepare_chat(
 
 
 async def chat_events(prepared: PreparedChat, token: str) -> AsyncIterator[dict[str, Any]]:
-    """路由后把请求交给 Data/General/单 Agent，并统一落库与释放租约。
+    """路由后把请求交给专家组合或单 Agent，并统一落库与释放租约。
 
     事件顺序：start -> route -> agent_status -> delta/tool* -> done|error。
-    Data/General 失败、safety/training 路由、General 判定需要安全评估时回退 legacy
-    单 Agent，保证 Phase 1 在专家服务未覆盖的场景不回归。
+    safety 只调 Safety；training 先并行 Data+Safety，Safety 放行后再调 Training；
+    general 可补调 Data/Safety 一轮。Data/General 传输异常或未知路由回退 legacy 单 Agent。
+    Safety 自身不可用时返回保守拒答，不回退普通单 Agent，避免安全场景失去兜底。
     """
     conversation = prepared.conversation
     conversation_id = conversation["id"]
@@ -146,6 +149,71 @@ async def chat_events(prepared: PreparedChat, token: str) -> AsyncIterator[dict[
                 payload = await _done_payload(prepared, answer, steps, decision.route, [status])
                 saved[0] = True
                 yield {"event": "done", "data": payload}
+        elif decision.route == "safety":
+            # Safety 路由只做安全评估，文案由 safety_guard 确定性生成
+            yield _agent_status("safety", "running")
+            safety_result, safety_status = await _run_safety(prepared, brief)
+            yield _agent_status("safety", safety_status["status"])
+            answer = safety_answer(safety_result)
+            partial = answer
+            yield {"event": "delta", "data": {"content": answer}}
+            payload = await _done_payload(
+                prepared, answer, [], decision.route, [safety_status],
+            )
+            saved[0] = True
+            yield {"event": "done", "data": payload}
+        elif decision.route == "training":
+            # Data 与 Safety 无依赖，并行调用；Safety 否决时不再调用 Training
+            yield _agent_status("data", "running")
+            yield _agent_status("safety", "running")
+            (data_answer, data_steps, data_status, data_raw), (safety_result, safety_status) = (
+                await asyncio.gather(
+                    _run_data(prepared, token, brief),
+                    _run_safety(prepared, brief),
+                )
+            )
+            yield _agent_status(
+                "data", data_status["status"], latencyMs=data_status.get("latencyMs"),
+            )
+            yield _agent_status("safety", safety_status["status"])
+            statuses = [data_status, safety_status]
+            if not safety_result.get("allowed"):
+                answer = safety_answer(safety_result)
+            else:
+                yield _agent_status("training", "running")
+                training_result, training_status = await _run_training(
+                    prepared, brief, data_raw, safety_result,
+                )
+                statuses.append(training_status)
+                # 不只相信 Training 的 respectsConstraints，再做一次确定性冲突检查
+                trained_ok = bool(
+                    training_result
+                    and training_result.get("plan")
+                    and training_result.get("respectsConstraints")
+                    and not find_violation(training_result["plan"], safety_result)
+                )
+                if trained_ok:
+                    answer = _training_answer(training_result, safety_result)
+                    yield _agent_status("training", "ok")
+                else:
+                    # Training 自称合规但最终检查失败时，done 里的状态也要改成 failed
+                    statuses[-1] = {"agent": "training", "status": "failed"}
+                    if training_result is None:
+                        answer = "训练计划生成失败，先按以下安全限制调整：\n" + safety_answer(safety_result)
+                    else:
+                        answer = "训练计划未通过安全检查，先按以下限制调整：\n" + safety_answer(safety_result)
+                    yield _agent_status("training", "failed")
+            partial = answer
+            yield {"event": "delta", "data": {"content": answer}}
+            payload = await _done_payload(
+                prepared,
+                answer,
+                data_steps if data_answer is not None else [],
+                decision.route,
+                statuses,
+            )
+            saved[0] = True
+            yield {"event": "done", "data": payload}
         elif decision.route == "general":
             yield _agent_status("general", "running")
             answer, steps, statuses = await _run_general(prepared, token, brief)
@@ -155,7 +223,8 @@ async def chat_events(prepared: PreparedChat, token: str) -> AsyncIterator[dict[
                         partial += event["data"].get("content", "")
                     yield event
             else:
-                last_status = statuses[-1]["status"] if statuses else "ok"
+                general_statuses = [item for item in statuses if item.get("agent") == "general"]
+                last_status = general_statuses[-1]["status"] if general_statuses else "ok"
                 yield _agent_status("general", last_status)
                 partial = answer
                 yield {"event": "delta", "data": {"content": answer}}
@@ -163,7 +232,7 @@ async def chat_events(prepared: PreparedChat, token: str) -> AsyncIterator[dict[
                 saved[0] = True
                 yield {"event": "done", "data": payload}
         else:
-            # Phase 1 尚未上线 Safety/Training：直接回退单 Agent
+            # 未知/legacy 路由：走单 Agent，保证兜底链路仍然可用
             async for event in _legacy_events(prepared, token, decision.route, [], saved):
                 if event["event"] == "delta":
                     partial += event["data"].get("content", "")
@@ -329,14 +398,77 @@ async def _run_data(
     }, result
 
 
+async def _run_safety(
+        prepared: PreparedChat,
+        brief: str,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """调用 Safety Expert；transport 异常时返回保守拒答。"""
+    try:
+        result = await safety_client.review(
+            user_id=prepared.conversation["userId"],
+            query=prepared.user_message["content"],
+            conversation_brief=brief,
+        )
+    except Exception:
+        logger.exception("Safety Expert 调用失败")
+        return conservative_safety(), {"agent": "safety", "status": "failed"}
+    status = "ok" if result.get("riskLevel") != "unknown" else "failed"
+    return result, {"agent": "safety", "status": status}
+
+
+async def _run_training(
+        prepared: PreparedChat,
+        brief: str,
+        data_result: dict | None,
+        safety_result: dict,
+) -> tuple[dict[str, Any] | None, dict[str, Any]]:
+    """调用 Training Expert；transport 异常返回 None，由安全文案降级。"""
+    try:
+        result = await training_client.plan(
+            user_id=prepared.conversation["userId"],
+            query=prepared.user_message["content"],
+            conversation_brief=brief,
+            data_result=data_result,
+            safety_result=safety_result,
+        )
+    except Exception:
+        logger.exception("Training Expert 调用失败")
+        return None, {"agent": "training", "status": "failed"}
+    status = "ok" if result.get("plan") and result.get("respectsConstraints") else "failed"
+    return result, {"agent": "training", "status": status}
+
+
+def _training_answer(result: dict[str, Any], safety_result: dict[str, Any]) -> str:
+    """把 TrainingResult 转成最终文本，并附上 Safety 限制。"""
+    lines: list[str] = []
+    plan = str(result.get("plan") or "").strip()
+    rationale = str(result.get("rationale") or "").strip()
+    if plan:
+        lines.append(plan)
+    if rationale:
+        lines.append(f"安排依据：{rationale}")
+    constraints = [str(item) for item in safety_result.get("constraints") or [] if str(item).strip()]
+    if constraints:
+        lines.append("需要遵守：" + "；".join(constraints) + "。")
+    alternatives = [
+        str(item) for item in safety_result.get("safeAlternatives") or [] if str(item).strip()
+    ]
+    if alternatives:
+        lines.append("可替代动作：" + "；".join(alternatives) + "。")
+    lines.append("训练中如出现疼痛或不适，请立即停止并咨询专业人士。")
+    return "\n".join(lines)
+
+
 async def _run_general(
         prepared: PreparedChat,
         token: str,
         brief: str,
 ) -> tuple[str | None, list[dict[str, Any]], list[dict[str, Any]]]:
-    """调用 General Expert；needsData 最多补调一轮，needsSafety 回退 legacy。"""
+    """General 可补调 Data/Safety 一轮；Safety 否决优先，最多再调一次 General。"""
     statuses: list[dict[str, Any]] = []
     data_steps: list[dict[str, Any]] = []
+    data_raw: dict[str, Any] | None = None
+    safety_result: dict[str, Any] | None = None
     try:
         result = await general_client.answer(
             query=prepared.user_message["content"],
@@ -345,38 +477,59 @@ async def _run_general(
     except Exception:
         logger.exception("General Expert 调用失败")
         return None, [], [{"agent": "general", "status": "failed"}]
+
     statuses.append({
         "agent": "general",
         "status": "ok" if result.get("available", True) else "failed",
         "latencyMs": result.get("latencyMs"),
     })
+    needs_data = bool(result.get("needsData"))
+    needs_safety = bool(result.get("needsSafety"))
+    if not needs_data and not needs_safety:
+        answer = str(result.get("answer") or "").strip() or "暂时没有得到有效回答。"
+        return answer, [], statuses
 
-    if result.get("needsSafety"):
-        return None, [], statuses
-
-    if result.get("needsData"):
-        data_answer, data_steps, data_status, raw = await _run_data(prepared, token, brief)
+    # Data 与 Safety 互不依赖，本轮补调并行执行
+    tasks = []
+    if needs_data:
+        tasks.append(_run_data(prepared, token, brief))
+    if needs_safety:
+        tasks.append(_run_safety(prepared, brief))
+    gathered = await asyncio.gather(*tasks)
+    index = 0
+    if needs_data:
+        data_answer, data_steps, data_status, data_raw = gathered[index]
         statuses.append(data_status)
-        if data_answer is None:
-            return "暂时无法查询到你的运动数据，请稍后再试。", [], statuses
-        try:
-            result = await general_client.answer(
-                query=prepared.user_message["content"],
-                conversation_brief=brief,
-                data_result=raw,
-            )
-            statuses.append({
-                "agent": "general",
-                "status": "ok" if result.get("available", True) else "failed",
-                "latencyMs": result.get("latencyMs"),
-            })
-        except Exception:
-            logger.exception("General Expert 补调后回答失败")
-            return data_answer, data_steps, statuses
-        if result.get("needsSafety"):
-            return None, [], statuses
+        index += 1
+    if needs_safety:
+        safety_result, safety_status = gathered[index]
+        statuses.append(safety_status)
+
+    if safety_result is not None and not safety_result.get("allowed"):
+        return safety_answer(safety_result), data_steps, statuses
+
+    try:
+        result = await general_client.answer(
+            query=prepared.user_message["content"],
+            conversation_brief=brief,
+            data_result=data_raw,
+            safety_result=safety_result,
+        )
+        statuses.append({
+            "agent": "general",
+            "status": "ok" if result.get("available", True) else "failed",
+            "latencyMs": result.get("latencyMs"),
+        })
+    except Exception:
+        logger.exception("General Expert 补调后回答失败")
+        if needs_safety and safety_result is not None:
+            return safety_answer(safety_result), data_steps, statuses
+        return "暂时无法回答这个问题，请稍后再试。", data_steps, statuses
 
     answer = str(result.get("answer") or "").strip() or "暂时没有得到有效回答。"
+    # 最终回答若复述了被禁止动作，用安全文案兜底
+    if safety_result is not None and find_violation(answer, safety_result):
+        answer = safety_answer(safety_result)
     return answer, data_steps, statuses
 
 
