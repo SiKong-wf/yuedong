@@ -1,0 +1,27 @@
+name: agent-ci
+
+on:
+  push:
+    paths: ["agent/**", "compose.yaml", ".env.compose.example"]
+  pull_request:
+    paths: ["agent/**", "compose.yaml", ".env.compose.example"]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v3
+      - name: Install dependencies
+        working-directory: agent
+        run: uv sync --frozen
+      - name: Tests
+        working-directory: agent
+        run: uv run pytest -q
+      - name: Compile
+        working-directory: agent
+        run: uv run python -m compileall -q app services scripts tests
+      - name: Compose config
+        run: |
+          cp .env.compose.example .env.compose
+          docker compose --env-file .env.compose config >/dev/null
