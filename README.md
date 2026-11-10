@@ -162,7 +162,7 @@ npm run dev
 
 访问 http://127.0.0.1:5173
 
-也可以直接双击根目录 `start-services.bat` 启动五个后端服务和前端。
+也可以直接双击根目录 `start-services.bat` 启动四个 Java 服务、网关、Agent 的 Memory/MCP/Coordinator 三个进程和前端。
 
 ### Swagger
 

@@ -80,8 +80,8 @@ async def _proxy(call, *args, **kwargs):
     里的 detail（会话不存在、记忆不存在等中文提示），解析失败或缺失时回退为通用文案，
     避免代理层把业务错误统一压成 500。
 
-    传输层异常（连接拒绝、超时等）不在此处改写，保持原样冒泡为 500：这类失败说明依赖
-    服务不可用，与业务错误区分开，排查时应先看 Memory Service 是否在线。
+    传输层异常（连接拒绝、超时等）统一返回 503：这类失败说明依赖服务不可用，
+    与业务错误区分开，调用方可以重试；排查时应先看 Memory Service 是否在线。
     """
     try:
         return await call(*args, **kwargs)
@@ -96,6 +96,9 @@ async def _proxy(call, *args, **kwargs):
         if detail is None:
             detail = "Memory Service 请求失败"
         raise HTTPException(status_code=exc.response.status_code, detail=detail) from exc
+    except httpx.RequestError as exc:
+        logger.warning("Memory Service 不可用：%s", exc)
+        raise HTTPException(status_code=503, detail="Memory Service 不可用") from exc
 
 
 @app.get("/agent/health")
@@ -334,6 +337,9 @@ async def chat_stream(
         raise HTTPException(status_code=409, detail="重复的消息请求") from exc
     except LeaseLost as exc:
         raise HTTPException(status_code=409, detail="会话生成租约已失效，请重试") from exc
+    except httpx.RequestError as exc:
+        logger.warning("Memory Service 不可用：%s", exc)
+        raise HTTPException(status_code=503, detail="Memory Service 不可用") from exc
 
     async def events() -> AsyncIterator[str]:
         """把 chat_events 产生的事件逐个编码为 SSE 帧。"""
@@ -380,6 +386,9 @@ async def chat(
         raise HTTPException(status_code=409, detail=str(exc) or "请求冲突") from exc
     except AgentError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except httpx.RequestError as exc:
+        logger.warning("Memory Service 不可用：%s", exc)
+        raise HTTPException(status_code=503, detail="Memory Service 不可用") from exc
     except Exception as exc:
         logger.exception("Agent 调用失败")
         raise HTTPException(status_code=500, detail=f"Agent 调用失败：{exc}") from exc

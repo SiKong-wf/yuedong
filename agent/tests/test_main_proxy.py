@@ -324,19 +324,19 @@ def test_validation_error_list_detail_passthrough(client, fake_client: FakeMemor
     assert response.json()["detail"] == detail
 
 
-def test_transport_failure_surfaces_as_500(fake_client: FakeMemoryClient) -> None:
-    """Memory Service 连不上时保留现有 500 行为，不做额外改写。
+def test_transport_failure_surfaces_as_503(fake_client: FakeMemoryClient) -> None:
+    """Memory Service 连不上时返回 503，便于调用方区分依赖故障与业务错误。
 
-    `_proxy` 只解释 HTTPStatusError；httpx.ConnectError 属于依赖不可用，保持原样冒泡，
-    由 uvicorn 统一记日志并返回 500。这里用 raise_server_exceptions=False 观察真实线上形态，
-    避免测试替身把异常直接抛给用例本身。
+    `_proxy` 把 httpx.ConnectError/TimeoutException 统一映射为 503；这里用
+    raise_server_exceptions=False 观察真实线上形态，避免测试替身把异常直接抛给用例本身。
     """
     fake_client.errors[("GET", "/internal/conversations")] = httpx.ConnectError("连接被拒绝")
 
     with TestClient(app, raise_server_exceptions=False) as error_client:
         response = error_client.get("/agent/conversations", headers=HEADERS)
 
-    assert response.status_code == 500
+    assert response.status_code == 503
+    assert response.json()["detail"] == "Memory Service 不可用"
 
 
 def _normalize_route_path(path: str) -> str:

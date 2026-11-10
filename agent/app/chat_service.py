@@ -15,6 +15,7 @@ import logging
 import httpx
 
 from collections.abc import AsyncIterator
+from contextlib import aclosing
 from dataclasses import dataclass
 from typing import Any
 
@@ -158,7 +159,11 @@ async def chat_events(prepared: PreparedChat, token: str) -> AsyncIterator[dict[
         raise
     except LeaseLost:
         logger.warning("生成租约已失效 conversation=%s", conversation_id)
-        yield {"event": "error", "data": {"message": "该会话已由新的请求接管，请重试"}}
+        # 流式响应头已发出，只能用 error 事件告知客户端；code 供非流式链路还原为 409
+        yield {
+            "event": "error",
+            "data": {"message": "该会话已由新的请求接管，请重试", "code": "LEASE_LOST"},
+        }
     except Exception as exc:
         logger.exception("Agent 流式调用失败")
         # 同理：失败回答也要落库，shield 防止取消/超时打断写入
@@ -206,11 +211,15 @@ async def run_chat(
     """
     prepared = await prepare_chat(user_id, message, conversation_id, client_message_id)
     result: dict[str, Any] = {}
-    async for event in chat_events(prepared, token):
-        if event["event"] == "done":
-            result = event["data"]
-        elif event["event"] == "error":
-            raise RuntimeError(event["data"].get("message") or "Agent 调用失败")
+    # 用 aclosing 保证异常退出时也关闭异步生成器，触发 chat_events 的 finally 释放租约
+    async with aclosing(chat_events(prepared, token)) as events:
+        async for event in events:
+            if event["event"] == "done":
+                result = event["data"]
+            elif event["event"] == "error":
+                if event["data"].get("code") == "LEASE_LOST":
+                    raise LeaseLost(prepared.conversation["id"])
+                raise RuntimeError(event["data"].get("message") or "Agent 调用失败")
     if not result:
         raise RuntimeError("Agent 没有返回有效回答")
     return result

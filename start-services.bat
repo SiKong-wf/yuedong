@@ -1,5 +1,5 @@
 @echo off
-REM 一键启动本地全链路，启动顺序：四个业务服务、网关、Agent(MCP/HTTP)、前端
+REM 一键启动本地全链路，启动顺序：四个业务服务、网关、Agent(Memory/MCP/Coordinator)、前端
 REM 前置中间件（需提前安装并运行，本脚本不负责启动）：
 REM   MySQL 3306（四个业务库）、Redis 6379（榜单/签到/限流）、RabbitMQ 5672（计分消息）
 REM   Nacos 8848（服务注册）、Node.js（前端 npm run dev）
@@ -25,8 +25,11 @@ timeout /t 6 /nobreak >nul
 REM 网关最后启动：此时四个下游均已注册到 Nacos，避免首次路由 503
 start "yuedong-gateway" java -jar %BASE%\yuedong-gateway\target\yuedong-gateway-1.0.0.jar
 timeout /t 8 /nobreak >nul
-REM MCP 工具服务：首次运行从 .env.example 生成 .env，先执行 alembic 迁移再启动
-start "yuedong-mcp" cmd /c "cd /d %BASE%\agent && if not exist .env copy .env.example .env && .venv\Scripts\python.exe -m alembic upgrade head && .venv\Scripts\python.exe -m app.mcp_server"
+REM Memory Service（8092）：唯一访问 yuedong_agent 库，先迁移再启动，Coordinator 依赖它
+start "yuedong-memory" cmd /c "cd /d %BASE%\agent && if not exist .env copy .env.example .env && .venv\Scripts\python.exe -m alembic upgrade head && .venv\Scripts\python.exe -m uvicorn services.memory.main:app --host 127.0.0.1 --port 8092"
+timeout /t 4 /nobreak >nul
+REM MCP 工具服务（8091）：知识库与业务工具
+start "yuedong-mcp" cmd /c "cd /d %BASE%\agent && .venv\Scripts\python.exe -m app.mcp_server"
 timeout /t 4 /nobreak >nul
 REM Agent HTTP 服务（uvicorn，8090），网关通过 /agent/** 转发到这里
 start "yuedong-agent" cmd /c "cd /d %BASE%\agent && .venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8090"

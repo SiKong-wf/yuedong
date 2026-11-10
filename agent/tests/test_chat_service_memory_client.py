@@ -296,3 +296,30 @@ async def test_heartbeat_lease_lost(
     # 心跳本身不落库、不释放租约，释放只由 chat_events 的 finally 负责
     assert fake_client.complete_calls == []
     assert fake_client.release_calls == []
+
+
+async def test_run_chat_maps_lease_lost_event_to_exception(
+        fake_client: FakeMemoryClient,
+        monkeypatch,
+) -> None:
+    """非流式对话收到 LEASE_LOST 错误事件时必须抛 LeaseLost，由 API 层映射为 409。"""
+    prepared = _prepared()
+    # 心跳已发现租约被接管：事件流下一次迭代就会进入 LeaseLost 分支
+    prepared.lease_lost = True
+
+    async def fake_stream_agent(message, token, history=None):
+        yield {"event": "start", "data": {}}
+
+    async def fake_prepare(*args, **kwargs):
+        return prepared
+
+    monkeypatch.setattr(chat_service, "prepare_chat", fake_prepare)
+    monkeypatch.setattr(chat_service, "stream_agent", fake_stream_agent)
+
+    with pytest.raises(LeaseLost):
+        await chat_service.run_chat(7, "hi", "tok")
+
+    # 即使租约已失效，finally 仍要尝试释放（由 Memory Service 幂等处理）
+    assert fake_client.release_calls == [
+        {"userId": 7, "conversationId": "c1", "token": "lease-1"},
+    ]

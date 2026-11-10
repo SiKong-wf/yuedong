@@ -83,16 +83,16 @@ def main() -> int:
         )
         _check("forget-preview", preview)
 
-        # 5. 健康检查：memory 字段必须是 UP 或 DEGRADED（DOWN 说明 Memory Service 不可用）
+        # 5. 健康检查：Coordinator 与 Memory Service 都必须是 UP
         health = httpx.get(f"{BASE}/agent/health", timeout=TIMEOUT)
         _check("health", health)
         if health.status_code == 200:
             body = health.json()
             print("health body", body)
-            if body.get("status") not in ("UP", "DEGRADED"):
-                failures.append(f"health.status 非法：{body.get('status')}")
-            if body.get("memory") not in ("UP", "DEGRADED"):
-                failures.append(f"health.memory 非法：{body.get('memory')}")
+            if body.get("status") != "UP":
+                failures.append(f"health.status 非 UP：{body.get('status')}")
+            if body.get("memory") != "UP":
+                failures.append(f"health.memory 非 UP：{body.get('memory')}")
     finally:
         if conversation_id:
             _cleanup(conversation_id)
