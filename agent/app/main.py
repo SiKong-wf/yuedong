@@ -28,8 +28,13 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 
 from .agent import AgentError
-from .chat_service import (
+from .chat_errors import (
+    ConversationBusy,
+    ConversationNotFound,
     DuplicateRequest,
+    LeaseLost,
+)
+from .chat_service import (
     chat_events,
     prepare_chat,
     run_chat,
@@ -43,10 +48,7 @@ from .memory.jobs import worker_loop
 from .memory.memory_repository import MemoryRepository
 from .memory.models import AgentArchive
 from .memory.repository import (
-    ConversationBusy,
-    ConversationNotFound,
     ConversationRepository,
-    LeaseLost,
     MessageRepository,
 )
 
