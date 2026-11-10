@@ -8,8 +8,10 @@
 
 import uuid
 
+import pytest
 from sqlalchemy import select
 
+from app.config import settings
 from app.db import SessionLocal
 from app.memory.models import AgentJob, Message
 
@@ -25,6 +27,17 @@ async def _count_messages_async(conversation_id: str) -> int:
         return len(rows)
 
 
+async def _list_message_roles_async(conversation_id: str) -> list[str]:
+    """按 seq 返回会话内消息角色，用于断言回滚后只剩用户消息。"""
+    async with SessionLocal() as session:
+        rows = list(await session.scalars(
+            select(Message)
+            .where(Message.conversation_id == conversation_id)
+            .order_by(Message.seq),
+        ))
+        return [row.role for row in rows]
+
+
 async def _list_jobs_async(conversation_id: str) -> list[tuple[str, dict]]:
     """返回会话关联任务的 (type, payload)，用于校验 complete 的投递结果。"""
     async with SessionLocal() as session:
@@ -34,19 +47,50 @@ async def _list_jobs_async(conversation_id: str) -> list[tuple[str, dict]]:
         return [(job.type, job.payload_json or {}) for job in jobs]
 
 
-def test_prepare_and_complete(memory_client):
-    """新建会话 -> prepare 拿到租约与用户消息 -> complete 落库助手消息并投递抽取任务。"""
+def _prepare(memory_client, message: str, client_message_id: str | None = None) -> dict:
+    """发起 prepare 并断言成功，返回响应体（会话、用户消息与租约）。"""
     prepared = memory_client.post(
         "/internal/chat/prepare",
         json={
             "userId": USER_ID,
-            "message": "phase0 测试",
+            "message": message,
             "conversationId": None,
-            "clientMessageId": "phase0-1",
+            "clientMessageId": client_message_id,
         },
     )
     assert prepared.status_code == 200
-    body = prepared.json()
+    return prepared.json()
+
+
+def _complete(memory_client, conversation_id: str, lease_token: str, content: str):
+    """调用 complete 落库助手消息，返回响应对象供调用方断言状态码。"""
+    return memory_client.post(
+        "/internal/chat/complete",
+        json={
+            "userId": USER_ID,
+            "conversationId": conversation_id,
+            "content": content,
+            "status": "completed",
+            "steps": [],
+            "leaseToken": lease_token,
+            "clientMessageId": None,
+        },
+    )
+
+
+def _release(memory_client, conversation_id: str, lease_token: str) -> None:
+    """释放租约并断言成功，避免用例把会话留在 generating 状态。"""
+    released = memory_client.post(
+        "/internal/chat/release",
+        json={"userId": USER_ID, "conversationId": conversation_id, "token": lease_token},
+    )
+    assert released.status_code == 200
+    assert released.json() == {"ok": True}
+
+
+def test_prepare_and_complete(memory_client):
+    """新建会话 -> prepare 拿到租约与用户消息 -> complete 落库助手消息并投递抽取任务。"""
+    body = _prepare(memory_client, "phase0 测试", "phase0-1")
 
     conversation = body["conversation"]
     conversation_id = conversation["id"]
@@ -66,18 +110,7 @@ def test_prepare_and_complete(memory_client):
     lease_token = body["leaseToken"]
     assert lease_token
 
-    completed = memory_client.post(
-        "/internal/chat/complete",
-        json={
-            "userId": USER_ID,
-            "conversationId": conversation_id,
-            "content": "收到",
-            "status": "completed",
-            "steps": [],
-            "leaseToken": lease_token,
-            "clientMessageId": None,
-        },
-    )
+    completed = _complete(memory_client, conversation_id, lease_token, "收到")
     assert completed.status_code == 200
     assistant = completed.json()["assistantMessage"]
     assert assistant["conversationId"] == conversation_id
@@ -90,16 +123,11 @@ def test_prepare_and_complete(memory_client):
     jobs = memory_client.portal.call(_list_jobs_async, conversation_id)
     assert ("memory_extract", {"assistant_message_id": assistant["id"]}) in jobs
 
-    released = memory_client.post(
-        "/internal/chat/release",
-        json={"userId": USER_ID, "conversationId": conversation_id, "token": lease_token},
-    )
-    assert released.status_code == 200
-    assert released.json() == {"ok": True}
+    _release(memory_client, conversation_id, lease_token)
 
 
 def test_duplicate_client_message_id_returns_409(memory_client):
-    """同一会话内重复的 clientMessageId 返回 409，且不会写入第二条用户消息。"""
+    """同一会话内重复的 clientMessageId 返回结构化 409，且不会写入第二条用户消息。"""
     payload = {
         "userId": USER_ID,
         "message": "phase0 重复提交",
@@ -115,33 +143,88 @@ def test_duplicate_client_message_id_returns_409(memory_client):
         json={**payload, "conversationId": conversation_id},
     )
     assert duplicate.status_code == 409
-    assert duplicate.json()["detail"] == "重复的消息请求"
+    # code 让 Coordinator 能区分“重复提交”，直接复用已有结果而不是报错
+    assert duplicate.json()["detail"]["code"] == "DUPLICATE_MESSAGE"
 
     assert memory_client.portal.call(_count_messages_async, conversation_id) == 1
 
 
 def test_complete_with_stale_lease_returns_409(memory_client):
-    """租约 token 不匹配（已被接管或已释放）时 complete 返回 409，且不写助手消息。"""
-    prepared = memory_client.post(
-        "/internal/chat/prepare",
-        json={"userId": USER_ID, "message": "phase0 过期租约", "conversationId": None},
-    )
-    assert prepared.status_code == 200
-    conversation_id = prepared.json()["conversation"]["id"]
+    """租约 token 不匹配（已被接管或已释放）时 complete 返回结构化 409，且不写助手消息。"""
+    body = _prepare(memory_client, "phase0 过期租约")
+    conversation_id = body["conversation"]["id"]
 
-    stale = memory_client.post(
-        "/internal/chat/complete",
-        json={
-            "userId": USER_ID,
-            "conversationId": conversation_id,
-            "content": "旧请求的回答",
-            "status": "completed",
-            "steps": [],
-            "leaseToken": uuid.uuid4().hex,
-        },
+    stale = _complete(
+        memory_client, conversation_id, uuid.uuid4().hex, "旧请求的回答",
     )
     assert stale.status_code == 409
-    assert stale.json()["detail"] == "租约已失效"
+    assert stale.json()["detail"]["code"] == "LEASE_LOST"
 
     # 只有 prepare 写入的那条用户消息，助手消息没有落库
     assert memory_client.portal.call(_count_messages_async, conversation_id) == 1
+
+
+def test_complete_enqueues_summary_job(memory_client, monkeypatch):
+    """助手消息序号每满 N 条投递一次 summary；这里把 N 调成 2 让第 2 条即触发。"""
+    monkeypatch.setattr(settings, "summary_every_messages", 2)
+    body = _prepare(memory_client, "phase0 摘要任务")
+    conversation_id = body["conversation"]["id"]
+
+    # 用户消息 seq=1，助手消息 seq=2，正好达到 every=2 的摘要触发点
+    completed = _complete(memory_client, conversation_id, body["leaseToken"], "摘要测试回答")
+    assert completed.status_code == 200
+    assert completed.json()["assistantMessage"]["seq"] == 2
+
+    jobs = memory_client.portal.call(_list_jobs_async, conversation_id)
+    job_types = [job_type for job_type, _ in jobs]
+    assert "memory_extract" in job_types
+    assert "summary" in job_types
+
+
+def test_complete_rolls_back_message_when_enqueue_fails(memory_client, monkeypatch):
+    """入队失败时助手消息必须一起回滚：同事务保证重试不会产生重复助手消息。"""
+    body = _prepare(memory_client, "phase0 入队失败")
+    conversation_id = body["conversation"]["id"]
+    lease_token = body["leaseToken"]
+
+    async def _boom(*args, **kwargs):
+        raise RuntimeError("任务入队失败")
+
+    monkeypatch.setattr("services.memory.api_chat.JobRepository.enqueue", _boom)
+
+    # TestClient 默认把服务端异常按原样抛出，方便断言事务未提交
+    with pytest.raises(RuntimeError):
+        _complete(memory_client, conversation_id, lease_token, "不会落库的回答")
+
+    # 只有 prepare 提交的用户消息，助手消息与任务都随事务回滚
+    assert memory_client.portal.call(_list_message_roles_async, conversation_id) == ["user"]
+    assert memory_client.portal.call(_list_jobs_async, conversation_id) == []
+
+    # complete 不释放租约，用例结束前手动归还，避免影响后续用例
+    _release(memory_client, conversation_id, lease_token)
+
+
+def test_release_frees_conversation_for_next_round(memory_client):
+    """release 后租约真正释放：同一会话可以立刻开始下一轮 prepare。"""
+    body = _prepare(memory_client, "phase0 释放租约")
+    conversation_id = body["conversation"]["id"]
+    lease_token = body["leaseToken"]
+
+    assert _complete(memory_client, conversation_id, lease_token, "第一轮回答").status_code == 200
+    _release(memory_client, conversation_id, lease_token)
+
+    second = memory_client.post(
+        "/internal/chat/prepare",
+        json={
+            "userId": USER_ID,
+            "message": "第二轮提问",
+            "conversationId": conversation_id,
+            "clientMessageId": "phase0-release-2",
+        },
+    )
+    assert second.status_code == 200
+    # 上一轮已提交 2 条消息，第二轮用户消息序号顺延到 3
+    assert second.json()["userMessage"]["seq"] == 3
+    assert second.json()["leaseToken"] != lease_token
+
+    _release(memory_client, conversation_id, second.json()["leaseToken"])

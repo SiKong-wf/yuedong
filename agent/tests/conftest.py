@@ -15,6 +15,7 @@ from sqlalchemy import delete
 from app.config import settings
 from app.db import SessionLocal, engine
 from app.memory.models import (
+    AgentArchive,
     AgentJob,
     Conversation,
     ConversationSummary,
@@ -50,12 +51,14 @@ def memory_client(monkeypatch):
 async def _cleanup_test_users_async() -> None:
     """按外键安全顺序硬删哨兵用户的全部测试数据。
 
-    顺序：任务 -> 摘要 -> 抽取审计 -> 记忆历史 -> 消息 -> 会话 -> 记忆。记忆历史与审计
-    依赖记忆/消息 id，故放在记忆本体之前；会话被消息引用，故放在消息之后。
+    顺序：任务 -> 归档 -> 摘要 -> 抽取审计 -> 记忆历史 -> 消息 -> 会话 -> 记忆。记忆历史与
+    审计依赖记忆/消息 id，故放在记忆本体之前；归档与会话之间没有外键，先删归档再删会话，
+    避免归档清单指向已删会话；会话被消息引用，故放在消息之后。
     """
     async with SessionLocal() as session:
         for model in (
                 AgentJob,
+                AgentArchive,
                 ConversationSummary,
                 MemoryDecision,
                 MemoryHistory,

@@ -9,9 +9,11 @@ complete（落库助手消息、投递记忆抽取与摘要任务）→ release�
 依赖：app.db.SessionLocal、app.memory.context.build_context、
 app.memory.repository（ConversationRepository/MessageRepository/LeaseLost）、
 app.memory.job_repository.JobRepository。
+
+409 统一返回结构化 detail：{"code": ..., "message": ...}，code 取 DUPLICATE_MESSAGE
+（重复提交）、LEASE_BUSY（他人正在生成）、LEASE_LOST（租约已失效），调用方据此分流处理。
 """
 
-import logging
 from typing import Any
 from uuid import uuid4
 
@@ -31,8 +33,6 @@ from app.memory.repository import (
 from services.common.auth import require_internal_token
 
 from .schemas import ChatCompleteRequest, ChatPrepareRequest, ChatReleaseRequest
-
-logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/internal/chat", tags=["chat"])
 
@@ -65,7 +65,10 @@ async def prepare(body: ChatPrepareRequest, _: None = Depends(require_internal_t
                 session, conversation.id, body.clientMessageId,
             )
             if existing is not None:
-                raise HTTPException(status_code=409, detail="重复的消息请求")
+                raise HTTPException(
+                    status_code=409,
+                    detail={"code": "DUPLICATE_MESSAGE", "message": "重复的消息请求"},
+                )
 
         # 服务端生成租约 token，后续 complete/release 都必须带它证明持有权
         lease_token = uuid4().hex
@@ -73,7 +76,10 @@ async def prepare(body: ChatPrepareRequest, _: None = Depends(require_internal_t
             session, body.userId, conversation.id, lease_token,
         )
         if not acquired:
-            raise HTTPException(status_code=409, detail="该会话正在生成")
+            raise HTTPException(
+                status_code=409,
+                detail={"code": "LEASE_BUSY", "message": "该会话正在生成"},
+            )
 
         try:
             history = await build_context(
@@ -88,9 +94,13 @@ async def prepare(body: ChatPrepareRequest, _: None = Depends(require_internal_t
                 lease_token=lease_token,
             )
         except LeaseLost as exc:
-            raise HTTPException(status_code=409, detail="租约已失效") from exc
-        except Exception:
-            # 上下文构建或落库失败必须归还租约，否则会话最长要等 TTL 过期才能再聊
+            raise HTTPException(
+                status_code=409,
+                detail={"code": "LEASE_LOST", "message": "租约已失效"},
+            ) from exc
+        except BaseException:
+            # 上下文构建或落库失败（含 CancelledError 等 BaseException）必须归还租约，
+            # 否则会话最长要等 TTL 过期才能再聊
             await ConversationRepository.release_generation(
                 session, body.userId, conversation.id, lease_token,
             )
@@ -121,9 +131,13 @@ async def complete(body: ChatCompleteRequest, _: None = Depends(require_internal
         if conversation is None:
             raise HTTPException(status_code=404, detail="会话不存在")
         if conversation.generation_token != body.leaseToken:
-            raise HTTPException(status_code=409, detail="租约已失效")
+            raise HTTPException(
+                status_code=409,
+                detail={"code": "LEASE_LOST", "message": "租约已失效"},
+            )
 
         try:
+            # commit=False：助手消息先留在当前事务里，等后置任务一并入队后再原子提交
             assistant = await MessageRepository.append(
                 session,
                 conversation,
@@ -133,12 +147,18 @@ async def complete(body: ChatCompleteRequest, _: None = Depends(require_internal
                 steps=body.steps or None,
                 model=settings.deepseek_model,
                 lease_token=body.leaseToken,
+                commit=False,
             )
         except LeaseLost as exc:
-            raise HTTPException(status_code=409, detail="租约已失效") from exc
+            raise HTTPException(
+                status_code=409,
+                detail={"code": "LEASE_LOST", "message": "租约已失效"},
+            ) from exc
 
+        # 消息与任务同事务提交：入队失败会整体回滚，重试不会产生重复助手消息
         await _enqueue_post_chat(session, conversation, assistant)
         await session.commit()
+        # expire_on_commit=False，消息字段仍可读，无需 refresh
         return {"assistantMessage": _message_dict(assistant)}
 
 
@@ -159,7 +179,8 @@ async def _enqueue_post_chat(
 ) -> None:
     """投递后置任务：每条助手消息做记忆抽取，助手消息序号每满 N 条再压缩一次摘要。
 
-    只 flush 不 commit，由 complete 统一提交，保证消息与任务同事务落库。
+    append 以 commit=False 调用，只 flush 不 commit，因此这里的入队与助手消息处于同一个
+    事务，由 complete 统一提交：任一步失败整体回滚，重试不会留下孤立消息或半套任务。
     """
     await JobRepository.enqueue(
         session,

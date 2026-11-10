@@ -234,11 +234,15 @@ class MessageRepository:
             model: str | None = None,
             client_message_id: str | None = None,
             lease_token: str | None = None,
+            commit: bool = True,
     ) -> Message:
         """追加一条消息并同步会话计数/最后活跃时间。
 
         带 client_message_id 时先查重，命中直接返回已有消息（幂等）；首条用户消息会
         自动生成会话标题。带 lease_token 时先校验租约，旧持有者不能再写入。
+
+        commit=False 时只 flush 不提交，事务保持打开，由调用方把消息与后置任务（如
+        agent_job 入队）放进同一个事务原子提交；默认 True 保持既有调用方行为不变。
         """
         if lease_token:
             fresh = await session.scalar(
@@ -284,8 +288,10 @@ class MessageRepository:
         conversation.updated_at = now
         if role == "user" and seq == 1 and conversation.title == "新对话":
             conversation.title = _title_from(content)
-        await session.commit()
-        await session.refresh(message)
+        await session.flush()
+        if commit:
+            await session.commit()
+            await session.refresh(message)
         return message
 
     @staticmethod
