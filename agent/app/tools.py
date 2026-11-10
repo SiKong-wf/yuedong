@@ -2,9 +2,12 @@
 
 在架构中的角色：MCP Server 背后的实际执行层。这里只做只读查询，不做任何写操作；
 所有请求都带调用者 token，从而把数据权限限制在网关侧校验过的用户范围内。
+知识库检索不再直连数据库，改为经 Memory Service 的内部接口代理，数据库只由
+Memory Service 独占访问。
 
 被谁调用：app/mcp_server.py 的 _run（每个 MCP 工具对应一个函数）。
-依赖：config.settings.gateway_base_url、rag.rag_service、httpx。
+依赖：config.settings.gateway_base_url、config.settings.memory_service_url、
+services.common.http.ServiceClient、httpx。
 """
 
 import json
@@ -14,8 +17,11 @@ from typing import Any
 
 import httpx
 
+from services.common.http import ServiceClient
 from .config import settings
-from .rag import rag_service
+
+# 知识库检索统一走 Memory Service 内部接口，模块级单例只保存 base_url 与超时
+memory_client = ServiceClient(settings.memory_service_url)
 
 
 class ToolError(RuntimeError):
@@ -103,8 +109,18 @@ async def search_products(
 
 
 async def search_knowledge(ctx: ToolContext, query: str, top_k: int = 4) -> Any:
-    """知识库语义检索（本地 pgvector，不经网关）。"""
-    return await rag_service.search(query, top_k=top_k)
+    """知识库语义检索：代理到 Memory Service，返回 {chunks: [...]}。
+
+    MCP 进程不再持有数据库连接与向量化模型；非 2xx 由 raise_for_status 抛异常，
+    最终由 execute_tool 包装成 {"error": ...} 回灌给模型。
+    """
+    response = await memory_client.request(
+        "POST",
+        "/internal/knowledge/search",
+        json={"query": query, "topK": top_k},
+    )
+    response.raise_for_status()
+    return response.json()
 
 
 async def execute_tool(name: str, arguments: dict[str, Any], ctx: ToolContext) -> str:

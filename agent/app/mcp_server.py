@@ -8,18 +8,15 @@
 调用业务网关的只读接口。
 
 被谁调用：由 `python -m app.mcp_server` 启动，客户端是 app/mcp_client.py。
-依赖：tools（工具实现与错误包装）、rag（知识库检索）、db.engine、config.settings。
+依赖：tools（工具实现与错误包装，知识库经 Memory Service 代理）、config.settings。
 """
 
-import asyncio
 import logging
 import os
 
 from mcp.server.mcpserver import Context, MCPServer
 
 from .config import settings
-from .db import engine
-from .rag import rag_service
 from .tools import ToolContext, execute_tool
 
 logging.basicConfig(level=logging.INFO)
@@ -103,23 +100,11 @@ async def search_knowledge(ctx: Context, query: str, top_k: int = 4) -> str:
     return await _run("search_knowledge", {"query": query, "top_k": top_k}, ctx)
 
 
-async def _warmup_knowledge() -> int:
-    """启动时预热知识库向量，返回切块数量。"""
-    try:
-        return await rag_service.ingest()
-    finally:
-        # asyncio.run 会关闭本次 warmup 的事件循环，必须丢弃旧的 asyncpg 连接池
-        await engine.dispose()
-
-
 def main() -> None:
-    """启动入口：先预热 RAG，再以 Streamable HTTP 方式监听 /mcp。"""
-    try:
-        count = asyncio.run(_warmup_knowledge())
-        logger.info("RAG knowledge chunks: %s", count)
-    except Exception as exc:
-        # 知识库不可用时仍启动服务，只是 search_knowledge 会返回空结果
-        logger.exception("RAG 初始化失败：%s", exc)
+    """启动入口：以 Streamable HTTP 方式监听 /mcp。
+
+    知识库入库已迁到 Memory Service 启动流程，本进程不再连接数据库。
+    """
     logger.info("MCP server: http://%s:%s/mcp", settings.mcp_host, settings.mcp_port)
     mcp.run(
         transport="streamable-http",
