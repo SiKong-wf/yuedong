@@ -1,5 +1,5 @@
 @echo off
-REM 一键启动本地全链路，启动顺序：四个业务服务、网关、Agent(Memory/MCP/Data/General/Coordinator)、前端
+REM 一键启动本地全链路，启动顺序：四个业务服务、网关、Agent(Memory/MCP/Data/General/Safety/Training/Coordinator)、前端
 REM 前置中间件（需提前安装并运行，本脚本不负责启动）：
 REM   MySQL 3306（四个业务库）、Redis 6379（榜单/签到/限流）、RabbitMQ 5672（计分消息）
 REM   Nacos 8848（服务注册）、Node.js（前端 npm run dev）
@@ -36,6 +36,12 @@ start "yuedong-data" cmd /c "cd /d %BASE%\agent && .venv\Scripts\python.exe -m u
 timeout /t 3 /nobreak >nul
 REM General Expert（8096）：通用问答
 start "yuedong-general" cmd /c "cd /d %BASE%\agent && .venv\Scripts\python.exe -m uvicorn services.general.main:app --host 127.0.0.1 --port 8096"
+timeout /t 3 /nobreak >nul
+REM Safety Expert（8094）：安全评估
+start "yuedong-safety" cmd /c "cd /d %BASE%\agent && .venv\Scripts\python.exe -m uvicorn services.safety.main:app --host 127.0.0.1 --port 8094"
+timeout /t 3 /nobreak >nul
+REM Training Expert（8095）：训练计划
+start "yuedong-training" cmd /c "cd /d %BASE%\agent && .venv\Scripts\python.exe -m uvicorn services.training.main:app --host 127.0.0.1 --port 8095"
 timeout /t 3 /nobreak >nul
 REM Agent HTTP 服务（uvicorn，8090），网关通过 /agent/** 转发到这里
 start "yuedong-agent" cmd /c "cd /d %BASE%\agent && .venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8090"
