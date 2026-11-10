@@ -59,6 +59,7 @@ async def prepare_chat(
     异常：
         ConversationNotFound: 会话不存在或不属于该用户。
         ConversationBusy: 该会话已有进行中的生成。
+        LeaseLost: 409 且 detail.code 为 LEASE_LOST，说明租约已被接管。
         DuplicateRequest: 幂等键重复。
     """
     try:
@@ -76,6 +77,8 @@ async def prepare_chat(
             raise ConversationNotFound(conversation_id or "") from exc
         if code == "DUPLICATE_MESSAGE":
             raise DuplicateRequest(0) from exc
+        if code == "LEASE_LOST":
+            raise LeaseLost(conversation_id or "") from exc
         if code == "LEASE_BUSY" or exc.response.status_code == 409:
             raise ConversationBusy(conversation_id or "") from exc
         raise

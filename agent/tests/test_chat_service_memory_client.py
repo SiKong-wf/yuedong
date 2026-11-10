@@ -5,6 +5,8 @@
 全程不发真实网络请求、不连数据库；只断言参数透传、异常映射与事件补充字段。
 """
 
+import asyncio
+
 import httpx
 import pytest
 
@@ -44,6 +46,7 @@ class FakeMemoryClient:
         self.renew_calls: list[dict] = []
         self.prepare_exc: Exception | None = None
         self.complete_exc: Exception | None = None
+        self.renew_exc: Exception | None = None
         self.prepare_result = {
             "conversation": {"id": "c1", "userId": 7, "title": "test"},
             "userMessage": {"id": 1, "seq": 1, "role": "user", "content": "hi"},
@@ -79,6 +82,8 @@ class FakeMemoryClient:
 
     async def renew(self, **payload):
         self.renew_calls.append(payload)
+        if self.renew_exc is not None:
+            raise self.renew_exc
         return {"ok": True}
 
 
@@ -141,6 +146,17 @@ async def test_prepare_chat_maps_lease_busy(fake_client: FakeMemoryClient) -> No
         await chat_service.prepare_chat(7, "hi", "c1")
 
 
+async def test_prepare_lease_lost_maps_to_lease_lost(fake_client: FakeMemoryClient) -> None:
+    """409 且 detail.code 为 LEASE_LOST 时映射为 LeaseLost，而不是笼统的 ConversationBusy。"""
+    fake_client.prepare_exc = _status_error(
+        409,
+        {"code": "LEASE_LOST", "message": "租约已失效"},
+    )
+
+    with pytest.raises(LeaseLost):
+        await chat_service.prepare_chat(7, "hi", "c1")
+
+
 async def test_chat_events_completes_and_releases(
         fake_client: FakeMemoryClient,
         monkeypatch,
@@ -198,3 +214,85 @@ async def test_save_assistant_maps_409_to_lease_lost(fake_client: FakeMemoryClie
             steps=[],
             status="completed",
         )
+
+
+async def test_chat_events_releases_on_error(
+        fake_client: FakeMemoryClient,
+        monkeypatch,
+) -> None:
+    """Agent 流中途抛异常：按 error 状态落库半截回答、补发 error 事件、finally 仍释放租约。"""
+    async def fake_stream_agent(message, token, history=None):
+        yield {"event": "start", "data": {}}
+        raise RuntimeError("agent boom")
+
+    monkeypatch.setattr(chat_service, "stream_agent", fake_stream_agent)
+
+    events = [event async for event in chat_service.chat_events(_prepared(), "tok")]
+
+    # 异常被吞成 error 事件，不会向上冒泡打断 SSE 连接
+    assert [event["event"] for event in events] == ["start", "error"]
+    assert "agent boom" in events[-1]["data"]["message"]
+
+    assert len(fake_client.complete_calls) == 1
+    assert fake_client.complete_calls[0]["status"] == "error"
+    assert fake_client.complete_calls[0]["steps"] == []
+    assert fake_client.complete_calls[0]["leaseToken"] == "lease-1"
+    assert fake_client.release_calls == [
+        {"userId": 7, "conversationId": "c1", "token": "lease-1"},
+    ]
+
+
+async def test_chat_events_releases_on_cancel(
+        fake_client: FakeMemoryClient,
+        monkeypatch,
+) -> None:
+    """前端断连取消任务：按 aborted 状态保存已生成内容，并释放租约。"""
+    streaming = asyncio.Event()
+
+    async def fake_stream_agent(message, token, history=None):
+        yield {"event": "delta", "data": {"content": "半"}}
+        streaming.set()
+        await asyncio.sleep(3600)
+        yield {"event": "done", "data": {}}
+
+    monkeypatch.setattr(chat_service, "stream_agent", fake_stream_agent)
+
+    async def consume() -> None:
+        async for _ in chat_service.chat_events(_prepared(), "tok"):
+            pass
+
+    task = asyncio.create_task(consume())
+    await streaming.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert [call["status"] for call in fake_client.complete_calls] == ["aborted"]
+    assert fake_client.complete_calls[0]["content"] == "半"
+    assert fake_client.release_calls == [
+        {"userId": 7, "conversationId": "c1", "token": "lease-1"},
+    ]
+
+
+async def test_heartbeat_lease_lost(
+        fake_client: FakeMemoryClient,
+        monkeypatch,
+) -> None:
+    """续租返回 409 说明租约已被接管：置 lease_lost 并退出心跳，不再续租。"""
+    monkeypatch.setattr(chat_service.settings, "generation_heartbeat_seconds", 0.01)
+    fake_client.renew_exc = _status_error(
+        409,
+        {"code": "LEASE_LOST", "message": "租约已失效"},
+    )
+    prepared = _prepared()
+
+    # _heartbeat 对间隔做了 max(1, ...) 兜底，首次续租在 1s 后，故上限留 2s 防止挂死
+    await asyncio.wait_for(chat_service._heartbeat(prepared), timeout=2.0)
+
+    assert prepared.lease_lost is True
+    assert fake_client.renew_calls == [
+        {"userId": 7, "conversationId": "c1", "token": "lease-1"},
+    ]
+    # 心跳本身不落库、不释放租约，释放只由 chat_events 的 finally 负责
+    assert fake_client.complete_calls == []
+    assert fake_client.release_calls == []
