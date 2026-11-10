@@ -5,8 +5,12 @@
 """
 
 import sys
+from pathlib import Path
 
 import httpx
+
+# 直接以脚本方式运行时 sys.path 是 scripts/，补上 agent/ 根目录才能导入 app.config
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from app.config import settings
 
