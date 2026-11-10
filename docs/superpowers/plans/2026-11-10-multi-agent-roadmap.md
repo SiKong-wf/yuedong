@@ -24,7 +24,7 @@
 | Phase | 目标 | 服务 | 退出条件 | 详细计划 |
 |---|---|---|---|---|
 | Phase 0 | 抽 Memory Service，Coordinator 变薄 | Coordinator + Memory | 现有单 Agent 行为不变，Coordinator 无直接 DB | [phase0](2026-11-10-multi-agent-phase0-memory-service.md) |
-| Phase 1 | Coordinator 路由 + Data + General | + Data + General | 数据问题走 Data，一般问题走 General，Training 不承接 general | 待 Phase 0 完成后拆分 |
+| Phase 1 | Coordinator 路由 + Data + General | + Data + General | 数据问题走 Data，一般问题走 General，Training 不承接 general | [phase1](2026-11-10-multi-agent-phase1-coordinator-data-general.md) |
 | Phase 2 | Safety + Training 计划链 | + Safety + Training | 伤病约束生效，Safety 一票否决，计划合规 | 待 Phase 1 完成后拆分 |
 | Phase 3 | 异步 outbox、可观测性 | 全服务 | outbox/重试/DLQ/追踪/指标可用 | 待 Phase 2 完成后拆分 |
 | Phase 4 | Compose、CI、K8s 兼容 | 全服务 | 一条命令启动，单服务可独立发布 | 待 Phase 3 完成后拆分 |
@@ -72,4 +72,8 @@ Phase 0 已拆成详细任务：
 
 [2026-11-10-multi-agent-phase0-memory-service.md](2026-11-10-multi-agent-phase0-memory-service.md)
 
-Phase 1–4 的详细计划在对应 Phase 验收后创建，避免一份计划同时修改协议、数据和部署，导致无法定位回归。
+Phase 1 已拆成详细任务并完成实现：
+
+[2026-11-10-multi-agent-phase1-coordinator-data-general.md](2026-11-10-multi-agent-phase1-coordinator-data-general.md)
+
+Phase 2–4 的详细计划在对应 Phase 验收后创建，避免一份计划同时修改协议、数据和部署，导致无法定位回归。
