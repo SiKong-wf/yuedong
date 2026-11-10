@@ -16,6 +16,7 @@
 - FastAPI + DeepSeek OpenAI 兼容接口（AI 教练）
 - PostgreSQL 16 + pgvector（Agent 会话、长期记忆、知识库，HNSW 索引）
 - MCP Python SDK（工具服务，Streamable HTTP）
+- aio-pika + 事务性 outbox（Agent 事件发布/消费，死信队列兜底）
 
 ## 服务
 
@@ -34,6 +35,7 @@
 | `yuedong-training` | 8095 | Training Expert：结构化训练计划 |
 | `yuedong-general` | 8096 | General Expert：寒暄、一般健身问答与路由兜底 |
 | `yuedong-web` | 5173 | Vue 3 + Element Plus 前端 |
+| `yuedong-rabbitmq` | 5672 / 15672 | RabbitMQ 3-management：Agent 事务性 outbox 事件总线，管理端 15672 |
 
 ## 架构
 
@@ -55,6 +57,8 @@ yuedong-agent :8090（Coordinator，FastAPI）
   |                                      |-- 记忆任务 worker（抽取/摘要/维护/归档）
   |                                      |-- PostgreSQL + pgvector（yuedong_agent）
   |                                      |-- knowledge_chunk 向量检索
+  |                                      |-- complete 写 agent_outbox -> publisher（异步）
+  |                                      |-- consumer <- RabbitMQ -> 记忆抽取/摘要（幂等）
   |-- 内部 HTTP --> yuedong-data    :8093 -> MCP / Java Gateway
   |-- 内部 HTTP --> yuedong-safety   :8094 -> Memory Service
   |-- 内部 HTTP --> yuedong-training :8095 -> Memory Service / DeepSeek
@@ -64,10 +68,12 @@ yuedong-agent :8090（Coordinator，FastAPI）
                                            |-- httpx -> Gateway
 
 Nacos：服务注册发现
-RabbitMQ：运动记录 -> 积分异步链路
+RabbitMQ：运动记录 -> 积分异步链路；Agent 事务性 outbox -> 事件消费（失败转入 DLQ）
 Redis：登录限流、积分日上限、签到 BitMap、赛季总榜 ZSet
 MySQL：业务微服务一服务一库
 PostgreSQL + pgvector：Agent 会话、摘要、长期记忆与知识库（只有 Memory Service 直连）
+可观测性：X-Request-Id 贯穿调用链，各服务 /health、/ready、/internal/metrics，
+Memory 另有 /internal/outbox/stats
 ```
 
 ## 页面预览
@@ -104,6 +110,9 @@ D:\DevTools\middleware\start-all.bat
 ```
 
 说明见 `D:\DevTools\middleware\README.md`。
+
+Agent 的 Phase 3 outbox 复用同一套 AMQP 地址（5672/15672）：已有本地 RabbitMQ 就直接用；
+没有时用 Docker 容器 `yuedong-rabbitmq`（创建命令见下方“AI 教练 Agent”启动步骤），两者择一。
 
 ## 数据库
 
@@ -199,6 +208,11 @@ docker run -d --name yuedong-postgres -p 5432:5432 \
   -v D:/DevTools/middleware/postgres/data:/var/lib/postgresql/data \
   pgvector/pgvector:pg16
 
+# 2. 启动 RabbitMQ（Phase 3 outbox 事件链路需要；管理端 15672）
+# 已用 D:\DevTools\middleware 自带 RabbitMQ 的可跳过，地址同为 127.0.0.1:5672，二者择一
+docker run -d --name yuedong-rabbitmq -p 5672:5672 -p 15672:15672 \
+  rabbitmq:3-management
+
 cd agent
 copy .env.example .env
 # 编辑 .env：填写 DEEPSEEK_API_KEY 与 POSTGRES_* 连接
@@ -209,6 +223,8 @@ uv run python scripts/ingest.py
 uv run python scripts/pgvector_smoke.py
 
 # 终端 1：Memory Service :8092（唯一访问 yuedong_agent 库，进程内跑记忆任务 worker）
+# .env 保持 RABBITMQ_ENABLED=true 才会写 agent_outbox 并启动 publisher/consumer；
+# 没有 RabbitMQ 时改为 false，会回退到 agent_job 进程内任务
 uv run uvicorn services.memory.main:app --host 127.0.0.1 --port 8092
 
 # 终端 2：MCP 工具服务 :8091
@@ -235,6 +251,16 @@ uv run uvicorn app.main:app --host 127.0.0.1 --port 8090
 Phase 1 路由：规则命中 `data` 走 Data Expert，`general` 走 General Expert。
 Phase 2 路由：`training` 先并行调用 Data + Safety，再由 Training 生成计划；
 Safety 一票否决；Coordinator 对最终计划做禁用动作检查。
+Phase 3 事件：`RABBITMQ_ENABLED=true` 时，`complete` 在写助手消息的同一事务里插入 `agent_outbox`，
+Memory 进程内的 publisher 按 `OUTBOX_POLL_SECONDS` 轮询、按 `OUTBOX_BATCH_SIZE` 批量发布到
+`agent.events` fanout 交换机；consumer 消费 `agent.events.memory` 后执行记忆抽取与摘要，
+`agent_consumer_event` 保证同一 `eventId` 只处理一次。发布失败按 30/60/90 秒退避，
+达到 `OUTBOX_MAX_ATTEMPTS`（默认 3）标记 `failed`；消费连续失败 3 次转入死信队列 `agent.events.dlq`
+（消息体带 `error` 便于排查）。开关为 false 时回退到 `agent_job` 进程内任务，行为与 Phase 2 一致。
+可观测性：各服务 `/health` 只表示进程存活、`/ready` 才探测依赖；
+`X-Request-Id` 由入口生成或沿用并回写到响应头，经 Coordinator → 专家 → Memory 全链路透传；
+各服务都提供 `/internal/metrics`（进程内计数器），Memory 额外提供 `/internal/outbox/stats`
+（按状态统计积压）；两个内部接口都要求 `X-Internal-Token`。
 Data Expert 内部通过 MCP / Gateway 取只读业务数据，General Expert 只调 DeepSeek，两者都不直接访问 `yuedong_agent` 库；Safety/Training 通过 Memory 只读接口取用户档案与长期记忆。
 
 Agent 的 `/agent/**` 现在通过网关访问，网关校验 JWT 后注入 `X-User-Id`，Agent 不再信任前端直接传的用户身份。前端 Vite 的 `/agent` 代理已指向网关 8080。
@@ -243,7 +269,7 @@ Agent 的 `/agent/**` 现在通过网关访问，网关校验 JWT 后注入 `X-U
 
 前端入口：http://127.0.0.1:5173/assistant
 
-冒烟验证（服务都已启动后执行，使用测试用户 999999，不调用 LLM）：
+冒烟验证（服务都已启动后执行，不调用 LLM、不创建真实消息）：
 
 ```bash
 cd agent
@@ -253,6 +279,10 @@ uv run python scripts/phase0_smoke.py
 uv run python scripts/phase1_smoke.py
 # Phase 2：五个内部服务 + Coordinator 健康 + 空会话创建/删除，同样不调用 LLM
 uv run python scripts/phase2_smoke.py
+# Phase 3：五个服务 /health 与 /ready、Coordinator 健康与就绪、X-Request-Id 回显、
+# /internal/metrics、/internal/outbox/stats、RabbitMQ 管理端 15672
+# 前置：Memory 以 RABBITMQ_ENABLED=true 启动，RabbitMQ 容器在线
+uv run python scripts/phase3_smoke.py
 ```
 
 会话生成租约（抢占/续租/释放/旧 token 失效）的行为由 `agent/tests/services/test_memory_api.py` 覆盖，原来的 `scripts/lease_smoke.py` 直连数据库、且依赖已改为字典的 `PreparedChat`，已删除维护。
@@ -281,6 +311,13 @@ uv run python eval/run_eval.py
 - `GET /agent/memories`：查看当前用户长期记忆
 - `POST /agent/memories/forget-preview`：用自然语言查找待忘记忆候选，不直接删除
 - `DELETE /agent/memories/{id}`：删除某条长期记忆
+
+内部可观测接口（Agent 相关进程，`/internal/**` 需 `X-Internal-Token`）：
+
+- `GET /health`：存活探针，不触达依赖，进程能响应即 `UP`
+- `GET /ready`：就绪探针，Memory 执行 `SELECT 1`，Coordinator 再探 Memory 内部健康
+- `GET /internal/metrics`：进程内计数器快照，各服务均提供，如 `http_requests_total|{标签}`
+- `GET /internal/outbox/stats`：`agent_outbox` 按状态计数，用于判断 publisher 是否推进
 
 ### P0 会话记忆
 
@@ -393,6 +430,9 @@ RAG 使用 `BAAI/bge-small-zh-v1.5` 中文向量模型（fastembed ONNX，无需
 - [x] Phase 1 smoke：Memory/Data/General 健康检查与会话接口（不调用 LLM）
 - [x] 多 Agent Phase 2：Safety Expert（8094）、Training Expert（8095），training 路由并行 Data+Safety，Safety 一票否决，Coordinator 最终禁用动作检查
 - [x] Phase 2 smoke：五个内部服务 + Coordinator 健康检查与会话接口（不调用 LLM）
+- [x] 多 Agent Phase 3：事务性 outbox + RabbitMQ 发布/消费，`agent_consumer_event` 幂等，失败退避与 DLQ
+- [x] 多 Agent Phase 3：`X-Request-Id` 全链路透传，`/health`、`/ready`、`/internal/metrics`、`/internal/outbox/stats`
+- [x] Phase 3 smoke：健康/就绪、请求 ID 回显、指标、outbox 统计与 RabbitMQ 管理端（不调用 LLM）
 
 ## P0/P1 工程边界
 
@@ -410,6 +450,8 @@ RAG 使用 `BAAI/bge-small-zh-v1.5` 中文向量模型（fastembed ONNX，无需
 - 敏感记忆目前未做字段级加密，生产环境需补充
 - 归档上线前需配置对象存储私有桶与生命周期规则；本地归档已实测，S3 适配器需按实际 OSS/MinIO 配置联调
 - 记忆合并只做同类型、key 有共同词的保守合并，避免把“晨跑/夜跑”误合并
+- Agent 事件消费按 `eventId` 幂等，重复投递不会重复抽取记忆；DLQ 只落盘不自动重放，需人工确认后重投
+- outbox 长期 `pending` 说明 broker 不可达，先查 RabbitMQ 与 `RABBITMQ_URL`，再查 publisher 日志
 
 ## Gitee
 
