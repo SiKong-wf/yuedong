@@ -308,6 +308,47 @@ def test_complete_idempotent_with_uuid_client_message_id(memory_client):
     _release(memory_client, conversation_id, lease_token)
 
 
+def test_complete_writes_outbox_when_rabbit_enabled(memory_client, monkeypatch):
+    """启用 RabbitMQ 时，complete 写 outbox，不再投递 memory_extract/summary job。"""
+    from app.config import settings
+    from app.memory.models import OutboxEvent
+    from sqlalchemy import select
+
+    monkeypatch.setattr(settings, "rabbitmq_enabled", True)
+    conversation = memory_client.post(
+        "/internal/conversations",
+        json={"userId": 999999, "title": "outbox"},
+    ).json()
+    prepared = memory_client.post(
+        "/internal/chat/prepare",
+        json={"userId": 999999, "message": "你好", "conversationId": conversation["id"]},
+    ).json()
+    memory_client.post(
+        "/internal/chat/complete",
+        json={
+            "userId": 999999,
+            "conversationId": conversation["id"],
+            "content": "你好",
+            "status": "completed",
+            "steps": [],
+            "leaseToken": prepared["leaseToken"],
+        },
+    )
+
+    async def _check():
+        from app.db import SessionLocal
+        async with SessionLocal() as session:
+            rows = list(await session.scalars(
+                select(OutboxEvent).where(OutboxEvent.aggregate_id == conversation["id"])
+            ))
+            return rows
+
+    rows = memory_client.portal.call(_check)
+    assert len(rows) == 1
+    assert rows[0].event_type == "conversation.completed"
+    assert rows[0].payload_json["userId"] == 999999
+
+
 def test_release_frees_conversation_for_next_round(memory_client):
     """release 后租约真正释放：同一会话可以立刻开始下一轮 prepare。"""
     body = _prepare(memory_client, "phase0 释放租约")
