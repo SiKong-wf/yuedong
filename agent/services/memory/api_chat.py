@@ -138,15 +138,16 @@ async def complete(body: ChatCompleteRequest, _: None = Depends(require_internal
             )
 
         # 助手消息的幂等键 = 用户消息 clientMessageId + ":assistant"，与用户消息命名空间
-        # 隔离；超时重试时直接回放已落库的助手消息，不重复写行、不重复投递后置任务
+        # 隔离；超时重试时直接回放已落库的助手消息，不重复写行、不重复投递后置任务。
+        # 解析时必须限定 role="assistant"：用户键 `foo:assistant` 与助手派生键字面重合，
+        # 只按幂等键查会把用户行当成助手回放，静默丢掉本轮回答与 memory_extract 任务。
         assistant_client_id = None
         if body.clientMessageId:
-            assistant_client_id = _assistant_client_id(body.clientMessageId)
-            existing = await MessageRepository.find_by_client_id(
-                session, body.conversationId, assistant_client_id,
+            assistant_client_id, replayed = await _resolve_assistant_client_id(
+                session, body.conversationId, body.clientMessageId,
             )
-            if existing is not None:
-                return {"assistantMessage": _message_dict(existing)}
+            if replayed is not None:
+                return {"assistantMessage": _message_dict(replayed)}
 
         try:
             # commit=False：助手消息先留在当前事务里，等后置任务一并入队后再原子提交
@@ -214,6 +215,35 @@ async def _enqueue_post_chat(
         )
 
 
+async def _resolve_assistant_client_id(
+        session: AsyncSession,
+        conversation_id: str,
+        client_message_id: str,
+) -> tuple[str, Message | None]:
+    """派生助手幂等键，并顺带查出可回放的助手消息。
+
+    用户消息可能先占用 `foo:assistant`（用户键与助手派生键字面重合），而 uk_conv_client 对
+    同一会话内的 client_message_id 唯一：此时继续用同一键写助手消息会撞唯一约束。因此该键
+    被任意角色占用且不是助手行时，退回哈希键；哈希对同一 clientMessageId 稳定，重试仍命中
+    同一条助手消息，不会重复写行或重复投递任务。
+
+    返回 (助手幂等键, 已存在的助手消息或 None)。
+    """
+    key = _assistant_client_id(client_message_id)
+    existing = await MessageRepository.find_by_client_id(
+        session, conversation_id, key, role="assistant",
+    )
+    if existing is not None:
+        return key, existing
+    # 键已被用户消息占用：换成哈希键再查一次，避免写入时违反唯一约束
+    if await MessageRepository.find_by_client_id(session, conversation_id, key) is not None:
+        key = _hashed_client_id(client_message_id)
+        existing = await MessageRepository.find_by_client_id(
+            session, conversation_id, key, role="assistant",
+        )
+    return key, existing
+
+
 def _assistant_client_id(client_message_id: str) -> str:
     """派生助手消息幂等键：`<clientMessageId>:assistant`，并保证不超过列宽 36。
 
@@ -223,6 +253,11 @@ def _assistant_client_id(client_message_id: str) -> str:
     candidate = f"{client_message_id}:assistant"
     if len(candidate) <= 36:
         return candidate
+    return _hashed_client_id(client_message_id)
+
+
+def _hashed_client_id(client_message_id: str) -> str:
+    """把幂等键压成 36 位列宽内的独立前缀键，用于超长键或派生键被占用时。"""
     digest = hashlib.sha1(client_message_id.encode("utf-8")).hexdigest()
     return f"a:{digest[:34]}"
 

@@ -256,10 +256,13 @@ class MessageRepository:
             conversation = fresh
 
         if client_message_id:
+            # 查重必须带角色：用户键 `foo:assistant` 与助手派生键 `foo:assistant` 会重合，
+            # 只按幂等键查会把另一角色的行当成本次幂等命中，静默吞掉本次写入
             existing = await session.scalar(
                 select(Message).where(
                     Message.conversation_id == conversation.id,
                     Message.client_message_id == client_message_id,
+                    Message.role == role,
                 )
             )
             if existing is not None:
@@ -296,14 +299,21 @@ class MessageRepository:
             session: AsyncSession,
             conversation_id: str,
             client_message_id: str,
+            role: str | None = None,
     ) -> Message | None:
-        """按幂等键查已存在的消息，用于识别重复提交。"""
-        return await session.scalar(
-            select(Message).where(
-                Message.conversation_id == conversation_id,
-                Message.client_message_id == client_message_id,
-            )
+        """按幂等键查已存在的消息，用于识别重复提交与回放助手回答。
+
+        role 非空时额外限定角色：用户消息与助手消息共用 client_message_id 列，用户键
+        `foo:assistant` 与助手派生键 `foo:assistant` 存在字面重合，不隔离角色就会把用户行
+        当成助手回放返回。role=None 保持“只按幂等键查”的旧语义。
+        """
+        stmt = select(Message).where(
+            Message.conversation_id == conversation_id,
+            Message.client_message_id == client_message_id,
         )
+        if role is not None:
+            stmt = stmt.where(Message.role == role)
+        return await session.scalar(stmt)
 
     @staticmethod
     async def recent(

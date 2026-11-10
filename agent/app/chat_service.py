@@ -76,6 +76,8 @@ async def prepare_chat(
             payload = exc.response.json()
         except ValueError:
             payload = {}
+        if not isinstance(payload, dict):
+            payload = {}
         detail = payload.get("detail")
         code = detail.get("code") if isinstance(detail, dict) else None
         if exc.response.status_code == 404:

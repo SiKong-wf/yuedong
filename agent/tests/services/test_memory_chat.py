@@ -47,6 +47,17 @@ async def _list_jobs_async(conversation_id: str) -> list[tuple[str, dict]]:
         return [(job.type, job.payload_json or {}) for job in jobs]
 
 
+async def _list_message_rows_async(conversation_id: str) -> list[tuple[int, str, str | None]]:
+    """按 seq 返回 (seq, role, clientMessageId)，用于校验幂等键没有跨角色串用。"""
+    async with SessionLocal() as session:
+        rows = list(await session.scalars(
+            select(Message)
+            .where(Message.conversation_id == conversation_id)
+            .order_by(Message.seq),
+        ))
+        return [(row.seq, row.role, row.client_message_id) for row in rows]
+
+
 def _prepare(memory_client, message: str, client_message_id: str | None = None) -> dict:
     """发起 prepare 并断言成功，返回响应体（会话、用户消息与租约）。"""
     prepared = memory_client.post(
@@ -207,6 +218,42 @@ def test_complete_rolls_back_message_when_enqueue_fails(memory_client, monkeypat
     assert memory_client.portal.call(_list_jobs_async, conversation_id) == []
 
     # complete 不释放租约，用例结束前手动归还，避免影响后续用例
+    _release(memory_client, conversation_id, lease_token)
+
+
+def test_complete_isolates_assistant_key_from_user_key(memory_client):
+    """用户消息占用 `<id>:assistant` 键时，complete 仍要落库助手回答并投递抽取任务。"""
+    # 用户键正好等于 complete 会派生的助手键：prepare 用 "collide:assistant" 落用户消息，
+    # 随后 complete 用 "collide" 派生同一个键，旧实现会把用户行当助手回放
+    body = _prepare(memory_client, "phase0 角色隔离", "collide:assistant")
+    conversation_id = body["conversation"]["id"]
+    lease_token = body["leaseToken"]
+    assert body["userMessage"]["clientMessageId"] == "collide:assistant"
+    assert body["userMessage"]["role"] == "user"
+
+    completed = _complete(memory_client, conversation_id, lease_token, "角色隔离回答", "collide")
+
+    assert completed.status_code == 200
+    assistant = completed.json()["assistantMessage"]
+    assert assistant["role"] == "assistant"
+    assert assistant["content"] == "角色隔离回答"
+
+    rows = memory_client.portal.call(_list_message_rows_async, conversation_id)
+    # 用户消息仍在且仍是 user 角色，助手消息另起一行
+    assert [role for _, role, _ in rows] == ["user", "assistant"]
+    assert rows[0][1] == "user"
+    assert len([role for _, role, _ in rows if role == "assistant"]) == 1
+    # 助手键不能复用用户行占用的键，且必须落在 varchar(36) 内
+    assert rows[1][2] != "collide:assistant"
+    assert len(rows[1][2]) <= 36
+
+    extract_jobs = [
+        job for job in memory_client.portal.call(_list_jobs_async, conversation_id)
+        if job[0] == "memory_extract"
+    ]
+    assert len(extract_jobs) == 1
+    assert extract_jobs[0][1] == {"assistant_message_id": assistant["id"]}
+
     _release(memory_client, conversation_id, lease_token)
 
 
