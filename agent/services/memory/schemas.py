@@ -1,11 +1,14 @@
-"""Memory Service 内部接口的请求模型：租约与上下文的入参与范围校验。
+"""Memory Service 内部接口的请求模型：租约、上下文与聊天生命周期的入参与范围校验。
 
 在架构中的角色：服务间 HTTP 契约的声明处。字段名保持 camelCase 以便与 Coordinator 的
-JSON 直接对齐；ttlSeconds、recentLimit 在这里做上下界约束，非法值直接 422，不进业务层。
+JSON 直接对齐；ttlSeconds、recentLimit、message 长度在这里做约束，非法值直接 422，
+不进业务层。
 
-被谁调用：api_lease.py、api_context.py 的路由函数入参。
-依赖：pydantic.BaseModel。
+被谁调用：api_lease.py、api_context.py、api_chat.py 的路由函数入参。
+依赖：pydantic.BaseModel、typing.Literal。
 """
+
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -39,3 +42,40 @@ class ContextRequest(BaseModel):
     conversationId: str
     query: str = ""
     recentLimit: int = Field(default=12, ge=1, le=50)
+
+
+class ChatPrepareRequest(BaseModel):
+    """聊天准备入参：有 conversationId 时续聊，为空时新建会话。
+
+    clientMessageId 是前端生成的幂等键，同一会话内重复提交返回 409，不再写第二条用户消息。
+    """
+
+    userId: int
+    message: str = Field(min_length=1, max_length=2000)
+    conversationId: str | None = None
+    clientMessageId: str | None = Field(default=None, max_length=36)
+
+
+class ChatCompleteRequest(BaseModel):
+    """聊天完成入参：把助手回答落库并投递记忆/摘要任务。
+
+    leaseToken 必须是 prepare 时拿到的 token，用于确认本次回答仍由当前请求持有会话；
+    steps 为 Agent 工具调用轨迹，status 区分正常完成、中断与失败（三种都要保留记录）。
+    clientMessageId 预留给后续幂等重放，当前 complete 不做去重。
+    """
+
+    userId: int
+    conversationId: str
+    content: str = Field(min_length=1, max_length=20000)
+    status: Literal["completed", "aborted", "error"] = "completed"
+    steps: list[dict[str, Any]] = Field(default_factory=list)
+    leaseToken: str = Field(min_length=1)
+    clientMessageId: str | None = Field(default=None, max_length=36)
+
+
+class ChatReleaseRequest(BaseModel):
+    """聊天结束释放租约入参：只释放自己持有的 token。"""
+
+    userId: int
+    conversationId: str
+    token: str

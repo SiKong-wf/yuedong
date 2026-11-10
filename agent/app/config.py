@@ -49,6 +49,8 @@ class Settings(BaseSettings):
     general_service_url: str = "http://127.0.0.1:8096"
     # 当前进程身份，用于日志与请求来源追踪
     service_name: str = "coordinator"
+    # Memory Service 是否在进程内启动记忆任务 worker；测试或纯 API 部署可关闭
+    memory_worker_enabled: bool = True
 
     postgres_host: str = "127.0.0.1"
     postgres_port: int = 5432

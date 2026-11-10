@@ -1,0 +1,207 @@
+"""聊天生命周期接口：prepare 前置准备、complete 落库助手中断/失败、release 释放租约。
+
+在架构中的角色：多 Agent 拆分后，会话、消息与任务队列都归 Memory Service 独占，Coordinator
+只负责调用 LLM 与工具，不再直接写 conversation/message/agent_job 表。一次对话的三步是：
+prepare（找/建会话、幂等检查、抢租约、构建上下文、落库用户消息）→ Coordinator 生成回答 →
+complete（落库助手消息、投递记忆抽取与摘要任务）→ release（释放生成租约）。
+
+被谁调用：Coordinator 的 app/memory_service_client.py（后续任务）。
+依赖：app.db.SessionLocal、app.memory.context.build_context、
+app.memory.repository（ConversationRepository/MessageRepository/LeaseLost）、
+app.memory.job_repository.JobRepository。
+"""
+
+import logging
+from typing import Any
+from uuid import uuid4
+
+from fastapi import APIRouter, Depends, HTTPException
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.config import settings
+from app.db import SessionLocal
+from app.memory.context import build_context
+from app.memory.job_repository import JobRepository
+from app.memory.models import Conversation, Message
+from app.memory.repository import (
+    ConversationRepository,
+    LeaseLost,
+    MessageRepository,
+)
+from services.common.auth import require_internal_token
+
+from .schemas import ChatCompleteRequest, ChatPrepareRequest, ChatReleaseRequest
+
+logger = logging.getLogger(__name__)
+
+router = APIRouter(prefix="/internal/chat", tags=["chat"])
+
+
+@router.post("/prepare")
+async def prepare(body: ChatPrepareRequest, _: None = Depends(require_internal_token)) -> dict:
+    """对话前置准备，返回租约、用户消息与 L1 上下文。
+
+    流程：找/建会话 → 幂等检查 → 抢租约 → build_context → 落库用户消息。任一步失败都会
+    释放租约，避免会话被一直判定为“生成中”。归属校验与租约接口口径一致：会话不存在或
+    不属于该用户 404，被他人持有租约 409。
+    """
+    async with SessionLocal() as session:
+        if body.conversationId:
+            conversation = await ConversationRepository.get(
+                session, body.userId, body.conversationId,
+            )
+            if conversation is None:
+                raise HTTPException(status_code=404, detail="会话不存在")
+        else:
+            conversation = await ConversationRepository.create(
+                session,
+                body.userId,
+                title=_title_from(body.message),
+            )
+
+        # 先查幂等键：重复请求不应再次抢锁，也不应写入第二条用户消息
+        if body.clientMessageId:
+            existing = await MessageRepository.find_by_client_id(
+                session, conversation.id, body.clientMessageId,
+            )
+            if existing is not None:
+                raise HTTPException(status_code=409, detail="重复的消息请求")
+
+        # 服务端生成租约 token，后续 complete/release 都必须带它证明持有权
+        lease_token = uuid4().hex
+        acquired = await ConversationRepository.acquire_generation(
+            session, body.userId, conversation.id, lease_token,
+        )
+        if not acquired:
+            raise HTTPException(status_code=409, detail="该会话正在生成")
+
+        try:
+            history = await build_context(
+                session, body.userId, conversation.id, body.message,
+            )
+            user_message = await MessageRepository.append(
+                session,
+                conversation,
+                role="user",
+                content=body.message,
+                client_message_id=body.clientMessageId,
+                lease_token=lease_token,
+            )
+        except LeaseLost as exc:
+            raise HTTPException(status_code=409, detail="租约已失效") from exc
+        except Exception:
+            # 上下文构建或落库失败必须归还租约，否则会话最长要等 TTL 过期才能再聊
+            await ConversationRepository.release_generation(
+                session, body.userId, conversation.id, lease_token,
+            )
+            raise
+
+        # append 可能已更新标题/计数，刷新后回显调用方真实落库状态
+        await session.refresh(conversation)
+        return {
+            "conversation": _conversation_dict(conversation),
+            "userMessage": _message_dict(user_message),
+            "history": history,
+            "leaseToken": lease_token,
+        }
+
+
+@router.post("/complete")
+async def complete(body: ChatCompleteRequest, _: None = Depends(require_internal_token)) -> dict:
+    """落库助手消息并投递后置任务，返回助手消息。
+
+    先校验会话归属与租约（token 不匹配说明已被新请求接管 -> 409），再以 lease_token 写入，
+    避免旧请求覆盖新会话。每条回答投递 memory_extract；每 N 条消息额外投递一次 summary。
+    本接口不释放租约，由调用方在 finally 调 /internal/chat/release。
+    """
+    async with SessionLocal() as session:
+        conversation = await ConversationRepository.get(
+            session, body.userId, body.conversationId,
+        )
+        if conversation is None:
+            raise HTTPException(status_code=404, detail="会话不存在")
+        if conversation.generation_token != body.leaseToken:
+            raise HTTPException(status_code=409, detail="租约已失效")
+
+        try:
+            assistant = await MessageRepository.append(
+                session,
+                conversation,
+                role="assistant",
+                content=body.content,
+                status=body.status,
+                steps=body.steps or None,
+                model=settings.deepseek_model,
+                lease_token=body.leaseToken,
+            )
+        except LeaseLost as exc:
+            raise HTTPException(status_code=409, detail="租约已失效") from exc
+
+        await _enqueue_post_chat(session, conversation, assistant)
+        await session.commit()
+        return {"assistantMessage": _message_dict(assistant)}
+
+
+@router.post("/release")
+async def release(body: ChatReleaseRequest, _: None = Depends(require_internal_token)) -> dict:
+    """释放生成租约；旧 token 或重复释放都幂等返回 ok，不会清掉别人的锁。"""
+    async with SessionLocal() as session:
+        await ConversationRepository.release_generation(
+            session, body.userId, body.conversationId, body.token,
+        )
+        return {"ok": True}
+
+
+async def _enqueue_post_chat(
+        session: AsyncSession,
+        conversation: Conversation,
+        assistant: Message,
+) -> None:
+    """投递后置任务：每条助手消息做记忆抽取，助手消息序号每满 N 条再压缩一次摘要。
+
+    只 flush 不 commit，由 complete 统一提交，保证消息与任务同事务落库。
+    """
+    await JobRepository.enqueue(
+        session,
+        "memory_extract",
+        conversation.user_id,
+        conversation.id,
+        {"assistant_message_id": assistant.id},
+    )
+    # 按助手消息序号取模定期摘要；下限 2 防止配置为 0/1 时每轮都触发或除零
+    every = max(2, settings.summary_every_messages)
+    if assistant.seq >= every and assistant.seq % every == 0:
+        await JobRepository.enqueue(
+            session,
+            "summary",
+            conversation.user_id,
+            conversation.id,
+            {},
+        )
+
+
+def _conversation_dict(conversation: Conversation) -> dict[str, Any]:
+    """会话回显字段：只暴露 Coordinator 需要的标识与标题。"""
+    return {
+        "id": conversation.id,
+        "userId": conversation.user_id,
+        "title": conversation.title,
+    }
+
+
+def _message_dict(message: Message) -> dict[str, Any]:
+    """消息回显字段：id/所属会话/序号/角色/内容/状态，字段名与 Coordinator 对齐。"""
+    return {
+        "id": message.id,
+        "conversationId": message.conversation_id,
+        "seq": message.seq,
+        "role": message.role,
+        "content": message.content,
+        "status": message.status,
+    }
+
+
+def _title_from(content: str, limit: int = 30) -> str:
+    """用首条消息前 30 个字符生成会话标题，空白输入回退为“新对话”。"""
+    text = " ".join(content.strip().split())
+    return text[:limit] or "新对话"
