@@ -383,6 +383,107 @@ RAG 使用 `BAAI/bge-small-zh-v1.5` 中文向量模型（fastembed ONNX，无需
 - 管理员：`admin / admin123`
 - 普通用户：`user / user123`
 
+## Agent 多服务 Compose（Phase 4）
+
+把 Agent 侧的七个进程、PostgreSQL + pgvector、RabbitMQ 收进一套 Compose 编排：
+`memory`、`mcp`、`data`、`safety`、`training`、`general`、`coordinator` + `postgres` + `rabbitmq`，
+七个 Python 服务共用同一个镜像 `yuedong-agent:p4`，只是启动命令、端口和 `SERVICE_NAME` 不同。
+
+### 一键启动
+
+```bat
+copy .env.compose.example .env.compose
+:: 可选：填写 DEEPSEEK_API_KEY；不填也能启动，LLM 相关专家会降级
+compose-up.bat
+```
+
+或手动执行：
+
+```bash
+docker compose --env-file .env.compose up -d --build
+```
+
+`compose-up.bat` 会自动在 `.env.compose` 缺失时从 `.env.compose.example` 复制一份，
+然后 `up -d --build` 并打印 `docker compose ps`。
+
+### 端口与网络
+
+只有三个入口暴露到宿主机：
+
+| 服务 | 宿主机端口 | 说明 |
+|---|---|---|
+| Coordinator | 8090（`COORDINATOR_HOST_PORT`） | 对外 `/agent/**`、`/health`、`/ready` |
+| PostgreSQL + pgvector | 5432（`POSTGRES_HOST_PORT`） | 本机已有 PG 时改成 55432 等空闲端口 |
+| RabbitMQ | 5672 / 15672（`RABBITMQ_PORT` / `RABBITMQ_MANAGEMENT_PORT`） | 管理端 guest/guest |
+
+Memory(8092)、MCP(8091)、Data(8093)、Safety(8094)、Training(8095)、General(8096)
+只在 Compose 内部网络 `agent-net` 上按服务名互相访问（如 `http://memory:8092`），不映射到宿主机，
+因此不会与本机 `start-services.bat` 起的同名端口冲突。
+
+### 边界说明
+
+- Java 业务服务（gateway/user/sport/points/product）与 Vue 前端不在本 Compose 内，
+  仍按上文“启动”章节在本机运行。
+- `GATEWAY_BASE_URL` 默认 `http://host.docker.internal:8080`（Compose 已为容器加 `extra_hosts`），
+  Data Expert 查询积分、排名、运动记录、商品时需要宿主机 Gateway 可访问；Gateway 不可用时
+  其余服务仍能启动，只是业务数据类问题会失败。
+- 不填 `DEEPSEEK_API_KEY` 时，依赖 LLM 的专家走降级回答，路由与健康检查照常。
+
+### 冒烟验证
+
+服务起来并 healthy 后执行（不调用 LLM、不创建真实消息）：
+
+```bash
+python scripts/phase4_smoke.py
+# 端口改过时：
+# COORDINATOR_URL=http://127.0.0.1:18090 COMPOSE_ENV=.env.compose python scripts/phase4_smoke.py
+# 使用了自定义 project 名（docker compose -p xxx）时，再带 COMPOSE_PROJECT=xxx
+```
+
+脚本检查 Coordinator `/agent/health`、`/ready`、`X-Request-Id` 回显，用
+`docker compose ps --format json` 判断九个服务是否 running/healthy，最后 `docker compose restart coordinator`
+并等待 60 秒内重新 ready；任何一项不过输出 FAIL 并返回 1。
+
+本次已在 `yuedong-agent-p4` project 上实测：九个容器全部 healthy，Memory 重启后
+Coordinator `/ready` 自动恢复；RabbitMQ 主队列与 DLQ 均为 0 条。测试使用
+`POSTGRES_HOST_PORT=55432`、`RABBITMQ_PORT=55672`、`COORDINATOR_HOST_PORT=18090`，
+避免与本机已有中间件冲突。
+
+### 停止
+
+```bat
+compose-down.bat
+:: 或
+docker compose --env-file .env.compose down
+:: 连数据卷一起删除（会丢 PG 数据与归档）
+docker compose --env-file .env.compose down -v
+```
+
+### CI
+
+- `.github/workflows/agent-ci.yml`：`agent/**`、`compose.yaml`、`.env.compose.example` 变更时
+  在 ubuntu 上跑 `uv sync --frozen`、`pytest`、`compileall` 和 `docker compose config` 校验。
+- 本地等价入口：`bash scripts/ci.sh`（自动选择 `agent/.venv/Scripts/python.exe`、
+  `agent/.venv/bin/python` 或 `uv run`）。
+
+### K8s 兼容
+
+- 所有配置通过环境变量注入（见 `compose.yaml` 的 `x-common-env`），无写死的宿主机地址；
+- 七个 Python 服务无状态，`/health` 为存活探针、`/ready` 为就绪探针，可直接映射成
+  `livenessProbe` / `readinessProbe`；
+- 依赖顺序用 `depends_on: condition: service_healthy` 表达，迁移到 K8s 时由探针与重试替代；
+- 归档默认写本地卷（`agent_archive`），生产可切 `ARCHIVE_BACKEND=s3` 指向对象存储；
+- 镜像不依赖宿主机路径，`pgdata` / `rabbitmq_data` / `agent_models` / `agent_archive`
+  在 K8s 里对应 PVC。
+- 当前镜像以 root 运行、命名卷默认 root 属主；迁 K8s 时应设置
+  `securityContext.runAsNonRoot` / `fsGroup`，或改用对象存储与只读模型卷。
+- `extra_hosts: host.docker.internal` 只对 Docker 有效；K8s 中应把 Gateway 换成一个
+  Service DNS，或通过 Ingress/外部地址访问。
+- Java 业务服务、Gateway、Vue 前端仍不在本 Compose；`GATEWAY_BASE_URL` 只是把
+  Data 的业务查询指向宿主机 Gateway，不代表 Java 已容器化。
+- Compose 里的 PostgreSQL 密码 `yuedong123`、RabbitMQ `guest/guest` 都是本地开发默认值，
+  生产必须改成 Secret/环境变量注入。
+
 ## 开发状态
 
 - [x] 需求分析与总体设计

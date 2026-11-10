@@ -25,6 +25,7 @@ application-local.yaml
 .env
 .env.*
 !.env.example
+!.env.compose.example
 
 # OS
 .DS_Store
