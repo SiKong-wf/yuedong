@@ -70,10 +70,10 @@ async def test_safety_veto_skips_llm_and_memory(monkeypatch):
 async def test_plan_passes_data_and_safety_to_prompt(monkeypatch):
     captured: dict = {}
 
-    async def fake_memories(user_id, query, top_k=5):
+    async def fake_memories(user_id, query, top_k=5, timeout=None):
         return [{"key": "goal.weekly", "value": "每周三次"}]
 
-    async def fake_knowledge(query, top_k=4):
+    async def fake_knowledge(query, top_k=4, timeout=None):
         return [{"content": "低冲击训练", "source": "guide#1"}]
 
     async def fake_chat_json(system, user, max_tokens=900, timeout=None):

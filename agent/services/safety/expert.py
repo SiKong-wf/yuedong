@@ -8,7 +8,7 @@ import logging
 
 from app.config import settings
 from app.llm import chat_json
-from app.safety_guard import RISK_LEVELS, conservative_safety
+from app.safety_guard import RISK_LEVELS, as_bool, conservative_safety
 from services.common.memory_api import memory_api
 
 logger = logging.getLogger(__name__)
@@ -58,13 +58,25 @@ def _render_context(memories: list[dict], chunks: list[dict]) -> str:
 
 async def review_safety(query: str, conversation_brief: str, user_id: int) -> dict:
     """评估安全问题；Memory/LLM 异常时返回保守结果而不是抛错。"""
+    # Memory 是安全评估的事实来源；给它的超时留出 LLM 预算，避免 Coordinator 先超时
+    memory_timeout = max(1.0, settings.safety_timeout / 3)
     memories_result, chunks_result = await asyncio.gather(
-        memory_api.search_memories(user_id, query, top_k=5),
-        memory_api.search_knowledge(query, top_k=4),
+        memory_api.search_memories(user_id, query, top_k=5, timeout=memory_timeout),
+        memory_api.search_knowledge(query, top_k=4, timeout=memory_timeout),
         return_exceptions=True,
     )
     memories = [] if isinstance(memories_result, Exception) else memories_result
     chunks = [] if isinstance(chunks_result, Exception) else chunks_result
+    if isinstance(memories_result, Exception) or isinstance(chunks_result, Exception):
+        # 丢失长期伤病约束时不能假装评估过：宁可保守拒绝
+        logger.warning(
+            "Safety 记忆检索失败 memories=%s knowledge=%s",
+            isinstance(memories_result, Exception),
+            isinstance(chunks_result, Exception),
+        )
+        fallback = conservative_safety("安全评估记忆检索不可用")
+        fallback["sources"] = _memory_state(memories, chunks)[1]
+        return fallback
     memory_constraints, sources = _memory_state(memories, chunks)
 
     prompt = (
@@ -82,7 +94,7 @@ async def review_safety(query: str, conversation_brief: str, user_id: int) -> di
             max_tokens=700,
             timeout=settings.safety_timeout,
         )
-        allowed = bool(data.get("allowed", False))
+        allowed = as_bool(data.get("allowed"))
         risk = str(data.get("riskLevel") or data.get("risk_level") or "unknown").lower()
         if risk not in RISK_LEVELS:
             risk = "unknown"

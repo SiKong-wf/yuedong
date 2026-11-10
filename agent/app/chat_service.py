@@ -198,7 +198,10 @@ async def chat_events(prepared: PreparedChat, token: str) -> AsyncIterator[dict[
                 else:
                     # Training 自称合规但最终检查失败时，done 里的状态也要改成 failed
                     statuses[-1] = {"agent": "training", "status": "failed"}
-                    answer = "训练计划未通过安全检查，先按以下限制调整：\n" + safety_answer(safety_result)
+                    if training_result is None:
+                        answer = "训练计划生成失败，先按以下安全限制调整：\n" + safety_answer(safety_result)
+                    else:
+                        answer = "训练计划未通过安全检查，先按以下限制调整：\n" + safety_answer(safety_result)
                     yield _agent_status("training", "failed")
             partial = answer
             yield {"event": "delta", "data": {"content": answer}}
@@ -220,7 +223,8 @@ async def chat_events(prepared: PreparedChat, token: str) -> AsyncIterator[dict[
                         partial += event["data"].get("content", "")
                     yield event
             else:
-                last_status = statuses[-1]["status"] if statuses else "ok"
+                general_statuses = [item for item in statuses if item.get("agent") == "general"]
+                last_status = general_statuses[-1]["status"] if general_statuses else "ok"
                 yield _agent_status("general", last_status)
                 partial = answer
                 yield {"event": "delta", "data": {"content": answer}}

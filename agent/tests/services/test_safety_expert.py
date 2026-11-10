@@ -56,14 +56,14 @@ def test_review_returns_expert_result(safety_client, monkeypatch):
 
 
 async def test_expert_merges_memory_constraints_and_sources(monkeypatch):
-    async def fake_memories(user_id, query, top_k=5):
+    async def fake_memories(user_id, query, top_k=5, timeout=None):
         return [{
             "key": "constraint.knee",
             "type": "constraint",
             "value": "膝盖有伤，避免跑步",
         }]
 
-    async def fake_knowledge(query, top_k=4):
+    async def fake_knowledge(query, top_k=4, timeout=None):
         return [{"content": "低冲击训练建议", "source": "training-guide#1"}]
 
     async def fake_chat_json(system, user, max_tokens=900, timeout=None):
@@ -91,10 +91,10 @@ async def test_expert_merges_memory_constraints_and_sources(monkeypatch):
 
 
 async def test_expert_returns_conservative_when_llm_fails(monkeypatch):
-    async def empty_memories(user_id, query, top_k=5):
+    async def empty_memories(user_id, query, top_k=5, timeout=None):
         return []
 
-    async def empty_knowledge(query, top_k=4):
+    async def empty_knowledge(query, top_k=4, timeout=None):
         return []
 
     async def broken_chat_json(*args, **kwargs):
@@ -111,7 +111,7 @@ async def test_expert_returns_conservative_when_llm_fails(monkeypatch):
     assert result["blockedReasons"] == ["安全评估服务不可用"]
 
 
-async def test_expert_survives_memory_failure(monkeypatch):
+async def test_expert_conservative_when_memory_fails(monkeypatch):
     async def broken_memories(*args, **kwargs):
         raise RuntimeError("memory down")
 
@@ -133,5 +133,35 @@ async def test_expert_survives_memory_failure(monkeypatch):
 
     result = await expert_module.review_safety("今天能训练吗", "", 7)
 
-    assert result["allowed"] is True
+    # 丢失长期伤病约束时不能假装评估通过
+    assert result["allowed"] is False
+    assert result["riskLevel"] == "unknown"
+    assert result["blockedReasons"] == ["安全评估记忆检索不可用"]
     assert result["sources"] == []
+
+
+async def test_expert_treats_string_false_as_veto(monkeypatch):
+    """模型把 allowed 返回成字符串 "false" 时不能按真值放行。"""
+
+    async def empty_memories(*args, **kwargs):
+        return []
+
+    async def empty_knowledge(*args, **kwargs):
+        return []
+
+    async def fake_chat_json(*args, **kwargs):
+        return {
+            "allowed": "false",
+            "riskLevel": "high",
+            "constraints": ["避免跑步"],
+            "blockedReasons": ["急性疼痛"],
+            "safeAlternatives": [],
+        }
+
+    monkeypatch.setattr(expert_module.memory_api, "search_memories", empty_memories)
+    monkeypatch.setattr(expert_module.memory_api, "search_knowledge", empty_knowledge)
+    monkeypatch.setattr(expert_module, "chat_json", fake_chat_json)
+
+    result = await expert_module.review_safety("膝盖疼能跑步吗", "", 7)
+
+    assert result["allowed"] is False

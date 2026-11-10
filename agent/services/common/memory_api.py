@@ -22,12 +22,14 @@ class MemoryInternalClient(ServiceClient):
             user_id: int,
             query: str,
             top_k: int = 5,
+            timeout: float | None = None,
     ) -> list[dict]:
         """按自然语言召回长期记忆，返回 Memory Service 的 memories 列表。"""
         response = await self.request(
             "POST",
             "/internal/memory/search",
             json={"userId": user_id, "query": query, "topK": top_k},
+            timeout=timeout,
         )
         response.raise_for_status()
         return response.json().get("memories") or []
@@ -36,12 +38,14 @@ class MemoryInternalClient(ServiceClient):
             self,
             query: str,
             top_k: int = 4,
+            timeout: float | None = None,
     ) -> list[dict]:
         """检索知识库，返回 chunks 列表。"""
         response = await self.request(
             "POST",
             "/internal/knowledge/search",
             json={"query": query, "topK": top_k},
+            timeout=timeout,
         )
         response.raise_for_status()
         return response.json().get("chunks") or []

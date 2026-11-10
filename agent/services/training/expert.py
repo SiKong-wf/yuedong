@@ -11,7 +11,7 @@ import time
 
 from app.config import settings
 from app.llm import chat_json
-from app.safety_guard import find_violation
+from app.safety_guard import as_bool, find_violation
 from services.common.memory_api import memory_api
 
 logger = logging.getLogger(__name__)
@@ -76,9 +76,10 @@ async def create_plan(
         }
 
     # 记忆/知识库只是补充上下文，任一失败都降级为空，不阻断计划生成
+    memory_timeout = max(1.0, settings.training_timeout / 4)
     memories_result, chunks_result = await asyncio.gather(
-        memory_api.search_memories(user_id, query, top_k=5),
-        memory_api.search_knowledge(query, top_k=4),
+        memory_api.search_memories(user_id, query, top_k=5, timeout=memory_timeout),
+        memory_api.search_knowledge(query, top_k=4, timeout=memory_timeout),
         return_exceptions=True,
     )
     memories = [] if isinstance(memories_result, Exception) else memories_result
@@ -118,7 +119,9 @@ async def create_plan(
     plan = str(data.get("plan") or "").strip()
     rationale = str(data.get("rationale") or "").strip()
     # 模型自称遵守约束不足以采信：空计划或命中禁用动作都标记为不满足约束
-    respects = bool(data.get("respectsConstraints", True)) and bool(plan)
+    respects = as_bool(data.get("respectsConstraints", True)) and bool(plan)
+    if not plan:
+        respects = False
     if plan and find_violation(plan, safety):
         respects = False
     return {
