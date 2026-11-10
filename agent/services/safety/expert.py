@@ -87,12 +87,14 @@ async def review_safety(query: str, conversation_brief: str, user_id: int) -> di
         + "\n\n用户问题：\n"
         + query
     )
+    usage: dict = {}
     try:
         data = await chat_json(
             SAFETY_SYSTEM_PROMPT,
             prompt,
-            max_tokens=700,
+            max_tokens=4000,
             timeout=settings.safety_timeout,
+            usage_out=usage,
         )
         allowed = as_bool(data.get("allowed"))
         risk = str(data.get("riskLevel") or data.get("risk_level") or "unknown").lower()
@@ -111,10 +113,12 @@ async def review_safety(query: str, conversation_brief: str, user_id: int) -> di
             "blockedReasons": _str_list(data.get("blockedReasons")),
             "safeAlternatives": _str_list(data.get("safeAlternatives")),
             "sources": merged_sources,
+            "usage": usage,
         }
     except Exception:
         logger.exception("Safety Expert 评估失败")
         fallback = conservative_safety()
         fallback["constraints"] = memory_constraints
         fallback["sources"] = sources
+        fallback["usage"] = usage
         return fallback

@@ -79,7 +79,8 @@ services:
       ARCHIVE_DIR: /data/archive
       MODEL_DIR: /data/models
     volumes:
-      - agent_models:/data/models
+      # 复用宿主已下载的 embedding 模型缓存，避免容器首次启动时因 HuggingFace 超时阻塞记忆检索
+      - ./agent/data/models:/data/models
       - agent_archive:/data/archive
     depends_on:
       postgres:
@@ -200,7 +201,6 @@ services:
 volumes:
   pgdata:
   rabbitmq_data:
-  agent_models:
   agent_archive:
 
 networks:

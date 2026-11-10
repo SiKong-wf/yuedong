@@ -37,10 +37,12 @@ async def chat_json(
         user: str,
         max_tokens: int = 900,
         timeout: float | None = None,
+        usage_out: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """发起一次 JSON 模式对话并解析结果。
 
     temperature=0 保证同类请求稳定；timeout 允许路由/General 使用比全局更短的预算。
+    usage_out 非空时回填模型返回的 prompt/completion/total tokens，供评测与成本统计使用。
     异常：LLMError（未配置 key、网络错误、输出非 JSON）。
     """
     response = await client(timeout).chat.completions.create(
@@ -52,6 +54,8 @@ async def chat_json(
         temperature=0,
         max_tokens=max_tokens,
     )
+    if usage_out is not None and response.usage is not None:
+        usage_out.update(response.usage.model_dump(exclude_none=True))
     content = response.choices[0].message.content or ""
     return parse_json(content)
 

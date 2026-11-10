@@ -88,6 +88,8 @@ async def stream_agent(
             {"role": "user", "content": message},
         ]
         steps: list[dict[str, Any]] = []
+        # 累计所有 LLM 轮次的 usage，供评测/成本统计；provider 不返回时保持 0
+        usage_total = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
 
         yield {"event": "start", "data": {"model": settings.deepseek_model, "tools": len(tools)}}
 
@@ -100,12 +102,19 @@ async def stream_agent(
                 tool_choice="auto",
                 temperature=0.2,
                 stream=True,
+                stream_options={"include_usage": True},
             )
 
             content_parts: list[str] = []
             tool_calls: dict[int, dict[str, Any]] = {}
 
             async for chunk in stream:
+                # 最后一个 chunk 通常只有 usage、没有 choices；必须先累计再跳过
+                if getattr(chunk, "usage", None) is not None:
+                    for key in usage_total:
+                        value = getattr(chunk.usage, key, None)
+                        if isinstance(value, int):
+                            usage_total[key] += value
                 if not chunk.choices:
                     continue
                 delta = chunk.choices[0].delta
@@ -129,7 +138,10 @@ async def stream_agent(
             if not tool_calls:
                 # 没有工具调用即视为最终回答，空内容也给一个兜底文案
                 answer = "".join(content_parts).strip() or "暂时没有得到有效回答。"
-                yield {"event": "done", "data": {"answer": answer, "steps": steps}}
+                yield {
+                    "event": "done",
+                    "data": {"answer": answer, "steps": steps, "usage": usage_total},
+                }
                 return
 
             ordered = [tool_calls[index] for index in sorted(tool_calls)]
@@ -184,6 +196,7 @@ async def stream_agent(
             "data": {
                 "answer": "这个问题需要多个步骤处理，已达到最大工具调用次数。请把问题拆小一点再试。",
                 "steps": steps,
+                "usage": usage_total,
             },
         }
 

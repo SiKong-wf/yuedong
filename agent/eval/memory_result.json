@@ -1,0 +1,182 @@
+[
+  {
+    "category": "canonical",
+    "id": "c1",
+    "passed": true,
+    "detail": "user_name -> profile.name (alias), expected profile.name (alias)"
+  },
+  {
+    "category": "canonical",
+    "id": "c2",
+    "passed": true,
+    "detail": "nickname -> profile.name (alias), expected profile.name (alias)"
+  },
+  {
+    "category": "canonical",
+    "id": "c3",
+    "passed": true,
+    "detail": "name -> profile.name (alias), expected profile.name (alias)"
+  },
+  {
+    "category": "canonical",
+    "id": "c4",
+    "passed": true,
+    "detail": "knee_pain -> constraint.knee_injury (alias), expected constraint.knee_injury (alias)"
+  },
+  {
+    "category": "canonical",
+    "id": "c5",
+    "passed": true,
+    "detail": "max_training_sessions_per_week -> constraint.max_weekly_training_sessions (alias), expected constraint.max_weekly_training_sessions (alias)"
+  },
+  {
+    "category": "canonical",
+    "id": "c6",
+    "passed": true,
+    "detail": "10k_goal -> goal.10k (alias), expected goal.10k (alias)"
+  },
+  {
+    "category": "canonical",
+    "id": "c7",
+    "passed": true,
+    "detail": "morning_running_preference -> preference.training_time (alias), expected preference.training_time (alias)"
+  },
+  {
+    "category": "canonical",
+    "id": "c8",
+    "passed": true,
+    "detail": "occupation -> profile.occupation (alias), expected profile.occupation (alias)"
+  },
+  {
+    "category": "canonical",
+    "id": "c9",
+    "passed": true,
+    "detail": "marathon_sub3 -> goal.marathon_sub3 (fallback), expected goal.marathon_sub3 (fallback)"
+  },
+  {
+    "category": "canonical",
+    "id": "c10",
+    "passed": true,
+    "detail": "goal.10k -> goal.10k (canonical), expected goal.10k (canonical)"
+  },
+  {
+    "category": "recall",
+    "id": "r1",
+    "passed": true,
+    "detail": "膝盖疼怎么训练 -> ['knee_injury', 'max_weekly_training_sessions', 'training_intensity', '10k', 'running_experience'], expected knee_injury"
+  },
+  {
+    "category": "recall",
+    "id": "r2",
+    "passed": true,
+    "detail": "我一般什么时候跑步 -> ['running_experience', 'training_time', 'marathon_sub3', '10k', 'max_weekly_training_sessions'], expected training_time"
+  },
+  {
+    "category": "recall",
+    "id": "r3",
+    "passed": true,
+    "detail": "我的10公里目标 -> ['10k', 'marathon_sub3', 'running_experience', 'max_weekly_training_sessions', 'training_intensity'], expected 10k"
+  },
+  {
+    "category": "recall",
+    "id": "r4",
+    "passed": true,
+    "detail": "每周最多练几次 -> ['max_weekly_training_sessions', 'running_experience', 'training_intensity', '10k', 'marathon_sub3'], expected max_weekly_training_sessions"
+  },
+  {
+    "category": "recall",
+    "id": "r5",
+    "passed": true,
+    "detail": "我做什么工作 -> ['occupation', '10k', 'max_weekly_training_sessions', 'training_intensity', 'running_experience'], expected occupation"
+  },
+  {
+    "category": "recall",
+    "id": "r6",
+    "passed": true,
+    "detail": "我叫张三丰 -> ['name', 'running_experience', 'max_weekly_training_sessions', 'marathon_sub3', '10k'], expected name"
+  },
+  {
+    "category": "recall",
+    "id": "r7",
+    "passed": true,
+    "detail": "我的跑步经验 -> ['running_experience', '10k', 'marathon_sub3', 'training_time', 'training_intensity'], expected running_experience"
+  },
+  {
+    "category": "recall",
+    "id": "r8",
+    "passed": true,
+    "detail": "想跑马拉松 -> ['marathon_sub3', '10k', 'running_experience', 'training_time', 'sport'], expected marathon_sub3"
+  },
+  {
+    "category": "recall",
+    "id": "r9",
+    "passed": true,
+    "detail": "训练强度偏好 -> ['training_intensity', 'max_weekly_training_sessions', '10k', 'running_experience', 'knee_injury'], expected training_intensity"
+  },
+  {
+    "category": "recall",
+    "id": "r10",
+    "passed": true,
+    "detail": "我喜欢什么运动 -> ['sport', 'running_experience', 'training_intensity', 'max_weekly_training_sessions', 'marathon_sub3'], expected sport"
+  },
+  {
+    "category": "forget",
+    "id": "f1",
+    "passed": true,
+    "detail": "top=constraint.knee_injury, auto=True, expected=constraint.knee_injury/True"
+  },
+  {
+    "category": "forget",
+    "id": "f2",
+    "passed": true,
+    "detail": "auto=False, candidates=5"
+  },
+  {
+    "category": "forget",
+    "id": "f3",
+    "passed": true,
+    "detail": "top=profile.name, auto=True, expected=profile.name/True"
+  },
+  {
+    "category": "forget",
+    "id": "f4",
+    "passed": true,
+    "detail": "top=constraint.max_weekly_training_sessions, auto=True, expected=constraint.max_weekly_training_sessions/True"
+  },
+  {
+    "category": "forget",
+    "id": "f5",
+    "passed": false,
+    "detail": "top=None, auto=False, expected=profile.occupation/False"
+  },
+  {
+    "category": "forget",
+    "id": "f6",
+    "passed": true,
+    "detail": "top=goal.10k, auto=False, expected=goal.10k/False"
+  },
+  {
+    "category": "forget",
+    "id": "f7",
+    "passed": true,
+    "detail": "top=profile.name, auto=False, expected=profile.name/False"
+  },
+  {
+    "category": "forget",
+    "id": "f8",
+    "passed": true,
+    "detail": "top=constraint.knee_injury, auto=True, expected=constraint.knee_injury/True"
+  },
+  {
+    "category": "forget",
+    "id": "f9",
+    "passed": true,
+    "detail": "auto=False, candidates=0"
+  },
+  {
+    "category": "forget",
+    "id": "f10",
+    "passed": true,
+    "detail": "top=preference.same_value_1, auto=False, expected=preference.same_value_1/False"
+  }
+]

@@ -377,7 +377,7 @@ async def _run_data(
         )
     except Exception:
         logger.exception("Data Expert 调用失败")
-        return None, [], {"agent": "data", "status": "failed"}, None
+        return None, [], {"agent": "data", "status": "failed", "usage": {}}, None
 
     steps = [
         {
@@ -395,6 +395,7 @@ async def _run_data(
         "agent": "data",
         "status": status,
         "latencyMs": result.get("latencyMs"),
+        "usage": result.get("usage") or {},
     }, result
 
 
@@ -411,9 +412,13 @@ async def _run_safety(
         )
     except Exception:
         logger.exception("Safety Expert 调用失败")
-        return conservative_safety(), {"agent": "safety", "status": "failed"}
+        return conservative_safety(), {"agent": "safety", "status": "failed", "usage": {}}
     status = "ok" if result.get("riskLevel") != "unknown" else "failed"
-    return result, {"agent": "safety", "status": status}
+    return result, {
+        "agent": "safety",
+        "status": status,
+        "usage": result.get("usage") or {},
+    }
 
 
 async def _run_training(
@@ -433,9 +438,13 @@ async def _run_training(
         )
     except Exception:
         logger.exception("Training Expert 调用失败")
-        return None, {"agent": "training", "status": "failed"}
+        return None, {"agent": "training", "status": "failed", "usage": {}}
     status = "ok" if result.get("plan") and result.get("respectsConstraints") else "failed"
-    return result, {"agent": "training", "status": status}
+    return result, {
+        "agent": "training",
+        "status": status,
+        "usage": result.get("usage") or {},
+    }
 
 
 def _training_answer(result: dict[str, Any], safety_result: dict[str, Any]) -> str:
@@ -476,12 +485,13 @@ async def _run_general(
         )
     except Exception:
         logger.exception("General Expert 调用失败")
-        return None, [], [{"agent": "general", "status": "failed"}]
+        return None, [], [{"agent": "general", "status": "failed", "usage": {}}]
 
     statuses.append({
         "agent": "general",
         "status": "ok" if result.get("available", True) else "failed",
         "latencyMs": result.get("latencyMs"),
+        "usage": result.get("usage") or {},
     })
     needs_data = bool(result.get("needsData"))
     needs_safety = bool(result.get("needsSafety"))
@@ -542,11 +552,17 @@ async def _done_payload(
 ) -> dict[str, Any]:
     """保存助手消息并组装 done 事件数据。"""
     assistant = await _save_assistant(prepared, answer, steps, "completed")
+    usage = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+    for item in statuses:
+        for key, value in (item.get("usage") or {}).items():
+            if key in usage and isinstance(value, int):
+                usage[key] += value
     return {
         "answer": answer,
         "steps": steps,
         "route": route,
         "expert_statuses": statuses,
+        "usage": usage,
         "conversation_id": prepared.conversation["id"],
         "user_message_id": prepared.user_message["id"],
         "assistant_message_id": assistant["id"],
@@ -579,7 +595,11 @@ async def _legacy_events(
                 answer,
                 data.get("steps") or [],
                 route,
-                statuses + [{"agent": "legacy", "status": "ok"}],
+                statuses + [{
+                    "agent": "legacy",
+                    "status": "ok",
+                    "usage": data.get("usage") or {},
+                }],
             )
             saved[0] = True
             data.update(payload)

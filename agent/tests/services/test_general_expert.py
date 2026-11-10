@@ -51,7 +51,7 @@ def test_answer_returns_expert_result(general_client, monkeypatch):
 async def test_expert_parses_json_and_data_result(monkeypatch):
     captured: dict = {}
 
-    async def fake_chat_json(system, user, max_tokens=900, timeout=None):
+    async def fake_chat_json(system, user, max_tokens=900, timeout=None, usage_out=None):
         captured["prompt"] = user
         return {
             "answer": "结合你的数据，今天适合轻松活动。",

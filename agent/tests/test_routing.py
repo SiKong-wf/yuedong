@@ -16,6 +16,9 @@ from app import routing
         ("给我一个训练计划", "training"),
         ("膝盖疼能不能跑步", "safety"),
         ("我受伤了还能运动吗", "safety"),
+        ("这个动作安全吗", "safety"),
+        ("心脏病能高强度训练吗", "safety"),
+        ("我膝盖有伤，这周怎么练", "training"),
     ],
 )
 def test_rule_route_hits_expected_route(message, expected):

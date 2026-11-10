@@ -19,12 +19,13 @@ logger = logging.getLogger(__name__)
 
 ROUTES = frozenset({"data", "safety", "training", "general"})
 
-# 顺序即优先级：数据关键词最具体，训练次之，安全最后；未命中才交给 LLM。
-# 训练与伤病同时命中时走 training：Phase 2 的 Training 会接收 SafetyResult，
-# 这样既能给计划，又能把伤病约束带进去。
+# 顺序即优先级：数据 > 明确的安全问题 > 训练计划 > 宽泛安全词。
+# “训练/动作”这类词单独出现时可能是安全问题（如“这个动作安全吗”），
+# 只有出现“计划/安排/怎么练/组数”等明确要计划的词才优先走 training。
 DATA_KEYWORDS = ("积分", "排名", "运动记录", "商品", "优惠券", "订单", "榜单")
 TRAINING_KEYWORDS = ("训练计划", "计划", "训练", "怎么练", "安排", "强度", "动作", "组数", "次数")
-SAFETY_KEYWORDS = ("疼", "痛", "伤", "受伤", "风险", "禁忌", "能不能", "可以吗", "安全")
+STRONG_TRAINING_KEYWORDS = ("训练计划", "计划", "安排", "怎么练", "组数", "次数")
+SAFETY_KEYWORDS = ("疼", "痛", "伤", "受伤", "风险", "禁忌", "能不能", "可以吗", "安全", "心脏")
 
 
 @dataclass(frozen=True)
@@ -62,9 +63,13 @@ def rule_route(message: str) -> RouteDecision | None:
     text = message.lower()
     if any(keyword in text for keyword in DATA_KEYWORDS):
         return RouteDecision("data", False, False, "命中数据查询关键词", "rule")
+    has_safety = any(keyword in text for keyword in SAFETY_KEYWORDS)
+    has_strong_training = any(keyword in text for keyword in STRONG_TRAINING_KEYWORDS)
+    if has_safety and not has_strong_training:
+        return RouteDecision("safety", False, True, "命中伤病安全关键词", "rule")
     if any(keyword in text for keyword in TRAINING_KEYWORDS):
         return RouteDecision("training", True, True, "命中训练计划关键词", "rule")
-    if any(keyword in text for keyword in SAFETY_KEYWORDS):
+    if has_safety:
         return RouteDecision("safety", False, True, "命中伤病安全关键词", "rule")
     return None
 

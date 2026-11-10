@@ -64,6 +64,7 @@ async def query_data(
             "summary": "暂时无法查询你的运动数据，请稍后再试。",
             "facts": [],
             "toolCalls": [],
+            "usage": {},
             "latencyMs": int((time.perf_counter() - started) * 1000),
         }
 
@@ -79,5 +80,6 @@ async def query_data(
         "summary": answer,
         "facts": [],
         "toolCalls": tool_calls,
+        "usage": result.get("usage") or {},
         "latencyMs": int((time.perf_counter() - started) * 1000),
     }

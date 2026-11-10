@@ -72,6 +72,7 @@ async def create_plan(
             "rationale": "安全评估未通过，暂不生成训练计划。",
             "sources": [],
             "respectsConstraints": False,
+            "usage": {},
             "latencyMs": int((time.perf_counter() - started) * 1000),
         }
 
@@ -99,12 +100,14 @@ async def create_plan(
         + "\n\n用户问题：\n"
         + query
     )
+    usage: dict = {}
     try:
         data = await chat_json(
             TRAINING_SYSTEM_PROMPT,
             prompt,
-            max_tokens=1600,
+            max_tokens=6000,
             timeout=settings.training_timeout,
+            usage_out=usage,
         )
     except Exception:
         logger.exception("Training Expert 生成失败")
@@ -113,6 +116,7 @@ async def create_plan(
             "rationale": "训练计划生成失败，请稍后再试。",
             "sources": _sources(memories, chunks, []),
             "respectsConstraints": False,
+            "usage": usage,
             "latencyMs": int((time.perf_counter() - started) * 1000),
         }
 
@@ -129,5 +133,6 @@ async def create_plan(
         "rationale": rationale[:1500],
         "sources": _sources(memories, chunks, _str_list(data.get("sources"))),
         "respectsConstraints": respects,
+        "usage": usage,
         "latencyMs": int((time.perf_counter() - started) * 1000),
     }

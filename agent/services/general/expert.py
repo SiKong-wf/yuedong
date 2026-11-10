@@ -48,12 +48,14 @@ async def answer_question(
 ) -> dict:
     """返回 GeneralResult；LLM 不可用时给通用兜底话术而不是抛错。"""
     started = time.perf_counter()
+    usage: dict = {}
     try:
         data = await chat_json(
             GENERAL_SYSTEM_PROMPT,
             _prompt(query, conversation_brief, data_result, safety_result),
-            max_tokens=1200,
+            max_tokens=4000,
             timeout=settings.general_timeout,
+            usage_out=usage,
         )
         answer = str(data.get("answer") or "").strip()
         if not answer:
@@ -65,6 +67,7 @@ async def answer_question(
             "sources": [str(item) for item in sources] if isinstance(sources, list) else [],
             "needsData": bool(data.get("needsData")),
             "needsSafety": bool(data.get("needsSafety")),
+            "usage": usage,
             "latencyMs": int((time.perf_counter() - started) * 1000),
         }
     except Exception:
@@ -75,5 +78,6 @@ async def answer_question(
             "sources": [],
             "needsData": False,
             "needsSafety": False,
+            "usage": usage,
             "latencyMs": int((time.perf_counter() - started) * 1000),
         }
