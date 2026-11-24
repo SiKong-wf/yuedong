@@ -9,6 +9,7 @@
  */
 import { createRouter, createWebHistory } from 'vue-router'
 import Login from './views/Login.vue'
+import Register from './views/Register.vue'
 import MainLayout from './layouts/MainLayout.vue'
 import Dashboard from './views/Dashboard.vue'
 import SportRecords from './views/SportRecords.vue'
@@ -23,11 +24,14 @@ import AdminProducts from './views/AdminProducts.vue'
 import AdminCoupons from './views/AdminCoupons.vue'
 import AdminSeasons from './views/AdminSeasons.vue'
 import Assistant from './views/Assistant.vue'
+import Profile from './views/Profile.vue'
+import AdminUsers from './views/AdminUsers.vue'
 
 // 路由表：登录页独立成页；其余页面作为 MainLayout 的子路由渲染在内容区
 // meta.auth 需要登录，meta.admin 需要管理员角色（普通用户会被守卫重定向到首页）
 const routes = [
   { path: '/login', component: Login },
+  { path: '/register', component: Register },
   {
     path: '/',
     component: MainLayout,
@@ -41,6 +45,8 @@ const routes = [
       { path: 'orders', component: Orders, meta: { auth: true } },
       { path: 'coupons', component: MyCoupons, meta: { auth: true } },
       { path: 'assistant', component: Assistant, meta: { auth: true } },
+      { path: 'profile', component: Profile, meta: { auth: true } },
+      { path: 'admin/users', component: AdminUsers, meta: { auth: true, admin: true } },
       { path: 'admin/products', component: AdminProducts, meta: { auth: true, admin: true } },
       { path: 'admin/coupons', component: AdminCoupons, meta: { auth: true, admin: true } },
       { path: 'admin/seasons', component: AdminSeasons, meta: { auth: true, admin: true } },
@@ -67,8 +73,8 @@ router.beforeEach((to) => {
   if (to.meta.admin && user?.role !== 'ADMIN') {
     return '/'
   }
-  // 已登录再访问登录页：直接进入首页
-  if (to.path === '/login' && token) {
+  // 已登录再访问登录页或注册页：直接进入首页
+  if ((to.path === '/login' || to.path === '/register') && token) {
     return '/'
   }
   return true

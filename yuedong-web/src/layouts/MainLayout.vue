@@ -26,6 +26,7 @@
           <div class="menu-group">管理员</div>
           <el-menu-item index="/admin/rules">积分规则</el-menu-item>
           <el-menu-item index="/admin/records">记录审核</el-menu-item>
+          <el-menu-item index="/admin/users">用户管理</el-menu-item>
           <el-menu-item index="/admin/products">商品管理</el-menu-item>
           <el-menu-item index="/admin/coupons">优惠券管理</el-menu-item>
           <el-menu-item index="/admin/seasons">赛季管理</el-menu-item>
@@ -36,8 +37,10 @@
       <el-header class="header">
         <div class="header-title">让每一次运动都有回响</div>
         <div class="user-box">
-          <span class="user-role">{{ auth.isAdmin ? '管理员' : '普通用户' }}</span>
+          <UserAvatar :avatar="auth.user?.avatar" :name="auth.user?.nickname || auth.user?.username" :size="36" />
           <span class="user-name">{{ auth.user?.nickname || auth.user?.username }}</span>
+          <span class="user-role">{{ auth.isAdmin ? '管理员' : '普通用户' }}</span>
+          <el-button text type="primary" @click="router.push('/profile')">个人资料</el-button>
           <el-button text type="danger" @click="logout">退出</el-button>
         </div>
       </el-header>
@@ -53,6 +56,7 @@
 // 关键状态：不维护自有状态，全部复用 Pinia 登录态（auth.user 昵称/用户名、auth.isAdmin 控制管理端菜单显隐）。
 import { useRouter } from 'vue-router'
 import { useAuthStore } from '../store'
+import UserAvatar from '../components/UserAvatar.vue'
 
 const router = useRouter()
 const auth = useAuthStore()

@@ -21,6 +21,11 @@ spring:
       discovery:
         server-addr: ${NACOS_ADDR:127.0.0.1:8848}
         register-enabled: true
+  # 头像上传：单文件不超过 2MB，整请求不超过 3MB
+  servlet:
+    multipart:
+      max-file-size: 2MB
+      max-request-size: 3MB
 
 # MyBatis-Plus：下划线列名自动映射驼峰属性；主键用雪花算法 assign_id 生成
 mybatis-plus:
@@ -38,6 +43,14 @@ yuedong:
   internal:
     token: ${YUDONG_INTERNAL_TOKEN:}
     expire-minutes: 10080
+  # 阿里云 OSS：Bucket 位于华北2（北京），访问密钥从系统环境变量读取
+  oss:
+    endpoint: oss-cn-beijing.aliyuncs.com
+    bucket: yuedong-ai
+    access-key-id: ${ALIYUN_ACCESSKEY_ID:}
+    access-key-secret: ${ALIYUN_ACCESSKEY_SECRET:}
+    public-base-url: https://yuedong-ai.oss-cn-beijing.aliyuncs.com
+    avatar-dir: avatars
 
 # 仅暴露 health/info 供网关与运维探活
 management:

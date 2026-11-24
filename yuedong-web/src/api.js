@@ -11,6 +11,14 @@ import request from './request'
 export const login = (data) => request.post('/auth/login', data)
 export const register = (data) => request.post('/auth/register', data)
 export const getMe = () => request.get('/user/me')
+export const updateMyProfile = (data) => request.patch('/user/me', data)
+export const changePassword = (data) => request.post('/user/me/password', data)
+export const uploadAvatar = (file) => {
+  const formData = new FormData()
+  formData.append('file', file)
+  // 不手动设置 Content-Type，交给浏览器生成带 boundary 的 multipart 头
+  return request.post('/user/me/avatar', formData, { timeout: 30000 })
+}
 
 // 运动记录：类型字典、新增、分页查询、详情、删除（删除实际是提交审核）
 export const getSportTypes = () => request.get('/sport/types')
@@ -70,3 +78,8 @@ export const pauseCoupon = (id) => request.put(`/admin/coupons/${id}/pause`)
 export const getAdminSeasons = () => request.get('/admin/seasons')
 export const createSeason = (data) => request.post('/admin/seasons', data)
 export const closeSeason = (id) => request.put(`/admin/seasons/${id}/close`)
+
+// 管理端：用户分页、启用/禁用、切换角色
+export const getAdminUsers = (params) => request.get('/admin/users/page', { params })
+export const updateUserStatus = (id, status) => request.put(`/admin/users/${id}/status`, { status })
+export const updateUserRole = (id, role) => request.put(`/admin/users/${id}/role`, { role })

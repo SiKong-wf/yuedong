@@ -27,11 +27,11 @@ spring:
           enabled: false
       # 显式路由表：lb:// 表示从 Nacos 取实例做负载均衡，http:// 为固定上游
       routes:
-        # 认证与用户资料
+        # 认证、用户资料与管理端用户管理
         - id: yuedong-user
           uri: lb://yuedong-user
           predicates:
-            - Path=/api/auth/**,/api/user/**
+            - Path=/api/auth/**,/api/user/**,/api/admin/users/**
           filters:
             # 去掉第一段 /api，转到下游的真实路径
             - StripPrefix=1
@@ -67,7 +67,7 @@ spring:
         cors-configurations:
           '[/**]':
             allowed-origin-patterns: "*"
-            allowed-methods: "GET,POST,PUT,DELETE,OPTIONS"
+            allowed-methods: "GET,POST,PUT,PATCH,DELETE,OPTIONS"
             allowed-headers: "*"
             allow-credentials: true
 

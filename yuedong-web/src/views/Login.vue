@@ -19,6 +19,7 @@
           登录
         </el-button>
       </el-form>
+      <div class="register-link">没有账号？<router-link to="/register">去注册</router-link></div>
       <div class="demo-tip">
         管理员：admin / admin123<br />
         普通用户：user / user123
@@ -57,3 +58,18 @@ async function submit() {
   }
 }
 </script>
+
+<style scoped>
+.register-link {
+  margin-top: 16px;
+  text-align: center;
+  color: #64748b;
+  font-size: 13px;
+}
+
+.register-link a {
+  color: #16a34a;
+  font-weight: 600;
+  text-decoration: none;
+}
+</style>
