@@ -42,3 +42,11 @@ __pycache__/
 *.pyc
 .pytest_cache/
 agent/eval/result.json
+agent/eval/benchmark_result.json
+agent/eval/routing_result.json
+
+# Temp / share artifacts
+.trae-html-share-packages/
+yuedong_sport-db-view.html
+*.html.zip
+docs/**/*.pdf

@@ -1,10 +1,9 @@
 /**
  * 文件说明：运动业务服务（service 层）。
- * 职责：运动类型/积分规则查询与维护、运动记录提交（算分 + 发事件）、本人记录分页与删除、
- * 管理端记录分页与审核（状态流转 + 审核流水 + 失效事件）。
+ * 职责：运动记录提交（落库 + 发计分事件）、本人记录分页/详情/删除、管理端记录分页。
  * 被谁调用：SportController、AdminSportController。
- * 依赖：SportRecordMapper（经 ServiceImpl 复用 CRUD）、SportTypeMapper、SportPointsRuleMapper、
- * SportRecordAuditMapper、SportEventPublisher、PointsCalculator；当前登录人身份从 UserContext 读取。
+ * 依赖：SportRecordMapper（经 ServiceImpl 复用 CRUD）、UserSportMapper、SportEventPublisher；
+ * 当前登录人身份从 UserContext 读取。
  */
 package com.yuedong.sport.service;
 
@@ -17,129 +16,95 @@ import com.yuedong.common.domain.PageDTO;
 import com.yuedong.common.exception.BizException;
 import com.yuedong.common.exception.ErrorCode;
 import com.yuedong.sport.domain.dto.AdminRecordPageQuery;
-import com.yuedong.sport.domain.dto.AuditFormDTO;
-import com.yuedong.sport.domain.dto.RuleFormDTO;
 import com.yuedong.sport.domain.dto.SportRecordFormDTO;
 import com.yuedong.sport.domain.dto.SportRecordPageQuery;
-import com.yuedong.sport.domain.entity.SportPointsRule;
 import com.yuedong.sport.domain.entity.SportRecord;
-import com.yuedong.sport.domain.entity.SportRecordAudit;
-import com.yuedong.sport.domain.entity.SportType;
+import com.yuedong.sport.domain.entity.UserSport;
 import com.yuedong.sport.domain.vo.SportRecordVO;
-import com.yuedong.sport.mapper.SportPointsRuleMapper;
-import com.yuedong.sport.mapper.SportRecordAuditMapper;
 import com.yuedong.sport.mapper.SportRecordMapper;
-import com.yuedong.sport.mapper.SportTypeMapper;
+import com.yuedong.sport.mapper.UserSportMapper;
 import com.yuedong.sport.mq.SportEventPublisher;
 import lombok.RequiredArgsConstructor;
-import org.springframework.beans.BeanUtils;
-import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
-import org.springframework.util.StringUtils;
 
+import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
 import java.util.UUID;
-import java.util.function.Function;
 import java.util.stream.Collectors;
 
 /**
  * 运动服务。
- * 记录状态约定：0 待计算、1 已计分、2 审核中、3 已失效；本类只负责记录侧状态，
- * 积分账本由积分服务消费 RabbitMQ 事件维护，二者通过事件最终一致。
+ * 记录只保存“谁、什么运动、多久、何时提交”，积分由积分服务消费事件后按时长计算。
  */
 @Service
 @RequiredArgsConstructor
 public class SportService extends ServiceImpl<SportRecordMapper, SportRecord> {
 
-    private final SportTypeMapper sportTypeMapper;
-    private final SportPointsRuleMapper ruleMapper;
-    private final SportRecordAuditMapper auditMapper;
+    /** 单次运动时长上限：6 小时。 */
+    private static final int MAX_DURATION_SEC = 6 * 3600;
+
+    private final UserSportMapper userSportMapper;
     private final SportEventPublisher eventPublisher;
 
     /**
-     * 查询启用的运动类型，按 sort 升序，供下拉选择。
-     */
-    public List<SportType> listTypes() {
-        return sportTypeMapper.selectList(
-                new com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper<SportType>()
-                        .eq(SportType::getStatus, 1)
-                        .orderByAsc(SportType::getSort));
-    }
-
-    /**
-     * 提交运动记录：校验时间 -> 取启用规则 -> 计算原始积分 -> 落库 -> 事务提交后发送计分事件。
+     * 提交运动记录：校验时长与运动归属 -> 落库 -> 事务提交后发送计分事件。
      * 事务边界：记录落库与事件注册在同一事务内，事件在 afterCommit 阶段才发送，避免回滚后误发。
-     * 幂等：依赖 uk_user_client(user_id, client_record_no) 唯一索引，重复提交抛 40001。
      *
      * @return 新记录 id
      */
     @Transactional
     public Long createRecord(SportRecordFormDTO dto) {
         Long userId = requireUser();
-        validateTime(dto);
-        // 每种运动类型只取一条启用规则，规则停用则该类型不可记录
-        SportPointsRule rule = ruleMapper.selectOne(
-                new com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper<SportPointsRule>()
-                        .eq(SportPointsRule::getSportType, dto.getSportType())
-                        .eq(SportPointsRule::getStatus, 1)
-                        .last("limit 1"));
-        if (rule == null) {
-            throw new BizException(ErrorCode.BAD_REQUEST, "该运动类型暂无积分规则");
+        int duration = dto.getDuration() == null ? 0 : dto.getDuration();
+        if (duration <= 0) {
+            throw new BizException(ErrorCode.SPORT_DATA_INVALID, "时长必须大于0");
+        }
+        if (duration > MAX_DURATION_SEC) {
+            throw new BizException(ErrorCode.SPORT_DATA_INVALID, "单次运动时长不能超过6小时");
+        }
+        UserSport userSport = userSportMapper.selectById(dto.getUserSportId());
+        if (userSport == null || !userId.equals(userSport.getUserId())
+                || userSport.getStatus() == null || userSport.getStatus() != 1) {
+            throw new BizException(ErrorCode.BAD_REQUEST, "运动类型不存在或已停用");
         }
 
-        int rawPoints = calculateRawPoints(dto, rule);
         SportRecord record = new SportRecord();
         record.setUserId(userId);
-        record.setSportType(dto.getSportType());
-        // 距离、卡路里未填时落库为 0，保证统计口径一致
-        record.setDistanceM(dto.getDistance() == null ? 0 : dto.getDistance());
-        record.setDurationSec(dto.getDuration());
-        record.setCalories(dto.getCalories() == null ? 0 : dto.getCalories());
-        record.setRawPoints(rawPoints);
-        record.setStartTime(dto.getStartTime());
-        record.setEndTime(dto.getEndTime());
-        // 来源默认手动录入
-        record.setSource(dto.getSource() == null ? 1 : dto.getSource());
-        record.setClientRecordNo(dto.getClientRecordNo());
-        record.setDeviceId(dto.getDeviceId());
-        // 规则计算完成即视为已计分；每日上限由积分服务按事件快照执行
-        record.setStatus(1);
-        try {
-            save(record);
-        } catch (DuplicateKeyException e) {
-            // 同一用户重复上报同一条客户端记录，直接按幂等冲突返回
-            throw new BizException(ErrorCode.SPORT_RECORD_DUPLICATE, "该运动记录已提交");
-        }
+        record.setUserSportId(userSport.getId());
+        record.setDurationSec(duration);
+        save(record);
 
-        // 事件携带积分与日上限快照，积分服务不再回查规则，避免规则变更影响历史记录
+        // 事件只带时长，积分服务按“每满 10 分钟 1 分”计算并执行单日上限
         eventPublisher.publishCreated(SportRecordCreatedEvent.builder()
                 .eventId(UUID.randomUUID().toString())
                 .recordId(record.getId())
                 .userId(userId)
-                .sportType(record.getSportType())
-                .rawPoints(rawPoints)
-                .dailyCap(rule.getDailyCap())
-                .bizDate(record.getStartTime().toLocalDate())
+                .userSportId(userSport.getId())
+                .durationSec(duration)
+                .bizDate(LocalDate.now())
                 .occurredAt(LocalDateTime.now())
                 .build());
         return record.getId();
     }
 
     /**
-     * 分页查询当前用户的运动记录，按开始时间倒序；查询条件为空时不参与过滤。
+     * 分页查询当前用户的运动记录，按提交时间倒序；查询条件为空时不参与过滤。
      */
     public PageDTO<SportRecordVO> pageMyRecords(SportRecordPageQuery query) {
         Long userId = requireUser();
         Page<SportRecord> page = new Page<>(query.pageNo(), query.pageSize());
         lambdaQuery()
                 .eq(SportRecord::getUserId, userId)
-                .eq(query.getSportType() != null, SportRecord::getSportType, query.getSportType())
-                .ge(query.getBeginTime() != null, SportRecord::getStartTime, query.getBeginTime())
-                .le(query.getEndTime() != null, SportRecord::getStartTime, query.getEndTime())
-                .orderByDesc(SportRecord::getStartTime)
+                .eq(query.getUserSportId() != null, SportRecord::getUserSportId, query.getUserSportId())
+                .ge(query.getBeginTime() != null, SportRecord::getCreateTime, query.getBeginTime())
+                .le(query.getEndTime() != null, SportRecord::getCreateTime, query.getEndTime())
+                .orderByDesc(SportRecord::getCreateTime)
+                .orderByDesc(SportRecord::getId)
                 .page(page);
         return toPageDTO(page);
     }
@@ -157,14 +122,11 @@ public class SportService extends ServiceImpl<SportRecordMapper, SportRecord> {
         if (record == null) {
             throw new BizException(ErrorCode.NOT_FOUND, "运动记录不存在");
         }
-        // 记录表只存 sport_type 数字，这里批量补一次类型名
-        return toVO(record, typeNameMap());
+        return toVO(record, userSportNameMap(List.of(record)));
     }
 
     /**
-     * 删除（申诉）本人运动记录：仅把状态置为 2 审核中，不做物理删除。
-     * 约束：已失效（3）的记录不允许再次提交；此处不发送积分事件，
-     * 是否扣回积分由管理员审核判定无效时触发。
+     * 删除本人运动记录：物理删除，并在事务提交后通知积分服务扣回该记录产生的积分。
      */
     @Transactional
     public void deleteMyRecord(Long id) {
@@ -176,150 +138,33 @@ public class SportService extends ServiceImpl<SportRecordMapper, SportRecord> {
         if (record == null) {
             throw new BizException(ErrorCode.NOT_FOUND, "运动记录不存在");
         }
-        if (record.getStatus() != null && record.getStatus() == 3) {
-            throw new BizException(ErrorCode.RECORD_STATUS_INVALID, "记录已失效");
-        }
-        lambdaUpdate()
-                .set(SportRecord::getStatus, 2)
-                .eq(SportRecord::getId, id)
-                .update();
+        removeById(id);
+        // 业务日期取提交日，积分服务按原流水日期冲减当日积分
+        eventPublisher.publishInvalidated(SportRecordInvalidatedEvent.builder()
+                .eventId(UUID.randomUUID().toString())
+                .recordId(record.getId())
+                .userId(userId)
+                .bizDate(record.getCreateTime() == null ? LocalDate.now() : record.getCreateTime().toLocalDate())
+                .reason("用户删除运动记录")
+                .occurredAt(LocalDateTime.now())
+                .build());
     }
 
     /**
-     * 管理端分页查询全部用户的运动记录，按创建时间倒序。
+     * 管理端分页查询全部用户的运动记录，按提交时间倒序。
      * 注意：不加用户隔离，调用方必须是管理员（由网关 /api/admin/** 角色校验保证）。
      */
     public PageDTO<SportRecordVO> pageAdminRecords(AdminRecordPageQuery query) {
         Page<SportRecord> page = new Page<>(query.pageNo(), query.pageSize());
         lambdaQuery()
                 .eq(query.getUserId() != null, SportRecord::getUserId, query.getUserId())
-                .eq(query.getStatus() != null, SportRecord::getStatus, query.getStatus())
-                .eq(query.getSportType() != null, SportRecord::getSportType, query.getSportType())
-                .ge(query.getBeginTime() != null, SportRecord::getStartTime, query.getBeginTime())
-                .le(query.getEndTime() != null, SportRecord::getStartTime, query.getEndTime())
+                .eq(query.getUserSportId() != null, SportRecord::getUserSportId, query.getUserSportId())
+                .ge(query.getBeginTime() != null, SportRecord::getCreateTime, query.getBeginTime())
+                .le(query.getEndTime() != null, SportRecord::getCreateTime, query.getEndTime())
                 .orderByDesc(SportRecord::getCreateTime)
+                .orderByDesc(SportRecord::getId)
                 .page(page);
         return toPageDTO(page);
-    }
-
-    /**
-     * 审核运动记录：更新状态、写入审核流水，判定无效时通知积分服务扣回。
-     * 状态流转：action=1 通过 -> 状态 1（已计分）；action=2 判定无效 -> 状态 3（已失效）。
-     * 事务边界：状态更新与审核流水同事务，失效事件在提交后发送。
-     * 约束：只有置为失效时才发布 invalidated 事件，通过操作不补发积分事件。
-     *
-     * @param dto action 为 1 或 2，其他值直接拒绝
-     */
-    @Transactional
-    public void audit(Long id, AuditFormDTO dto) {
-        Long adminId = requireUser();
-        SportRecord record = getById(id);
-        if (record == null) {
-            throw new BizException(ErrorCode.NOT_FOUND, "运动记录不存在");
-        }
-        // 记录审核前状态快照，便于追溯，缺失时按 0（待计算）处理
-        int before = record.getStatus() == null ? 0 : record.getStatus();
-        int after;
-        if (dto.getAction() == 1) {
-            after = 1;
-        } else if (dto.getAction() == 2) {
-            after = 3;
-        } else {
-            throw new BizException(ErrorCode.BAD_REQUEST, "暂不支持该审核动作");
-        }
-        lambdaUpdate()
-                .set(SportRecord::getStatus, after)
-                .set(StringUtils.hasText(dto.getReason()), SportRecord::getRemark, dto.getReason())
-                .eq(SportRecord::getId, id)
-                .update();
-
-        // 审核流水只追加不修改，保留完整的状态变更轨迹
-        SportRecordAudit audit = new SportRecordAudit();
-        audit.setRecordId(id);
-        audit.setAdminId(adminId);
-        audit.setAction(dto.getAction());
-        audit.setBeforeStatus(before);
-        audit.setAfterStatus(after);
-        audit.setReason(dto.getReason());
-        auditMapper.insert(audit);
-
-        if (after == 3) {
-            // 失效事件以运动开始日期作为业务日期，积分服务据此冲减当日积分
-            eventPublisher.publishInvalidated(SportRecordInvalidatedEvent.builder()
-                    .eventId(UUID.randomUUID().toString())
-                    .recordId(record.getId())
-                    .userId(record.getUserId())
-                    .bizDate(record.getStartTime() == null ? null : record.getStartTime().toLocalDate())
-                    .reason(dto.getReason())
-                    .occurredAt(LocalDateTime.now())
-                    .build());
-        }
-    }
-
-    /**
-     * 查询全部积分规则（不区分启用状态），按运动类型升序。
-     */
-    public List<SportPointsRule> listRules() {
-        return ruleMapper.selectList(
-                new com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper<SportPointsRule>()
-                        .orderByAsc(SportPointsRule::getSportType));
-    }
-
-    /**
-     * 新增积分规则，先校验运动类型存在。
-     * 约束：sport_points_rule.uk_sport_type 保证一种运动类型只有一条规则，重复时返回 409。
-     */
-    @Transactional
-    public void saveRule(RuleFormDTO dto) {
-        SportType type = sportTypeMapper.selectById(dto.getSportType());
-        if (type == null) {
-            throw new BizException(ErrorCode.BAD_REQUEST, "运动类型不存在");
-        }
-        SportPointsRule rule = new SportPointsRule();
-        BeanUtils.copyProperties(dto, rule);
-        try {
-            ruleMapper.insert(rule);
-        } catch (DuplicateKeyException e) {
-            throw new BizException(ErrorCode.CONFLICT, "该运动类型已配置规则");
-        }
-    }
-
-    /**
-     * 修改积分规则。
-     * 先按 id 确认规则存在，再整体覆盖可编辑字段；若改到已被占用的运动类型，
-     * 由唯一索引拦截并转换为 409。
-     */
-    @Transactional
-    public void updateRule(Long id, RuleFormDTO dto) {
-        SportPointsRule old = ruleMapper.selectById(id);
-        if (old == null) {
-            throw new BizException(ErrorCode.NOT_FOUND, "积分规则不存在");
-        }
-        SportPointsRule rule = new SportPointsRule();
-        BeanUtils.copyProperties(dto, rule);
-        rule.setId(id);
-        try {
-            ruleMapper.updateById(rule);
-        } catch (DuplicateKeyException e) {
-            throw new BizException(ErrorCode.CONFLICT, "该运动类型已配置规则");
-        }
-    }
-
-    /**
-     * 按规则计算原始积分，具体公式见 PointsCalculator。
-     */
-    private int calculateRawPoints(SportRecordFormDTO dto, SportPointsRule rule) {
-        return PointsCalculator.calculate(dto.getDistance(), dto.getDuration(), rule);
-    }
-
-    /**
-     * 校验运动起止时间：均不能为空，且结束时间必须严格晚于开始时间。
-     */
-    private void validateTime(SportRecordFormDTO dto) {
-        if (dto.getStartTime() == null || dto.getEndTime() == null
-                || !dto.getEndTime().isAfter(dto.getStartTime())) {
-            throw new BizException(ErrorCode.SPORT_DATA_INVALID, "结束时间必须晚于开始时间");
-        }
     }
 
     /**
@@ -335,44 +180,42 @@ public class SportService extends ServiceImpl<SportRecordMapper, SportRecord> {
     }
 
     /**
-     * 分页结果转 PageDTO：一次性取类型名映射，避免逐条查询。
+     * 分页结果转 PageDTO：一次性取自定义运动名映射，避免逐条查询。
      */
     private PageDTO<SportRecordVO> toPageDTO(Page<SportRecord> page) {
-        Map<Integer, String> typeNames = typeNameMap();
+        Map<Long, String> names = userSportNameMap(page.getRecords());
         List<SportRecordVO> list = page.getRecords().stream()
-                .map(record -> toVO(record, typeNames))
+                .map(record -> toVO(record, names))
                 .toList();
         return PageDTO.of(page.getTotal(), page.getPages(), list);
     }
 
     /**
-     * 构建运动类型 id -> 名称的映射。
-     * 类型数据量很小，按全表查询后在内存中去重（重复键取先出现的值）。
+     * 构建自定义运动 id -> 名称的映射；已停用的也一并查出，保证历史记录仍显示原名。
      */
-    private Map<Integer, String> typeNameMap() {
-        return sportTypeMapper.selectList(null).stream()
-                .collect(Collectors.toMap(SportType::getId, SportType::getName, (a, b) -> a));
+    private Map<Long, String> userSportNameMap(List<SportRecord> records) {
+        Set<Long> ids = records.stream()
+                .map(SportRecord::getUserSportId)
+                .filter(Objects::nonNull)
+                .collect(Collectors.toSet());
+        if (ids.isEmpty()) {
+            return Map.of();
+        }
+        return userSportMapper.selectBatchIds(ids).stream()
+                .collect(Collectors.toMap(UserSport::getId, UserSport::getName, (a, b) -> a));
     }
 
     /**
-     * 记录实体转视图对象：字段名与单位从“米/秒”改为前端使用的 distance/duration。
+     * 记录实体转视图对象：补齐运动名称，时长单位保持秒，提交时间直接取 createTime。
      */
-    private SportRecordVO toVO(SportRecord record, Map<Integer, String> typeNames) {
+    private SportRecordVO toVO(SportRecord record, Map<Long, String> names) {
         SportRecordVO vo = new SportRecordVO();
         vo.setId(record.getId());
         vo.setUserId(record.getUserId());
-        vo.setSportType(record.getSportType());
-        vo.setSportTypeName(typeNames.get(record.getSportType()));
-        vo.setDistance(record.getDistanceM());
+        vo.setUserSportId(record.getUserSportId());
+        vo.setSportName(names.getOrDefault(record.getUserSportId(), "已删除的运动"));
         vo.setDuration(record.getDurationSec());
-        vo.setCalories(record.getCalories());
-        vo.setPoints(record.getRawPoints());
-        vo.setClientRecordNo(record.getClientRecordNo());
-        vo.setStartTime(record.getStartTime());
-        vo.setEndTime(record.getEndTime());
-        vo.setStatus(record.getStatus());
-        vo.setRemark(record.getRemark());
-        vo.setCreateTime(record.getCreateTime());
+        vo.setSubmitTime(record.getCreateTime());
         return vo;
     }
 }

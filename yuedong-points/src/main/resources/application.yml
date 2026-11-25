@@ -52,8 +52,11 @@ mybatis-plus:
 
 yuedong:
   points:
-    # 单用户每日可获得的积分总上限，超出部分不再入账
-    daily-total-cap: 100
+    sport:
+      # 每满 10 分钟获得的运动积分
+      points-per-10min: 1
+      # 单用户每日运动积分上限，超出部分不再入账
+      daily-cap: 100
   # 服务间内部调用令牌，与用户服务保持一致
   internal:
     token: ${YUDONG_INTERNAL_TOKEN:}

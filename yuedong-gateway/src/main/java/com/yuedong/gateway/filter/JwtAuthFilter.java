@@ -86,7 +86,7 @@ public class JwtAuthFilter implements GlobalFilter, Ordered {
     /**
      * 判断是否为无需登录的公开路径。
      *
-     * <p>登录、注册、健康检查，以及运动类型/规则、商品详情、榜单等只读 GET 接口对外公开。</p>
+     * <p>登录、注册、健康检查，以及商品详情、榜单等只读 GET 接口对外公开。</p>
      */
     private boolean isPublic(String path, String method) {
         if (path.equals("/api/auth/login") || path.equals("/api/auth/register")) {
@@ -95,8 +95,7 @@ public class JwtAuthFilter implements GlobalFilter, Ordered {
         if (path.startsWith("/actuator/health")) {
             return true;
         }
-        if ("GET".equals(method) && (path.equals("/api/sport/types")
-                || path.equals("/api/sport/rules") || path.startsWith("/api/products/"))) {
+        if ("GET".equals(method) && path.startsWith("/api/products/")) {
             return true;
         }
         return "GET".equals(method) && path.startsWith("/api/boards/");

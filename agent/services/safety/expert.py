@@ -95,6 +95,7 @@ async def review_safety(query: str, conversation_brief: str, user_id: int) -> di
             max_tokens=4000,
             timeout=settings.safety_timeout,
             usage_out=usage,
+            json_mode=True,
         )
         allowed = as_bool(data.get("allowed"))
         risk = str(data.get("riskLevel") or data.get("risk_level") or "unknown").lower()

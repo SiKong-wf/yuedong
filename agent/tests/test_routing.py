@@ -67,7 +67,7 @@ async def test_route_query_falls_back_to_general_when_llm_fails(monkeypatch):
 
 
 async def test_llm_route_normalizes_training_flags(monkeypatch):
-    async def fake_chat_json(system, user, max_tokens=900, timeout=None):
+    async def fake_chat_json(system, user, max_tokens=900, timeout=None, json_mode=False):
         return {"route": "training", "needs_data": False, "needs_safety": False, "reason": "要计划"}
 
     monkeypatch.setattr(routing, "chat_json", fake_chat_json)
@@ -80,7 +80,7 @@ async def test_llm_route_normalizes_training_flags(monkeypatch):
 
 
 async def test_llm_route_rejects_unknown_route(monkeypatch):
-    async def fake_chat_json(system, user, max_tokens=900, timeout=None):
+    async def fake_chat_json(system, user, max_tokens=900, timeout=None, json_mode=False):
         return {"route": "unknown"}
 
     monkeypatch.setattr(routing, "chat_json", fake_chat_json)

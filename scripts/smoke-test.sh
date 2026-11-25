@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 冒烟测试：串行走通「登录 -> 权限 -> 运动记录 -> 积分/签到 -> 优惠券/下单/支付 -> 后台查询」主链路
+# 冒烟测试：串行走通「登录 -> 权限 -> 我的运动/运动记录 -> 积分/签到 -> 优惠券/下单/支付 -> 后台查询」主链路
 # 用法：bash scripts/smoke-test.sh [网关地址]，默认 http://127.0.0.1:8080
 # 前置条件：
 #   1. MySQL/Redis/RabbitMQ/Nacos 已启动，且已导入 docs/sql 下的建表与种子数据
@@ -37,19 +37,23 @@ ADMIN_LOGIN=$(curl -fsS -X POST "$BASE/api/auth/login" \
   -H 'Content-Type: application/json' \
   -d '{"username":"admin","password":"admin123"}')
 ADMIN_TOKEN=$(printf '%s' "$ADMIN_LOGIN" | json_get "['data']['token']")
-ADMIN_RULES=$(curl -fsS "$BASE/api/admin/sport/rules" -H "Authorization: Bearer $ADMIN_TOKEN")
-printf '%s' "$ADMIN_RULES" | grep -q '"code":200' || fail "admin rules"
-USER_ADMIN_STATUS=$(curl -s -o /dev/null -w '%{http_code}' "$BASE/api/admin/sport/rules" \
+ADMIN_RECORDS=$(curl -fsS "$BASE/api/admin/records/page?pageNo=1&pageSize=1" -H "Authorization: Bearer $ADMIN_TOKEN")
+printf '%s' "$ADMIN_RECORDS" | grep -q '"code":200' || fail "admin records"
+USER_ADMIN_STATUS=$(curl -s -o /dev/null -w '%{http_code}' "$BASE/api/admin/records/page?pageNo=1&pageSize=1" \
   -H "Authorization: Bearer $TOKEN")
 [ "$USER_ADMIN_STATUS" = "403" ] || fail "expected 403, got $USER_ADMIN_STATUS"
 ok "admin works, normal user gets 403"
 
-# 3. 上报一条运动记录（clientRecordNo 幂等），随后等待 MQ 异步计分落库
-say 3 "create sport record"
+# 3. 先创建“我的运动”，再提交一条 30 分钟运动记录，随后等待 MQ 异步计分落库
+say 3 "create my sport and record"
+SPORT_ID=$(curl -fsS -X POST "$BASE/api/sport/my-types" \
+  -H 'Content-Type: application/json' \
+  -H "Authorization: Bearer $TOKEN" \
+  -d "{\"name\":\"冒烟运动$TS\",\"icon\":\"🏃\"}" | json_get "['data']")
 RECORD=$(curl -fsS -X POST "$BASE/api/sport/records" \
   -H 'Content-Type: application/json' \
   -H "Authorization: Bearer $TOKEN" \
-  -d "{\"sportType\":1,\"distance\":5000,\"duration\":1800,\"calories\":320,\"startTime\":\"2026-11-04 18:00:00\",\"endTime\":\"2026-11-04 18:30:00\",\"source\":1,\"clientRecordNo\":\"smoke-$TS\"}")
+  -d "{\"userSportId\":$SPORT_ID,\"duration\":1800}")
 printf '%s' "$RECORD" | grep -q '"code":200' || fail "create record"
 # sleep 4：给 RabbitMQ 消费与积分入账留出时间，查看 today 时已包含本条运动积分
 sleep 4

@@ -24,8 +24,7 @@
         <el-menu-item index="/assistant">AI 教练</el-menu-item>
         <template v-if="auth.isAdmin">
           <div class="menu-group">管理员</div>
-          <el-menu-item index="/admin/rules">积分规则</el-menu-item>
-          <el-menu-item index="/admin/records">记录审核</el-menu-item>
+          <el-menu-item index="/admin/records">运动记录</el-menu-item>
           <el-menu-item index="/admin/users">用户管理</el-menu-item>
           <el-menu-item index="/admin/products">商品管理</el-menu-item>
           <el-menu-item index="/admin/coupons">优惠券管理</el-menu-item>

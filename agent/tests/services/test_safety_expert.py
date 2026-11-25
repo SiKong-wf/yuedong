@@ -66,7 +66,7 @@ async def test_expert_merges_memory_constraints_and_sources(monkeypatch):
     async def fake_knowledge(query, top_k=4, timeout=None):
         return [{"content": "低冲击训练建议", "source": "training-guide#1"}]
 
-    async def fake_chat_json(system, user, max_tokens=900, timeout=None, usage_out=None):
+    async def fake_chat_json(system, user, max_tokens=900, timeout=None, usage_out=None, json_mode=False):
         assert "膝盖有伤" in user
         return {
             "allowed": True,

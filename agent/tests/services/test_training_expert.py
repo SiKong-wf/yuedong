@@ -76,7 +76,7 @@ async def test_plan_passes_data_and_safety_to_prompt(monkeypatch):
     async def fake_knowledge(query, top_k=4, timeout=None):
         return [{"content": "低冲击训练", "source": "guide#1"}]
 
-    async def fake_chat_json(system, user, max_tokens=900, timeout=None, usage_out=None):
+    async def fake_chat_json(system, user, max_tokens=900, timeout=None, usage_out=None, json_mode=False):
         captured["prompt"] = user
         return {
             "plan": "周一游泳，周三骑行。",

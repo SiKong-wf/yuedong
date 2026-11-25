@@ -20,12 +20,11 @@ import java.time.LocalDateTime;
  *
  * <p>字段说明：
  * <ul>
- *   <li>id 主键，自增；userId 用户 id；sportRecordId 运动记录 id（签到等为 null）；</li>
- *   <li>sportType 运动类型 id，签到固定为 0；bizKey 业务幂等键（sport:{id}、sign:{date}、adjust:{id}）；</li>
+ *   <li>id 主键，自增；userId 用户 id；sportRecordId 运动记录 id（签到为 null）；</li>
+ *   <li>userSportId 用户自建运动 id，签到为空；bizKey 业务幂等键（sport:{id}、sign:{date}、adjust:{id}）；</li>
  *   <li>pointsType 积分类型：1 运动、2 签到、3 连续签到奖励、4 调整；</li>
  *   <li>points 积分数量，负数为扣回；seasonId 所属赛季；</li>
- *   <li>bizDate 业务日期（用于按日汇总与日上限），与 createTime 可能不同（如延迟消息、扣回沿用原日期）；</li>
- *   <li>remark 展示用备注；createTime 由数据库默认值生成。</li>
+ *   <li>bizDate 业务日期（用于按日汇总与日上限）；createTime 由数据库默认值生成。</li>
  * </ul>
  * 约束：{@code (user_id, biz_key)} 唯一，任何写入方都必须容忍重复插入异常。
  */
@@ -36,12 +35,11 @@ public class PointsRecord {
     private Long id;
     private Long userId;
     private Long sportRecordId;
-    private Integer sportType;
+    private Long userSportId;
     private String bizKey;
     private Integer pointsType;
     private Integer points;
     private Integer seasonId;
     private LocalDate bizDate;
-    private String remark;
     private LocalDateTime createTime;
 }

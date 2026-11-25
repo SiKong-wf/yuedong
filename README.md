@@ -127,6 +127,7 @@ Agent 的 Phase 3 outbox 复用同一套 AMQP 地址（5672/15672）：已有本
 
 ## 设计文档
 
+- [Code Wiki（代码级文档）](docs/code-wiki/README.md)
 - [需求分析与设计](docs/悦动-运动打卡与积分平台-需求分析与设计.md)
 - [微服务详细设计](docs/悦动-微服务详细设计.md)
 - [接口文档](docs/悦动-接口文档.md)

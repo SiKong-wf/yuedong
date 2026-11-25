@@ -13,8 +13,7 @@ package com.yuedong.points.constants;
  * <p>各常量均为「前缀 + 业务段」，实际 key 由调用方追加日期、用户或赛季后缀：
  * <ul>
  *   <li>{@link #BOARD_TOTAL}：ZSet，member=userId，score=赛季累计积分，key 形如 {@code yuedong:board:total:{seasonId}}；</li>
- *   <li>{@link #DAILY_TOTAL}：String，当日全类型积分合计，key 形如 {@code yuedong:points:daily:total:{yyyy-MM-dd}:{userId}}；</li>
- *   <li>{@link #DAILY_TYPE}：String，当日单运动类型积分，key 形如 {@code yuedong:points:daily:type:{yyyy-MM-dd}:{userId}:{sportType}}；</li>
+ *   <li>{@link #DAILY_TOTAL}：String，当日运动积分合计，key 形如 {@code yuedong:points:daily:total:{yyyy-MM-dd}:{userId}}；</li>
  *   <li>{@link #SIGN}：BitMap，第 n-1 位表示当月第 n 天是否签到，key 形如 {@code yuedong:sign:{userId}:{yyyyMM}}。</li>
  * </ul>
  * 约束：key 一旦上线即与线上数据绑定，修改会导致历史计数与签到记录「失效」，需谨慎。
@@ -22,8 +21,7 @@ package com.yuedong.points.constants;
 public interface RedisKeys {
     String PREFIX = "yuedong:";
     String BOARD_TOTAL = PREFIX + "board:total:";
-    // 以下两个日计数 key 由 Lua 脚本 add_points.lua 原子读改写，TTL 在脚本内统一设为 2 天。
+    // 日计数 key 由 Lua 脚本 add_points.lua 原子读改写，TTL 在脚本内统一设为 2 天。
     String DAILY_TOTAL = PREFIX + "points:daily:total:";
-    String DAILY_TYPE = PREFIX + "points:daily:type:";
     String SIGN = PREFIX + "sign:";
 }

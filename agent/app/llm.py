@@ -38,6 +38,7 @@ async def chat_json(
         max_tokens: int = 900,
         timeout: float | None = None,
         usage_out: dict[str, Any] | None = None,
+        json_mode: bool = False,
 ) -> dict[str, Any]:
     """发起一次 JSON 模式对话并解析结果。
 
@@ -45,15 +46,19 @@ async def chat_json(
     usage_out 非空时回填模型返回的 prompt/completion/total tokens，供评测与成本统计使用。
     异常：LLMError（未配置 key、网络错误、输出非 JSON）。
     """
-    response = await client(timeout).chat.completions.create(
-        model=settings.deepseek_model,
-        messages=[
+    kwargs: dict[str, Any] = {
+        "model": settings.deepseek_model,
+        "messages": [
             {"role": "system", "content": system},
             {"role": "user", "content": user},
         ],
-        temperature=0,
-        max_tokens=max_tokens,
-    )
+        "temperature": 0,
+        "max_tokens": max_tokens,
+    }
+    if json_mode:
+        # DeepSeek JSON mode 会约束输出为合法 JSON，降低 reasoning 后截断的概率
+        kwargs["response_format"] = {"type": "json_object"}
+    response = await client(timeout).chat.completions.create(**kwargs)
     if usage_out is not None and response.usage is not None:
         usage_out.update(response.usage.model_dump(exclude_none=True))
     content = response.choices[0].message.content or ""

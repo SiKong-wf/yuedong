@@ -92,6 +92,7 @@ async def llm_route(message: str) -> RouteDecision:
         message,
         max_tokens=120,
         timeout=settings.router_timeout,
+        json_mode=True,
     )
     route = str(data.get("route") or "").strip().lower()
     if route not in ROUTES:

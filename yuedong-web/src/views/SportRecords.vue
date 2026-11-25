@@ -1,35 +1,33 @@
 <!--
   页面：运动记录（SportRecords）。
   路由：/sport（需要登录，见 router.js）。
-  依赖接口：getSportTypes（运动类型字典）、getSportRecords（分页列表）、
-  createSportRecord（新增记录）、deleteSportRecord（删除即提交审核）。
+  依赖接口：getMySports（我的运动）、createSportRecord（提交记录）、
+  getSportRecordPoints（按记录查实际积分）、deleteSportRecord（物理删除并扣回积分）、
+  createMySport/updateMySport/deleteMySport/enableMySport（我的运动维护）。
 -->
 <template>
   <div>
     <div class="toolbar">
       <div>
         <h2 class="page-title">运动记录</h2>
-        <div style="color: #64748b">记录你的每一次运动，系统会自动计算积分</div>
+        <div style="color: #64748b">记录运动时长，每满 10 分钟获得 1 积分，每日上限 100 分</div>
       </div>
       <el-button type="success" @click="openCreate">记录运动</el-button>
     </div>
 
     <div class="page-card">
       <el-table :data="records" empty-text="还没有运动记录">
-        <el-table-column prop="sportTypeName" label="运动类型" width="90" />
-        <el-table-column label="距离/时长" width="150">
+        <el-table-column prop="sportName" label="运动" min-width="140" />
+        <el-table-column label="时长" width="120">
+          <template #default="{ row }">{{ formatMinutes(row.duration) }} 分钟</template>
+        </el-table-column>
+        <el-table-column label="积分" width="140">
           <template #default="{ row }">
-            {{ row.distance || 0 }} 米 / {{ Math.round((row.duration || 0) / 60) }} 分钟
+            <span :style="{ color: rowPoints(row).color, fontWeight: 700 }">{{ rowPoints(row).text }}</span>
           </template>
         </el-table-column>
-        <el-table-column prop="points" label="积分" width="70" />
-        <el-table-column label="状态" width="80">
-          <template #default="{ row }">
-            <el-tag :type="statusType(row.status)" size="small">{{ statusText(row.status) }}</el-tag>
-          </template>
-        </el-table-column>
-        <el-table-column prop="startTime" label="开始时间" min-width="150" />
-        <el-table-column label="操作" width="70">
+        <el-table-column prop="submitTime" label="提交时间" min-width="170" />
+        <el-table-column label="操作" width="90">
           <template #default="{ row }">
             <el-button text type="danger" @click="remove(row)">删除</el-button>
           </template>
@@ -46,126 +44,218 @@
       </div>
     </div>
 
-    <el-dialog v-model="dialogVisible" title="记录运动" width="520px">
-      <el-form :model="form" label-width="90px">
-        <el-form-item label="运动类型">
-          <el-select v-model="form.sportType" placeholder="请选择" style="width: 100%">
-            <el-option v-for="t in types" :key="t.id" :label="t.name" :value="t.id" />
-          </el-select>
-        </el-form-item>
-        <el-form-item label="距离(米)">
-          <el-input-number v-model="form.distance" :min="0" :step="100" style="width: 100%" />
+    <el-dialog v-model="dialogVisible" title="记录运动" width="480px">
+      <el-empty v-if="!mySports.length" description="还没有我的运动，请先添加">
+        <el-button type="success" @click="openNewSport">新增我的运动</el-button>
+      </el-empty>
+      <el-form v-else :model="form" label-width="100px">
+        <el-form-item label="我的运动">
+          <div class="type-row">
+            <el-select v-model="form.userSportId" placeholder="请选择" style="flex: 1">
+              <el-option
+                v-for="s in mySports"
+                :key="s.id"
+                :label="s.icon ? s.icon + ' ' + s.name : s.name"
+                :value="s.id"
+              />
+            </el-select>
+            <el-button @click="openNewSport">新增</el-button>
+            <el-button @click="openManage">管理</el-button>
+          </div>
         </el-form-item>
         <el-form-item label="时长(分钟)">
-          <el-input-number v-model="form.durationMinutes" :min="1" :step="5" style="width: 100%" />
-        </el-form-item>
-        <el-form-item label="卡路里">
-          <el-input-number v-model="form.calories" :min="0" :step="10" style="width: 100%" />
-        </el-form-item>
-        <el-form-item label="开始时间">
-          <el-date-picker
-            v-model="form.startTime"
-            type="datetime"
-            value-format="YYYY-MM-DD HH:mm:ss"
-            placeholder="选择开始时间"
-            style="width: 100%"
-          />
-        </el-form-item>
-        <el-form-item label="结束时间">
-          <el-date-picker
-            v-model="form.endTime"
-            type="datetime"
-            value-format="YYYY-MM-DD HH:mm:ss"
-            placeholder="选择结束时间"
-            style="width: 100%"
-          />
+          <el-input-number v-model="form.durationMinutes" :min="1" :max="360" style="width: 100%" />
+          <div class="form-tip">单次最长 6 小时，按每满 10 分钟 1 分计算</div>
         </el-form-item>
       </el-form>
       <template #footer>
         <el-button @click="dialogVisible = false">取消</el-button>
-        <el-button type="success" :loading="saving" @click="submit">保存</el-button>
+        <el-button v-if="mySports.length" type="success" :loading="saving" @click="submit">保存</el-button>
       </template>
+    </el-dialog>
+
+    <el-dialog v-model="sportDialogVisible" title="新增我的运动" width="420px">
+      <el-form label-width="70px">
+        <el-form-item label="名称">
+          <el-input v-model="newSport.name" maxlength="20" show-word-limit placeholder="如：攀岩、跳绳" />
+        </el-form-item>
+        <el-form-item label="图标">
+          <div class="icon-list">
+            <button
+              v-for="icon in iconChoices"
+              :key="icon"
+              type="button"
+              class="icon-item"
+              :class="{ active: newSport.icon === icon }"
+              @click="newSport.icon = icon"
+            >
+              {{ icon }}
+            </button>
+          </div>
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button @click="sportDialogVisible = false">取消</el-button>
+        <el-button type="success" :loading="sportSaving" @click="submitNewSport">创建</el-button>
+      </template>
+    </el-dialog>
+
+    <el-dialog v-model="manageVisible" title="管理我的运动" width="560px">
+      <el-table :data="allMySports" empty-text="还没有自定义运动">
+        <el-table-column label="名称" min-width="150">
+          <template #default="{ row }">
+            {{ row.icon ? row.icon + ' ' : '' }}{{ row.name }}
+          </template>
+        </el-table-column>
+        <el-table-column label="状态" width="90">
+          <template #default="{ row }">
+            <el-tag :type="row.status === 1 ? 'success' : 'info'" size="small">
+              {{ row.status === 1 ? '启用' : '停用' }}
+            </el-tag>
+          </template>
+        </el-table-column>
+        <el-table-column label="操作" width="190">
+          <template #default="{ row }">
+            <el-button v-if="row.status === 1" text @click="renameSport(row)">重命名</el-button>
+            <el-button v-if="row.status === 1" text type="danger" @click="removeSport(row)">删除</el-button>
+            <el-button v-else text type="success" @click="enableSport(row)">启用</el-button>
+          </template>
+        </el-table-column>
+      </el-table>
+      <div class="form-tip" style="margin-top: 8px">
+        已有运动记录的运动只能停用，历史记录会保留原名称。
+      </div>
     </el-dialog>
   </div>
 </template>
 
 <script setup>
-// 运动记录页组件职责：分页展示本人运动记录，并提供新增与删除（转审核）操作。
-// 关键状态：types（运动类型字典）、records（当前页数据）、page（分页参数与总数）、
-// dialogVisible/saving（新增弹窗与提交状态）、form（新增表单，时长以分钟输入、提交时换算为秒）。
+// 运动记录页组件职责：分页展示本人运动记录，提供「选择我的运动 + 时长」的提交入口与删除；
+// 同时维护“我的运动”（新增、重命名、停用、启用）。
 import { onMounted, reactive, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { createSportRecord, deleteSportRecord, getSportRecords, getSportTypes } from '../api'
+import {
+  createMySport,
+  createSportRecord,
+  deleteMySport,
+  deleteSportRecord,
+  enableMySport,
+  getMySports,
+  getSportRecordPoints,
+  getSportRecords,
+  getTodayPoints,
+  updateMySport
+} from '../api'
 
-const types = ref([])
+const mySports = ref([])
 const records = ref([])
+// recordId -> 实际入账积分；缺失表示尚未入账或结算为 0 分
+const pointsMap = ref({})
+const sportToday = ref(0)
+const sportCap = ref(0)
 const dialogVisible = ref(false)
 const saving = ref(false)
 const page = reactive({ pageNo: 1, pageSize: 10, total: 0 })
 
-// 新增表单默认值；clientRecordNo 为客户端幂等号，避免重复提交产生多条记录
+const sportDialogVisible = ref(false)
+const sportSaving = ref(false)
+const newSport = reactive({ name: '', icon: '🧗' })
+const iconChoices = ['🏃', '🚴', '🏋️', '🚶', '🧗', '🏊', '🤸', '⛹️', '🧘', '🏸', '🎾', '⚽', '🏀', '🥾', '🚣', '🤾']
+
+const manageVisible = ref(false)
+const allMySports = ref([])
+
+// 新增表单：只提交我的运动 id 与时长（分钟）
 const form = reactive({
-  sportType: 1,
-  distance: 0,
-  durationMinutes: 30,
-  calories: 0,
-  startTime: '',
-  endTime: '',
-  clientRecordNo: ''
+  userSportId: null,
+  durationMinutes: 30
 })
 
-// 运动记录状态文案映射：0 待计算、1 已计分、2 审核中、3 已失效
-function statusText(status) {
-  return { 0: '待计算', 1: '已计分', 2: '审核中', 3: '已失效' }[status] || '-'
+// 秒转分钟展示，不足 1 分钟按 1 分钟显示
+function formatMinutes(seconds) {
+  return Math.max(1, Math.round((seconds || 0) / 60))
 }
 
-// 状态对应的标签颜色：已计分绿色、审核中橙色、已失效红色，其余灰色
-function statusType(status) {
-  return { 1: 'success', 2: 'warning', 3: 'danger' }[status] || 'info'
+// 单条记录积分展示：优先展示实际入账值；未入账时按“时长不足 / 今日上限 / 计算中”推断
+function rowPoints(row) {
+  const actual = pointsMap.value[row.id]
+  if (actual !== undefined) {
+    return { text: actual > 0 ? `+${actual}` : '0', color: actual > 0 ? '#16a34a' : '#94a3b8' }
+  }
+  if ((row.duration || 0) < 600) {
+    return { text: '0', color: '#94a3b8' }
+  }
+  const today = new Date()
+  const todayStr = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}-${String(today.getDate()).padStart(2, '0')}`
+  if ((row.submitTime || '').startsWith(todayStr)) {
+    if (sportCap.value > 0 && sportToday.value >= sportCap.value) {
+      return { text: '0（今日上限）', color: '#f59e0b' }
+    }
+    return { text: '计算中', color: '#94a3b8' }
+  }
+  // 历史记录仍无流水，通常是当日触达上限后结算为 0 分
+  return { text: '0', color: '#94a3b8' }
 }
 
-// 重置表单，并为本次提交生成新的幂等号
-function resetForm() {
-  form.sportType = 1
-  form.distance = 0
-  form.durationMinutes = 30
-  form.calories = 0
-  form.startTime = ''
-  form.endTime = ''
-  form.clientRecordNo = crypto.randomUUID()
-}
-
-// 打开新增弹窗：先重置表单再显示
+// 打开新增弹窗：默认选中第一个“我的运动”
 function openCreate() {
-  resetForm()
+  form.userSportId = mySports.value[0]?.id ?? null
+  form.durationMinutes = 30
   dialogVisible.value = true
 }
 
-// 按当前分页参数拉取记录列表，并回填总数用于分页组件
+// 按当前分页参数拉取记录列表，并并行查询每条记录的实际积分与今日额度
 async function load() {
-  const data = await getSportRecords({ pageNo: page.pageNo, pageSize: page.pageSize })
+  const [data, today] = await Promise.all([
+    getSportRecords({ pageNo: page.pageNo, pageSize: page.pageSize }),
+    getTodayPoints()
+  ])
   records.value = data?.list || []
   page.total = data?.total || 0
+  const sportItem = (today?.items || []).find((item) => item.type === 1)
+  sportToday.value = sportItem?.points || 0
+  sportCap.value = sportItem?.maxPoints || 0
+  await loadRecordPoints()
 }
 
-// 提交新增记录：校验时间必填，把分钟换算为秒（duration），
-// 固定 source=1（用户端录入）并带上幂等号；成功回到第 1 页刷新（积分由后端异步计算到账）
+// 按当前页记录 id 批量取实际入账积分，构建 recordId -> points 映射
+async function loadRecordPoints() {
+  if (!records.value.length) {
+    pointsMap.value = {}
+    return
+  }
+  const list = await getSportRecordPoints(records.value.map((r) => r.id))
+  const map = {}
+  for (const item of list || []) {
+    map[item.recordId] = item.points
+  }
+  pointsMap.value = map
+}
+
+// 刷新启用中的我的运动
+async function refreshMySports() {
+  mySports.value = await getMySports()
+}
+
+// 提交运动记录：只传 userSportId + duration（秒）
 async function submit() {
-  if (!form.startTime || !form.endTime) {
-    ElMessage.warning('请选择开始和结束时间')
+  if (!form.userSportId) {
+    ElMessage.warning('请选择我的运动')
+    return
+  }
+  if (!form.durationMinutes || form.durationMinutes < 1) {
+    ElMessage.warning('时长必须大于0')
+    return
+  }
+  if (form.durationMinutes > 360) {
+    ElMessage.warning('单次运动时长不能超过6小时')
     return
   }
   saving.value = true
   try {
     await createSportRecord({
-      sportType: form.sportType,
-      distance: form.distance,
-      duration: form.durationMinutes * 60,
-      calories: form.calories,
-      startTime: form.startTime,
-      endTime: form.endTime,
-      source: 1,
-      clientRecordNo: form.clientRecordNo
+      userSportId: form.userSportId,
+      duration: form.durationMinutes * 60
     })
     ElMessage.success('记录成功，积分会异步到账')
     dialogVisible.value = false
@@ -176,16 +266,116 @@ async function submit() {
   }
 }
 
-// 删除记录：二次确认后提交删除（后端转为审核，判定无效会异步扣回积分），随后刷新列表
+// 删除记录：物理删除并同步扣回积分
 async function remove(row) {
-  await ElMessageBox.confirm('删除后进入审核，确定继续吗？', '提示', { type: 'warning' })
+  await ElMessageBox.confirm('删除后该记录产生的积分会同步扣回，确定继续吗？', '提示', { type: 'warning' })
   await deleteSportRecord(row.id)
-  ElMessage.success('已提交审核')
+  ElMessage.success('已删除')
   await load()
 }
 
+// 打开“新增我的运动”弹窗
+function openNewSport() {
+  newSport.name = ''
+  newSport.icon = '🧗'
+  sportDialogVisible.value = true
+}
+
+// 创建我的运动：成功后刷新下拉并自动选中
+async function submitNewSport() {
+  const name = newSport.name.trim()
+  if (name.length < 2 || name.length > 20) {
+    ElMessage.warning('运动名称长度需在2~20字之间')
+    return
+  }
+  sportSaving.value = true
+  try {
+    const id = await createMySport({ name, icon: newSport.icon })
+    await refreshMySports()
+    form.userSportId = id
+    ElMessage.success('已添加，可直接使用')
+    sportDialogVisible.value = false
+    dialogVisible.value = true
+  } finally {
+    sportSaving.value = false
+  }
+}
+
+// 打开“管理我的运动”，同时加载已停用项
+async function openManage() {
+  allMySports.value = await getMySports({ all: true })
+  manageVisible.value = true
+}
+
+// 重命名：已有记录时后端会拒绝并提示
+async function renameSport(row) {
+  const { value } = await ElMessageBox.prompt('新的运动名称', '重命名', {
+    inputValue: row.name,
+    inputValidator: (v) => (v && v.trim().length >= 2 && v.trim().length <= 20) || '长度需在2~20字之间'
+  })
+  await updateMySport(row.id, { name: value.trim(), icon: row.icon })
+  ElMessage.success('已重命名')
+  await afterSportChanged(row.id)
+}
+
+// 删除：无记录物理删除，有记录转为停用
+async function removeSport(row) {
+  await ElMessageBox.confirm(`确定删除“${row.name}”吗？已有记录时将转为停用。`, '提示', { type: 'warning' })
+  const msg = await deleteMySport(row.id)
+  ElMessage.success(msg || '操作成功')
+  await afterSportChanged(row.id)
+}
+
+// 重新启用已停用的运动
+async function enableSport(row) {
+  await enableMySport(row.id)
+  ElMessage.success('已启用')
+  await afterSportChanged(row.id)
+}
+
+// 我的运动变更后刷新下拉与管理列表；若当前选中项已不可用则清空
+async function afterSportChanged(sportId) {
+  await refreshMySports()
+  if (form.userSportId === sportId && !mySports.value.some((s) => s.id === sportId)) {
+    form.userSportId = mySports.value[0]?.id ?? null
+  }
+  allMySports.value = await getMySports({ all: true })
+}
+
 onMounted(async () => {
-  types.value = await getSportTypes()
+  await refreshMySports()
   await load()
 })
 </script>
+
+<style scoped>
+.type-row {
+  display: flex;
+  gap: 8px;
+  width: 100%;
+}
+.form-tip {
+  font-size: 12px;
+  line-height: 1.6;
+  color: #94a3b8;
+}
+.icon-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.icon-item {
+  width: 36px;
+  height: 36px;
+  font-size: 20px;
+  line-height: 1;
+  background: #fff;
+  border: 1px solid #e2e8f0;
+  border-radius: 8px;
+  cursor: pointer;
+}
+.icon-item.active {
+  border-color: #22c55e;
+  background: #f0fdf4;
+}
+</style>

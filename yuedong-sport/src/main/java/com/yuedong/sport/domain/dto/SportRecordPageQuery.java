@@ -15,13 +15,13 @@ import java.time.LocalDateTime;
 
 /**
  * 本人记录分页查询参数。
- * 字段：sportType 运动类型；beginTime/endTime 按运动开始时间过滤（格式 yyyy-MM-dd HH:mm:ss）。
+ * 字段：userSportId 按我的运动过滤；beginTime/endTime 按提交时间过滤（格式 yyyy-MM-dd HH:mm:ss）。
  * 用户维度由服务端从登录态补齐，前端不能指定他人。
  */
 @Data
 @EqualsAndHashCode(callSuper = true)
 public class SportRecordPageQuery extends PageQuery {
-    private Integer sportType;
+    private Long userSportId;
     @DateTimeFormat(pattern = "yyyy-MM-dd HH:mm:ss")
     private LocalDateTime beginTime;
     @DateTimeFormat(pattern = "yyyy-MM-dd HH:mm:ss")

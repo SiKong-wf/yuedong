@@ -56,6 +56,7 @@ async def answer_question(
             max_tokens=4000,
             timeout=settings.general_timeout,
             usage_out=usage,
+            json_mode=True,
         )
         answer = str(data.get("answer") or "").strip()
         if not answer:

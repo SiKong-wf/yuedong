@@ -41,19 +41,11 @@
         <el-button text type="success" @click="$router.push('/sport')">查看全部</el-button>
       </div>
       <el-table :data="recent" empty-text="还没有运动记录">
-        <el-table-column prop="sportTypeName" label="运动" width="100" />
-        <el-table-column label="距离/时长" width="160">
-          <template #default="{ row }">
-            {{ row.distance || 0 }} 米 / {{ Math.round((row.duration || 0) / 60) }} 分钟
-          </template>
+        <el-table-column prop="sportName" label="运动" min-width="120" />
+        <el-table-column label="时长" width="120">
+          <template #default="{ row }">{{ Math.max(1, Math.round((row.duration || 0) / 60)) }} 分钟</template>
         </el-table-column>
-        <el-table-column prop="points" label="积分" width="90" />
-        <el-table-column label="状态" width="100">
-          <template #default="{ row }">
-            <el-tag :type="statusType(row.status)" size="small">{{ statusText(row.status) }}</el-tag>
-          </template>
-        </el-table-column>
-        <el-table-column prop="startTime" label="时间" min-width="170" />
+        <el-table-column prop="submitTime" label="提交时间" min-width="170" />
       </el-table>
     </div>
   </div>
@@ -73,15 +65,7 @@ const signInfo = ref({ continuousDays: 0 })
 const recent = ref([])
 const signing = ref(false)
 
-// 运动记录状态文案映射：0 待计算、1 已计分、2 审核中、3 已失效
-function statusText(status) {
-  return { 0: '待计算', 1: '已计分', 2: '审核中', 3: '已失效' }[status] || '-'
-}
-
-// 状态对应的标签颜色：已计分绿色、审核中橙色、已失效红色，其余灰色
-function statusType(status) {
-  return { 1: 'success', 2: 'warning', 3: 'danger' }[status] || 'info'
-}
+// 运动记录状态不再展示，页面只展示运动名称、时长与提交时间。
 
 // 并行加载概览所需的四份数据，任一失败会中断并显示提示
 async function load() {

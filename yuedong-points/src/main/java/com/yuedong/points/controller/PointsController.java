@@ -15,11 +15,15 @@ import com.yuedong.common.exception.ErrorCode;
 import com.yuedong.points.domain.dto.PointsPageQuery;
 import com.yuedong.points.domain.vo.PointsRecordVO;
 import com.yuedong.points.domain.vo.PointsTodayVO;
+import com.yuedong.points.domain.vo.SportRecordPointsVO;
 import com.yuedong.points.service.PointsService;
 import lombok.RequiredArgsConstructor;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
+
+import java.util.List;
 
 /**
  * 积分查询控制器，统一前缀 {@code /points}（对外为 {@code /api/points}）。
@@ -54,6 +58,17 @@ public class PointsController {
     @GetMapping("/records/page")
     public R<PageDTO<PointsRecordVO>> page(PointsPageQuery query) {
         return R.ok(pointsService.queryPage(requireUser(), query));
+    }
+
+    /**
+     * GET /points/records/sport-points：按运动记录 id 批量查询该次运动的实际入账积分。
+     *
+     * @param recordIds 当前页运动记录 id，逗号分隔（如 recordIds=1,2,3）
+     * @return {@code R<List<SportRecordPointsVO>>}，查不到的记录不会出现在结果中
+     */
+    @GetMapping("/records/sport-points")
+    public R<List<SportRecordPointsVO>> sportPoints(@RequestParam("recordIds") List<Long> recordIds) {
+        return R.ok(pointsService.querySportPoints(requireUser(), recordIds));
     }
 
     /**

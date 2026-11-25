@@ -1,13 +1,12 @@
 /*
  * 积分流水核心服务。
- * 职责：消费运动记录事件生成积分流水（加分/扣回）、维护 Redis 日积分计数器、为签到发放积分、提供今日汇总与流水分页查询。
+ * 职责：消费运动记录事件生成积分流水（加分/扣回）、维护 Redis 运动日积分上限、为签到发放积分、提供今日汇总与流水分页查询。
  * 所属层：service。
  * 被谁调用：PointsMqListener（运动事件）、SignService#sign（签到积分）、PointsController（查询接口）。
  * 依赖：sport_points_record 表、Redis（日计数 + Lua 原子扣减）、SeasonService（当前赛季）、BoardService（赛季榜增量）。
  */
 package com.yuedong.points.service;
 
-import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.baomidou.mybatisplus.extension.service.impl.ServiceImpl;
 import com.yuedong.api.dto.SportRecordCreatedEvent;
@@ -20,6 +19,7 @@ import com.yuedong.points.domain.entity.Season;
 import com.yuedong.points.domain.vo.PointsRecordVO;
 import com.yuedong.points.domain.vo.PointsTodayVO;
 import com.yuedong.points.domain.vo.PointsTypeStatVO;
+import com.yuedong.points.domain.vo.SportRecordPointsVO;
 import com.yuedong.points.mapper.PointsRecordMapper;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -33,13 +33,14 @@ import org.springframework.transaction.annotation.Transactional;
 
 import java.time.Duration;
 import java.time.LocalDate;
-import java.time.LocalDateTime;
 import java.util.List;
 import java.util.Map;
 import java.util.stream.Collectors;
 
 /**
- * 积分账本服务：所有积分变动都以「流水」形式落库，Redis 只作为日上限计数与榜单的加速结构。
+ * 积分账本服务：所有积分变动都以「流水」形式落库，Redis 只作为运动日上限计数与榜单的加速结构。
+ *
+ * <p>积分来源：签到（SignService 直接调用）与运动（消费 MQ 事件）；购物不返积分。
  *
  * <p>关键约束：
  * <ul>
@@ -55,6 +56,9 @@ import java.util.stream.Collectors;
 @RequiredArgsConstructor
 public class PointsService extends ServiceImpl<PointsRecordMapper, PointsRecord> {
 
+    /** 积分计算单位：每满 10 分钟计一次分。 */
+    private static final int SECONDS_PER_UNIT = 600;
+
     // Lua 脚本负责「读当前值 -> 按上限裁剪 -> 累加并续期」，在 Redis 单线程内原子执行，防止并发超额。
     private static final RedisScript<Long> ADD_POINTS_SCRIPT =
             RedisScript.of(new ClassPathResource("lua/add_points.lua"), Long.class);
@@ -63,16 +67,19 @@ public class PointsService extends ServiceImpl<PointsRecordMapper, PointsRecord>
     private final SeasonService seasonService;
     private final BoardService boardService;
 
-    // 每日全类型积分总上限，来自 yuedong.points.daily-total-cap，默认 100。
-    @Value("${yuedong.points.daily-total-cap:100}")
-    private int dailyTotalCap;
+    // 每满 10 分钟获得的运动积分，来自 yuedong.points.sport.points-per-10min，默认 1。
+    @Value("${yuedong.points.sport.points-per-10min:1}")
+    private int pointsPer10Min;
+
+    // 单用户每日运动积分上限，来自 yuedong.points.sport.daily-cap，默认 100。
+    @Value("${yuedong.points.sport.daily-cap:100}")
+    private int sportDailyCap;
 
     /**
-     * 处理运动记录创建事件：按日上限计算实得积分，写流水并累加赛季榜。
+     * 处理运动记录创建事件：按时长计算积分，按日上限裁剪后写流水并累加赛季榜。
      *
-     * <p>流程：幂等预检 -> 初始化当日计数 -> Lua 原子扣减额度 -> 落库 -> 更新榜单。
-     * 事件中 {@code dailyCap} 为单运动类型上限（0 表示不限），{@code rawPoints} 为运动服务算出的原始积分。
-     * 方法自身不抛异常，异常交由 MQ 重试/死信机制处理。
+     * <p>流程：幂等预检 -> 计算积分 -> 初始化当日计数 -> Lua 原子扣减额度 -> 落库 -> 更新榜单。
+     * 时长不足 10 分钟时积分为 0，直接忽略。
      */
     @Transactional
     public void handleCreated(SportRecordCreatedEvent event) {
@@ -85,40 +92,38 @@ public class PointsService extends ServiceImpl<PointsRecordMapper, PointsRecord>
                 .eq(PointsRecord::getBizKey, bizKey).count() > 0) {
             return;
         }
-        // bizDate 取运动发生日而非消费日，保证补投/延迟消息仍计入正确日期。
-        LocalDate bizDate = event.getBizDate() == null ? LocalDate.now() : event.getBizDate();
-        Season season = seasonService.currentSeason();
-        int rawPoints = event.getRawPoints() == null ? 0 : event.getRawPoints();
+        int duration = event.getDurationSec() == null ? 0 : event.getDurationSec();
+        // 每满 10 分钟计 1 次，不足部分舍去
+        int rawPoints = (duration / SECONDS_PER_UNIT) * pointsPer10Min;
         if (rawPoints <= 0) {
             return;
         }
+        // bizDate 取提交日而非消费日，保证补投/延迟消息仍计入正确日期。
+        LocalDate bizDate = event.getBizDate() == null ? LocalDate.now() : event.getBizDate();
+        Season season = seasonService.currentSeason();
         String totalKey = RedisKeys.DAILY_TOTAL + bizDate + ":" + event.getUserId();
-        String typeKey = RedisKeys.DAILY_TYPE + bizDate + ":" + event.getUserId() + ":" + event.getSportType();
         // 计数 key 可能因 TTL 过期或首次运行不存在，先用数据库流水回填，避免重复发放已用额度。
-        ensureDailyCounter(totalKey, event.getUserId(), bizDate, null);
-        ensureDailyCounter(typeKey, event.getUserId(), bizDate, event.getSportType());
+        ensureDailyCounter(totalKey, event.getUserId(), bizDate);
 
         Long actual = redisTemplate.execute(ADD_POINTS_SCRIPT,
-                List.of(totalKey, typeKey),
+                List.of(totalKey),
                 String.valueOf(rawPoints),
-                String.valueOf(event.getDailyCap() == null ? 0 : event.getDailyCap()),
-                String.valueOf(dailyTotalCap));
+                String.valueOf(sportDailyCap));
         int realPoints = actual == null ? 0 : actual.intValue();
         if (realPoints <= 0) {
-            log.info("积分日上限已满，userId={}, recordId={}", event.getUserId(), event.getRecordId());
+            log.info("运动积分日上限已满，userId={}, recordId={}", event.getUserId(), event.getRecordId());
             return;
         }
 
         PointsRecord record = new PointsRecord();
         record.setUserId(event.getUserId());
         record.setSportRecordId(event.getRecordId());
-        record.setSportType(event.getSportType());
+        record.setUserSportId(event.getUserSportId());
         record.setBizKey(bizKey);
         record.setPointsType(1);
         record.setPoints(realPoints);
         record.setSeasonId(season.getId());
         record.setBizDate(bizDate);
-        record.setRemark("运动积分");
         try {
             save(record);
         } catch (DuplicateKeyException e) {
@@ -132,7 +137,7 @@ public class PointsService extends ServiceImpl<PointsRecordMapper, PointsRecord>
     /**
      * 处理运动记录失效事件：按原流水反向生成一条负数调整流水，并回退赛季榜分值。
      *
-     * <p>扣回金额取原流水实际得分而非事件中的原始积分，避免与日上限裁剪后的值不一致；
+     * <p>扣回金额取原流水实际得分而非重新计算，避免与日上限裁剪后的值不一致；
      * 调整流水使用独立业务键 {@code adjust:{recordId}}，保证失效事件重复投递也只扣一次。
      */
     @Transactional
@@ -153,14 +158,13 @@ public class PointsService extends ServiceImpl<PointsRecordMapper, PointsRecord>
         PointsRecord adjust = new PointsRecord();
         adjust.setUserId(original.getUserId());
         adjust.setSportRecordId(original.getSportRecordId());
-        adjust.setSportType(original.getSportType());
+        adjust.setUserSportId(original.getUserSportId());
         adjust.setBizKey(adjustKey);
         adjust.setPointsType(4);
         adjust.setPoints(-original.getPoints());
         adjust.setSeasonId(original.getSeasonId());
         // 沿用原流水的业务日期，使「今日积分」按发生日汇总时正负相抵。
         adjust.setBizDate(original.getBizDate());
-        adjust.setRemark(event.getReason() == null ? "运动记录失效扣回" : event.getReason());
         save(adjust);
         boardService.increment(original.getUserId(), -original.getPoints(), original.getSeasonId());
     }
@@ -169,7 +173,7 @@ public class PointsService extends ServiceImpl<PointsRecordMapper, PointsRecord>
      * 发放签到积分（每日签到 + 连续签到奖励合并为一笔流水）。
      *
      * <p>由 SignService 在签到事务内调用；业务键 {@code sign:{date}} 保证同一天只发一次。
-     * 返回实际发放积分（已发放过则返回 0），调用方目前不依赖该返回值做分支。
+     * 返回实际发放积分（已发放过则返回 0）。
      */
     @Transactional
     public int addSignPoints(Long userId, int points, String bizKey, LocalDate bizDate) {
@@ -180,20 +184,18 @@ public class PointsService extends ServiceImpl<PointsRecordMapper, PointsRecord>
         Season season = seasonService.currentSeason();
         PointsRecord record = new PointsRecord();
         record.setUserId(userId);
-        record.setSportType(0);
         record.setBizKey(bizKey);
         record.setPointsType(2);
         record.setPoints(points);
         record.setSeasonId(season.getId());
         record.setBizDate(bizDate);
-        record.setRemark("每日签到");
         save(record);
         boardService.increment(userId, points, season.getId());
         return points;
     }
 
     /**
-     * 查询用户当日积分汇总：按类型（运动/签到/调整）分组，并给出运动类型的日上限用作前端进度展示。
+     * 查询用户当日积分汇总：按类型（运动/签到/调整）分组，并给出运动日上限用作前端进度展示。
      *
      * <p>直接按 {@code biz_date} 汇总流水（含负数调整），不读 Redis 计数，保证展示值与账本一致。
      */
@@ -207,11 +209,34 @@ public class PointsService extends ServiceImpl<PointsRecordMapper, PointsRecord>
                 .collect(Collectors.groupingBy(PointsRecord::getPointsType,
                         Collectors.summingInt(p -> p.getPoints() == null ? 0 : p.getPoints())));
         List<PointsTypeStatVO> items = List.of(
-                new PointsTypeStatVO(1, "运动积分", sum.getOrDefault(1, 0), dailyTotalCap),
+                new PointsTypeStatVO(1, "运动积分", sum.getOrDefault(1, 0), sportDailyCap),
                 new PointsTypeStatVO(2, "签到", sum.getOrDefault(2, 0), 0),
                 new PointsTypeStatVO(4, "调整", sum.getOrDefault(4, 0), 0));
         int total = sum.values().stream().mapToInt(Integer::intValue).sum();
         return new PointsTodayVO(total, items);
+    }
+
+    /**
+     * 按运动记录 id 批量查询实际入账积分，供前端精确展示“哪一次运动得了多少分”。
+     *
+     * <p>只取 {@code points_type = 1} 的运动加分流水；查不到代表该记录尚未入账（MQ 未消费）
+     * 或结算为 0 分（时长不足 / 触达每日上限），由前端结合时长与当日额度推断。
+     *
+     * @param recordIds 当前页运动记录 id，最多处理 200 条
+     */
+    public List<SportRecordPointsVO> querySportPoints(Long userId, List<Long> recordIds) {
+        if (recordIds == null || recordIds.isEmpty()) {
+            return List.of();
+        }
+        List<Long> ids = recordIds.stream().limit(200).toList();
+        List<PointsRecord> records = lambdaQuery()
+                .eq(PointsRecord::getUserId, userId)
+                .eq(PointsRecord::getPointsType, 1)
+                .in(PointsRecord::getSportRecordId, ids)
+                .list();
+        return records.stream()
+                .map(r -> new SportRecordPointsVO(r.getSportRecordId(), r.getPoints()))
+                .toList();
     }
 
     /**
@@ -234,9 +259,9 @@ public class PointsService extends ServiceImpl<PointsRecordMapper, PointsRecord>
      * 计数 key 不存在时，用当日已落库的运动积分回填初始值。
      *
      * <p>必要性：Redis 计数带 2 天 TTL，若当天发生 key 过期/实例切换，直接从 0 开始会让上限被重复使用。
-     * 用 {@code setIfAbsent} 写入，保证并发回填只有一个生效；{@code sportType} 为空时汇总当天全部运动流水。
+     * 用 {@code setIfAbsent} 写入，保证并发回填只有一个生效。
      */
-    private void ensureDailyCounter(String key, Long userId, LocalDate date, Integer sportType) {
+    private void ensureDailyCounter(String key, Long userId, LocalDate date) {
         if (Boolean.TRUE.equals(redisTemplate.hasKey(key))) {
             return;
         }
@@ -244,7 +269,6 @@ public class PointsService extends ServiceImpl<PointsRecordMapper, PointsRecord>
                 .eq(PointsRecord::getUserId, userId)
                 .eq(PointsRecord::getBizDate, date)
                 .eq(PointsRecord::getPointsType, 1)
-                .eq(sportType != null, PointsRecord::getSportType, sportType)
                 .list()
                 .stream()
                 .mapToInt(p -> p.getPoints() == null ? 0 : p.getPoints())
@@ -260,9 +284,10 @@ public class PointsService extends ServiceImpl<PointsRecordMapper, PointsRecord>
         vo.setId(record.getId());
         vo.setPointsType(record.getPointsType());
         vo.setPointsTypeName(typeName(record.getPointsType()));
+        vo.setSportRecordId(record.getSportRecordId());
+        vo.setUserSportId(record.getUserSportId());
         vo.setPoints(record.getPoints());
         vo.setBizDate(record.getBizDate());
-        vo.setRemark(record.getRemark());
         vo.setCreateTime(record.getCreateTime());
         return vo;
     }

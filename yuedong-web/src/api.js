@@ -20,10 +20,17 @@ export const uploadAvatar = (file) => {
   return request.post('/user/me/avatar', formData, { timeout: 30000 })
 }
 
-// 运动记录：类型字典、新增、分页查询、详情、删除（删除实际是提交审核）
-export const getSportTypes = () => request.get('/sport/types')
+// 运动记录：我的运动、新增、分页查询、详情、删除（物理删除并扣回积分）
+export const getMySports = (params) => request.get('/sport/my-types', { params })
+export const createMySport = (data) => request.post('/sport/my-types', data)
+export const updateMySport = (id, data) => request.put(`/sport/my-types/${id}`, data)
+export const deleteMySport = (id) => request.delete(`/sport/my-types/${id}`)
+export const enableMySport = (id) => request.put(`/sport/my-types/${id}/enable`)
 export const createSportRecord = (data) => request.post('/sport/records', data)
 export const getSportRecords = (params) => request.get('/sport/records/page', { params })
+// 按运动记录 id 批量查询该次实际入账积分
+export const getSportRecordPoints = (recordIds) =>
+  request.get('/points/records/sport-points', { params: { recordIds: recordIds.join(',') } })
 export const getSportRecord = (id) => request.get(`/sport/records/${id}`)
 export const deleteSportRecord = (id) => request.delete(`/sport/records/${id}`)
 
@@ -38,12 +45,8 @@ export const getBoard = (params) => request.get('/boards/total', { params })
 export const getMyRank = (seasonId) => request.get('/boards/total/my-rank', { params: { seasonId } })
 export const getSeasons = () => request.get('/boards/seasons')
 
-// 管理端：积分规则维护、运动记录分页与审核
-export const getRules = () => request.get('/admin/sport/rules')
-export const saveRule = (data) => request.post('/admin/sport/rules', data)
-export const updateRule = (id, data) => request.put(`/admin/sport/rules/${id}`, data)
+// 管理端：运动记录分页（只读）
 export const getAdminRecords = (params) => request.get('/admin/records/page', { params })
-export const auditRecord = (id, data) => request.put(`/admin/records/${id}/audit`, data)
 
 // 商城商品（用户端）：分页、详情、分类
 export const getProducts = (params) => request.get('/products/page', { params })

@@ -108,6 +108,7 @@ async def create_plan(
             max_tokens=6000,
             timeout=settings.training_timeout,
             usage_out=usage,
+            json_mode=True,
         )
     except Exception:
         logger.exception("Training Expert 生成失败")

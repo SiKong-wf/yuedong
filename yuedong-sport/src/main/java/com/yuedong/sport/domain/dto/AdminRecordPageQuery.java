@@ -15,16 +15,14 @@ import java.time.LocalDateTime;
 
 /**
  * 管理端记录分页查询参数。
- * 字段：userId 指定用户；status 记录状态（0 待计算、1 已计分、2 审核中、3 已失效）；
- * sportType 运动类型；beginTime/endTime 按运动开始时间过滤（格式 yyyy-MM-dd HH:mm:ss）。
+ * 字段：userId 指定用户；userSportId 指定我的运动；beginTime/endTime 按提交时间过滤。
  * 所有字段可空，为空时不参与过滤。
  */
 @Data
 @EqualsAndHashCode(callSuper = true)
 public class AdminRecordPageQuery extends PageQuery {
     private Long userId;
-    private Integer status;
-    private Integer sportType;
+    private Long userSportId;
     @DateTimeFormat(pattern = "yyyy-MM-dd HH:mm:ss")
     private LocalDateTime beginTime;
     @DateTimeFormat(pattern = "yyyy-MM-dd HH:mm:ss")
