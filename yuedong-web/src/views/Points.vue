@@ -31,15 +31,34 @@
 
     <div class="page-card" style="margin-bottom: 18px">
       <div class="toolbar">
-        <h3 style="margin: 0">本月签到记录</h3>
-        <span style="color: #64748b">{{ signInfo.month }}</span>
+        <h3 style="margin: 0">本月签到</h3>
+        <span style="color: #64748b">
+          {{ signInfo.month }} · 已签 {{ signInfo.signedDays?.length || 0 }} 天
+        </span>
       </div>
-      <el-space wrap>
-        <el-tag v-for="day in signInfo.signedDays || []" :key="day" type="success">
-          {{ day }} 日
-        </el-tag>
-        <span v-if="!signInfo.signedDays?.length" style="color: #94a3b8">本月还没有签到</span>
-      </el-space>
+      <div class="sign-week">
+        <span v-for="w in weekLabels" :key="w">{{ w }}</span>
+      </div>
+      <div class="sign-grid">
+        <div
+          v-for="cell in calendarCells"
+          :key="cell.key"
+          class="sign-cell"
+          :class="{
+            'is-blank': cell.blank,
+            'is-signed': cell.signed,
+            'is-missed': !cell.signed && !cell.future && !cell.blank,
+            'is-today': cell.today
+          }"
+        >
+          <span v-if="!cell.blank">{{ cell.day }}</span>
+        </div>
+      </div>
+      <div class="sign-legend">
+        <span><i class="legend-dot signed"></i>已签到</span>
+        <span><i class="legend-dot missed"></i>未签到</span>
+        <span><i class="legend-dot today"></i>今天</span>
+      </div>
     </div>
 
     <div class="page-card">
@@ -81,7 +100,7 @@
 // 积分与签到页组件职责：展示今日积分、连续签到与本月签到日历，并按类型分页查看积分流水。
 // 关键状态：today（今日积分）、signInfo（本月签到信息与连续天数）、records（积分流水）、
 // type（流水类型过滤：1 运动积分、2 签到、4 调整）、page（分页参数）、signing（签到中）。
-import { onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref } from 'vue'
 import { ElMessage } from 'element-plus'
 import { getPointsRecords, getSignRecords, getTodayPoints, sign } from '../api'
 
@@ -92,11 +111,42 @@ const type = ref(null)
 const signing = ref(false)
 const page = reactive({ pageNo: 1, pageSize: 10, total: 0 })
 
+// 星期表头，与 calendarCells 的 7 列对齐（0 = 周日）
+const weekLabels = ['日', '一', '二', '三', '四', '五', '六']
+
 // 生成当前月份字符串 YYYY-MM，用于查询本月签到记录
 function currentMonth() {
   const d = new Date()
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`
 }
+
+// 本月签到网格：按星期对齐铺满整月，标记已签到 / 未签到 / 今天，
+// 让用户一眼看出哪天打了卡、哪天漏了，而不是只看一串已签日期。
+const calendarCells = computed(() => {
+  const [year, month] = (signInfo.value.month || currentMonth()).split('-').map(Number)
+  // getDay() 返回 0（周日）到 6（周六），用于计算月初前的空白格数
+  const firstWeekday = new Date(year, month - 1, 1).getDay()
+  // 下个月的第 0 天即当月最后一天，避免手写大小月判断
+  const monthDays = new Date(year, month, 0).getDate()
+  const signed = new Set(signInfo.value.signedDays || [])
+  const now = new Date()
+  const isCurrentMonth = now.getFullYear() === year && now.getMonth() + 1 === month
+  const cells = []
+  for (let i = 0; i < firstWeekday; i++) {
+    cells.push({ key: `blank-${i}`, blank: true })
+  }
+  for (let day = 1; day <= monthDays; day++) {
+    cells.push({
+      key: day,
+      day,
+      signed: signed.has(day),
+      // 只有当前月才标记今天与未来；查历史月时全部按已过去处理
+      today: isCurrentMonth && day === now.getDate(),
+      future: isCurrentMonth && day > now.getDate()
+    })
+  }
+  return cells
+})
 
 // 加载顶部的今日积分与本月签到概况
 async function loadToday() {
@@ -134,3 +184,83 @@ onMounted(async () => {
   await loadRecords()
 })
 </script>
+
+<style scoped>
+/* 本月签到网格：7 列对齐星期，宽度收敛到 460px 让格子接近正方形 */
+.sign-week,
+.sign-grid {
+  display: grid;
+  grid-template-columns: repeat(7, 1fr);
+  gap: 6px;
+  max-width: 460px;
+}
+.sign-week {
+  margin-bottom: 6px;
+}
+.sign-week span {
+  text-align: center;
+  font-size: 12px;
+  color: #94a3b8;
+}
+.sign-cell {
+  height: 52px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  font-size: 14px;
+  font-weight: 500;
+  background: #f8fafc;
+  color: #cbd5e1;
+}
+.sign-cell.is-blank {
+  background: transparent;
+}
+.sign-cell.is-missed {
+  background: #fff;
+  border-color: #e2e8f0;
+  color: #94a3b8;
+}
+.sign-cell.is-signed {
+  background: #e1f5ee;
+  border-color: #a7e0cb;
+  color: #0f6e56;
+}
+.sign-cell.is-today {
+  box-shadow: inset 0 0 0 1px #f59e0b;
+}
+.sign-cell.is-signed.is-today {
+  box-shadow: inset 0 0 0 1px #0f6e56;
+}
+.sign-legend {
+  display: flex;
+  gap: 16px;
+  margin-top: 14px;
+  font-size: 12px;
+  color: #64748b;
+}
+.sign-legend span {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.legend-dot {
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  border-radius: 3px;
+}
+.legend-dot.signed {
+  background: #e1f5ee;
+  border: 1px solid #a7e0cb;
+}
+.legend-dot.missed {
+  background: #fff;
+  border: 1px solid #e2e8f0;
+}
+.legend-dot.today {
+  background: #fff;
+  border: 1px solid #f59e0b;
+}
+</style>

@@ -13,11 +13,11 @@ import com.yuedong.common.context.UserContext;
 import com.yuedong.common.domain.PageDTO;
 import com.yuedong.points.constants.RedisKeys;
 import com.yuedong.points.domain.dto.BoardQuery;
-import com.yuedong.points.domain.entity.PointsRecord;
 import com.yuedong.points.domain.entity.Season;
 import com.yuedong.points.domain.vo.BoardItemVO;
 import com.yuedong.points.domain.vo.BoardVO;
 import com.yuedong.points.domain.vo.SeasonVO;
+import com.yuedong.points.domain.vo.UserPointsSumVO;
 import com.yuedong.points.mapper.PointsRecordMapper;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -204,33 +204,36 @@ public class BoardService {
     }
 
     /**
-     * 重建实现：按赛季全量扫描积分流水求和，先写临时 key，再整体替换正式榜单 key。
+     * 重建实现：由数据库聚合出每位用户的赛季净积分，批量写入临时 key，再整体替换正式榜单 key。
      *
-     * <p>先删后 rename 使切换尽量短，但两步之间写入的增量会丢失（依赖次日重建或积分重算修正）。
+     * <p>相比「把全部流水读进 JVM 再求和」：
+     * <ul>
+     *   <li>聚合下推到 SQL（{@code GROUP BY user_id}），内存只承载每人一行的结果，不随流水条数膨胀；</li>
+     *   <li>写入用一次批量 {@code ZADD}，不再按用户逐个往返，重建耗时从秒级降到百毫秒级。</li>
+     * </ul>
+     *
+     * <p>已知窗口：删除正式 key 到 rename 之间的增量会丢失，由次日重建修正。
      */
     private void doRebuildCurrentSeason() {
         Season season = seasonService.currentSeason();
         String key = RedisKeys.BOARD_TOTAL + season.getId();
-        List<PointsRecord> records = pointsRecordMapper.selectList(
-                new com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper<PointsRecord>()
-                        .eq(PointsRecord::getSeasonId, season.getId()));
-        Map<Long, Integer> sumMap = records.stream()
-                .collect(Collectors.groupingBy(PointsRecord::getUserId,
-                        Collectors.summingInt(p -> p.getPoints() == null ? 0 : p.getPoints())));
+        List<UserPointsSumVO> sums = pointsRecordMapper.sumPointsBySeason(season.getId());
         // 临时 key 与正式 key 分开，避免重建期间读到半成品榜单。
         String tempKey = key + ":rebuild";
         redisTemplate.delete(tempKey);
-        sumMap.forEach((userId, points) -> {
-            // 净积分为 0 的用户不入榜，减少 ZSet 体积。
-            if (points != 0) {
-                redisTemplate.opsForZSet().add(tempKey, userId.toString(), points);
-            }
-        });
+        Set<ZSetOperations.TypedTuple<String>> tuples = sums.stream()
+                .filter(sum -> sum.getUserId() != null && sum.getTotal() != null)
+                .map(sum -> ZSetOperations.TypedTuple.of(sum.getUserId().toString(), sum.getTotal().doubleValue()))
+                .collect(Collectors.toSet());
+        if (!tuples.isEmpty()) {
+            // 批量 ZADD：一条命令写完整个赛季，避免逐用户往返
+            redisTemplate.opsForZSet().add(tempKey, tuples);
+        }
         redisTemplate.delete(key);
-        if (!sumMap.isEmpty()) {
+        if (!tuples.isEmpty()) {
             redisTemplate.rename(tempKey, key);
         }
-        log.info("赛季榜单重建完成，seasonId={}, users={}", season.getId(), sumMap.size());
+        log.info("赛季榜单重建完成，seasonId={}, users={}", season.getId(), tuples.size());
     }
 
     /**

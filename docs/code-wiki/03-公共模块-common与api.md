@@ -119,11 +119,13 @@ public interface UserClient {
 | eventId | String | 事件唯一标识 |
 | recordId | Long | 运动记录 ID（消费端幂等键 `sport:{recordId}`） |
 | userId | Long | 用户 ID |
-| sportType | Integer | 运动类型 |
-| rawPoints | Integer | 运动服务算出的原始积分 |
-| dailyCap | Integer | 该类型每日上限（0 表示不限） |
-| bizDate | LocalDate | 业务日期（按运动开始时间） |
+| userSportId | Long | 用户的「我的运动」ID，仅展示用，不参与计分 |
+| durationSec | Integer | 运动时长（秒），积分服务据此计分 |
+| bizDate | LocalDate | 业务日期（提交当天） |
 | occurredAt | LocalDateTime | 事件产生时间 |
+
+事件**不携带**积分与上限：计分公式（每满 10 分钟 1 分）与日上限只存在于积分服务一侧，
+运动服务也不回查任何规则表。
 
 `SportRecordInvalidatedEvent`：
 

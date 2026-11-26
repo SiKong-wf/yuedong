@@ -13,15 +13,17 @@ import com.baomidou.mybatisplus.annotation.TableName;
 import lombok.Data;
 
 import java.time.LocalDate;
-import java.time.LocalDateTime;
 
 /**
  * 赛季。
  *
  * <p>字段说明：id 主键；name 赛季名称（唯一，自动创建时为「yyyy年MM月赛季」）；
- * beginDate/endDate 起止日期；status 状态（0 未开始、1 进行中、2 已结束）；
- * createTime/updateTime 由数据库默认值与自动更新维护。
- * 约束：同时可有多个 status=1 的赛季，取 id 最大者为「当前赛季」。
+ * beginDate/endDate 起止日期；status 状态（0 未开始、1 进行中、2 已结束）。
+ *
+ * <p>约束：同时可有多个 status=1 的赛季，取 id 最大者为「当前赛季」。
+ *
+ * <p>说明：表上不设 create_time / update_time——赛季周期由 beginDate/endDate 表达，
+ * 起止日期本身就是「何时生效」的答案，再存一份创建时间没有额外信息。
  */
 @Data
 @TableName("sport_season")
@@ -32,6 +34,4 @@ public class Season {
     private LocalDate beginDate;
     private LocalDate endDate;
     private Integer status;
-    private LocalDateTime createTime;
-    private LocalDateTime updateTime;
 }

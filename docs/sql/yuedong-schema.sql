@@ -96,8 +96,6 @@ CREATE TABLE IF NOT EXISTS `sport_season`
     `begin_date`  date     NOT NULL COMMENT '开始日期',
     `end_date`    date     NOT NULL COMMENT '结束日期',
     `status`      tinyint  NOT NULL DEFAULT 0 COMMENT '状态：0未开始 1进行中 2已结束',
-    `create_time` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
-    `update_time` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
     PRIMARY KEY (`id`),
     UNIQUE KEY `uk_name` (`name`),
     KEY `idx_date` (`begin_date`, `end_date`)
@@ -107,13 +105,11 @@ CREATE TABLE IF NOT EXISTS `sport_season`
 -- 赛季榜单归档：实时榜在 Redis ZSet，落库用于归档与重建核对
 CREATE TABLE IF NOT EXISTS `sport_board`
 (
-    `id`          bigint   NOT NULL AUTO_INCREMENT COMMENT '榜单记录id',
-    `season_id`   int      NOT NULL COMMENT '赛季id',
-    `user_id`     bigint   NOT NULL COMMENT '用户id',
-    `points`      int      NOT NULL DEFAULT 0 COMMENT '赛季总积分',
-    `rank_no`     int      DEFAULT NULL COMMENT '归档时的名次',
-    `create_time` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
-    `update_time` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
+    `id`        bigint NOT NULL AUTO_INCREMENT COMMENT '榜单记录id',
+    `season_id` int    NOT NULL COMMENT '赛季id',
+    `user_id`   bigint NOT NULL COMMENT '用户id',
+    `points`    int    NOT NULL DEFAULT 0 COMMENT '赛季总积分',
+    `rank_no`   int    DEFAULT NULL COMMENT '归档时的名次',
     PRIMARY KEY (`id`),
     UNIQUE KEY `uk_season_user` (`season_id`, `user_id`),
     KEY `idx_season_points` (`season_id`, `points`),
@@ -124,15 +120,13 @@ CREATE TABLE IF NOT EXISTS `sport_board`
 -- 签到记录：Redis BitMap 为签到事实来源，本表落库审计
 CREATE TABLE IF NOT EXISTS `sport_sign_record`
 (
-    `id`              bigint   NOT NULL AUTO_INCREMENT COMMENT '签到记录id',
-    `user_id`         bigint   NOT NULL COMMENT '用户id',
-    `sign_date`       date     NOT NULL COMMENT '签到日期',
-    `continuous_days` int      NOT NULL DEFAULT 1 COMMENT '连续签到天数',
-    `points`          int      NOT NULL DEFAULT 0 COMMENT '本次签到获得积分',
-    `create_time`     datetime NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
+    `id`          bigint   NOT NULL AUTO_INCREMENT COMMENT '签到记录id',
+    `user_id`     bigint   NOT NULL COMMENT '用户id',
+    `sign_date`   date     NOT NULL COMMENT '签到日期',
+    `create_time` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
     PRIMARY KEY (`id`),
     UNIQUE KEY `uk_user_date` (`user_id`, `sign_date`),
-    KEY `idx_user_date` (`user_id`, `sign_date`)
+    KEY `idx_sign_date` (`sign_date`)
 ) ENGINE = InnoDB
   DEFAULT CHARSET = utf8mb4 COMMENT ='签到记录';
 
@@ -157,6 +151,8 @@ CREATE TABLE IF NOT EXISTS `sport_points_record`
     KEY `idx_user_date` (`user_id`, `biz_date`),
     KEY `idx_user_sport_date` (`user_id`, `user_sport_id`, `biz_date`),
     KEY `idx_season_type` (`season_id`, `points_type`),
+    -- 覆盖索引：榜单重建的 GROUP BY user_id 与 SUM(points) 都能在索引内完成，避免回表
+    KEY `idx_season_user_points` (`season_id`, `user_id`, `points`),
     KEY `idx_sport_record` (`sport_record_id`)
 ) ENGINE = InnoDB
   DEFAULT CHARSET = utf8mb4 COMMENT ='运动积分流水，积分账本';

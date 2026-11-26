@@ -59,6 +59,9 @@ public class PointsService extends ServiceImpl<PointsRecordMapper, PointsRecord>
     /** 积分计算单位：每满 10 分钟计一次分。 */
     private static final int SECONDS_PER_UNIT = 600;
 
+    /** Lua 约定：当日计数 key 不存在时返回该哨兵值，表示需要先用数据库回填再重试。 */
+    private static final long DAILY_KEY_MISSING = -1L;
+
     // Lua 脚本负责「读当前值 -> 按上限裁剪 -> 累加并续期」，在 Redis 单线程内原子执行，防止并发超额。
     private static final RedisScript<Long> ADD_POINTS_SCRIPT =
             RedisScript.of(new ClassPathResource("lua/add_points.lua"), Long.class);
@@ -102,14 +105,8 @@ public class PointsService extends ServiceImpl<PointsRecordMapper, PointsRecord>
         LocalDate bizDate = event.getBizDate() == null ? LocalDate.now() : event.getBizDate();
         Season season = seasonService.currentSeason();
         String totalKey = RedisKeys.DAILY_TOTAL + bizDate + ":" + event.getUserId();
-        // 计数 key 可能因 TTL 过期或首次运行不存在，先用数据库流水回填，避免重复发放已用额度。
-        ensureDailyCounter(totalKey, event.getUserId(), bizDate);
-
-        Long actual = redisTemplate.execute(ADD_POINTS_SCRIPT,
-                List.of(totalKey),
-                String.valueOf(rawPoints),
-                String.valueOf(sportDailyCap));
-        int realPoints = actual == null ? 0 : actual.intValue();
+        // 单次 Lua 完成「存在性检查 + 上限裁剪 + 累加」，key 缺失时由 evalDailyCap 内部回填并重试。
+        int realPoints = evalDailyCap(totalKey, rawPoints, event.getUserId(), bizDate);
         if (realPoints <= 0) {
             log.info("运动积分日上限已满，userId={}, recordId={}", event.getUserId(), event.getRecordId());
             return;
@@ -256,15 +253,45 @@ public class PointsService extends ServiceImpl<PointsRecordMapper, PointsRecord>
     }
 
     /**
-     * 计数 key 不存在时，用当日已落库的运动积分回填初始值。
+     * 申请当日运动积分额度：一次 Lua 调用完成「存在性检查 + 上限裁剪 + 累加」。
      *
-     * <p>必要性：Redis 计数带 2 天 TTL，若当天发生 key 过期/实例切换，直接从 0 开始会让上限被重复使用。
+     * <p>key 缺失时脚本返回 {@link #DAILY_KEY_MISSING} 且不扣额度，此时用数据库流水回填后重试一次：
+     * 常规路径只有一次 Redis 往返，仅每天首条消息（或实例切换后）才多一次。
+     *
+     * @return 实际发放积分；0 表示额度已满或无需计分，调用方应放弃本条消息
+     */
+    private int evalDailyCap(String key, int rawPoints, Long userId, LocalDate bizDate) {
+        Long actual = executeAddPoints(key, rawPoints);
+        if (actual != null && actual == DAILY_KEY_MISSING) {
+            ensureDailyCounter(key, userId, bizDate);
+            actual = executeAddPoints(key, rawPoints);
+            if (actual != null && actual == DAILY_KEY_MISSING) {
+                // 回填后仍缺失说明 key 被外部删除，按 0 分处理（宁可少发，不可多发）
+                log.warn("日积分计数回填失败，本次不计分，userId={}, date={}", userId, bizDate);
+                return 0;
+            }
+        }
+        return actual == null ? 0 : actual.intValue();
+    }
+
+    /**
+     * 执行加积分脚本，原样返回脚本结果（含 -1 哨兵值）。
+     */
+    private Long executeAddPoints(String key, int rawPoints) {
+        return redisTemplate.execute(ADD_POINTS_SCRIPT,
+                List.of(key),
+                String.valueOf(rawPoints),
+                String.valueOf(sportDailyCap));
+    }
+
+    /**
+     * 用当日已落库的运动积分回填计数 key。
+     *
+     * <p>调用前提：Lua 已返回 -1 表示 key 不存在，故此处不再做存在性预检。
+     * 必要性：Redis 计数带 2 天 TTL，若当天发生 key 过期/实例切换，直接从 0 开始会让上限被重复使用。
      * 用 {@code setIfAbsent} 写入，保证并发回填只有一个生效。
      */
     private void ensureDailyCounter(String key, Long userId, LocalDate date) {
-        if (Boolean.TRUE.equals(redisTemplate.hasKey(key))) {
-            return;
-        }
         int current = lambdaQuery()
                 .eq(PointsRecord::getUserId, userId)
                 .eq(PointsRecord::getBizDate, date)

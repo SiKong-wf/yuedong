@@ -19,9 +19,9 @@ yuedong-points/src/main/java/com/yuedong/points/
 ├── PointsApplication.java
 ├── config/RabbitConfig.java
 ├── constants/RedisKeys.java
-├── controller/{PointsController,SignController,BoardController,AdminPointsController,AdminSeasonController}.java
+├── controller/{PointsController,SignController,BoardController,AdminSeasonController}.java
 ├── mq/PointsMqListener.java
-├── service/{PointsService,SignService,BoardService,SeasonService}.java
+├── service/{PointsService,SignService,SignReconcileService,BoardService,SeasonService}.java
 ├── util/SignBitUtils.java
 ├── mapper/...
 └── domain/{dto,entity,vo}/
@@ -32,11 +32,16 @@ yuedong-points/src/main/java/com/yuedong/points/
 | 表 | 说明 | 关键约束 |
 |---|---|---|
 | `sport_points_record` | 积分流水（所有积分变动的唯一事实） | `uk_user_biz(user_id, biz_key)` |
-| `sport_sign_record` | 签到审计记录 | `uk_user_date(user_id, sign_date)` |
+| `sport_sign_record` | 签到记录（只记「谁在哪天签了」，供位图重建与审计） | `uk_user_date(user_id, sign_date)` |
 | `sport_season` | 赛季定义（name/begin/end/status） | `uk_name` |
 | `sport_board` | 榜单快照表（预留给后台/审计；实时榜以 Redis 为准） | — |
 
-流水字段要点：`user_id`、`sport_record_id`、`sport_type`、`biz_key`、`points_type`、`points`、`season_id`、`biz_date`、`remark`。
+流水字段要点：`user_id`、`sport_record_id`、`user_sport_id`、`biz_key`、`points_type`、`points`、`season_id`、`biz_date`。
+简化后已无 `sport_type` 与 `remark` 字段。
+
+签到表只有 `user_id + sign_date + create_time`：连续天数可由日期序列重算，签到积分以流水（`biz_key = sign:{date}`）为唯一事实，
+两者都不再落库。**表按月清理，只保留当月**（见 §6.2）。已有环境执行 `docs/sql/patch-simplify-sign-record.sql`
+删除旧列与冗余索引（旧列带默认值，未迁移时新代码也能正常插入）。
 
 ## 4. PointsService（核心账本）
 
@@ -45,14 +50,15 @@ yuedong-points/src/main/java/com/yuedong/points/
 ```text
 校验 userId/recordId 非空
 bizKey = "sport:{recordId}"，已存在同键流水 -> 直接返回（幂等）
+duration <= 0 -> 返回
+rawPoints = floor(durationSec / 600) * pointsPer10Min
+rawPoints <= 0 -> 返回（不足 10 分钟不计分）
 bizDate = event.bizDate 或今天
 season = seasonService.currentSeason()
-rawPoints <= 0 -> 返回
-ensureDailyCounter(totalKey)   // 用 DB 回填，防 TTL 过期重复用额度
-ensureDailyCounter(typeKey)
-actual = EVAL add_points.lua(keys=[totalKey,typeKey],
-                             args=[rawPoints, dailyCap, dailyTotalCap])
-actual <= 0 -> 日上限已满，返回
+totalKey = yuedong:points:daily:total:{bizDate}:{userId}
+actual = EVAL add_points.lua(keys=[totalKey], args=[rawPoints, sportDailyCap])
+  actual == -1（key 不存在）-> 查 DB 回填计数 -> 重试一次 EVAL
+  actual <= 0 -> 日上限已满，返回（只记日志，不抛错）
 写流水 pointsType=1
   DuplicateKeyException -> 放弃（Redis 已扣，属可接受的少发）
 boardService.increment(userId, actual, season.id)
@@ -60,10 +66,13 @@ boardService.increment(userId, actual, season.id)
 
 关键设计：
 
-- **日上限两层**：`dailyCap`（单运动类型，0 不限）与 `dailyTotalCap`（全类型，默认 100）。
+- **日上限只有一层**：全部运动合计 `yuedong.points.sport.daily-cap`（默认 100），不区分运动类型。
+- **计分不区分运动类型**：统一「每满 10 分钟 1 分」，由 `points-per-10min`（默认 1）控制。
+- **单次往返完成判定**：存在性检查、裁剪、累加都在同一个 Lua 里，常规路径只有 1 次 Redis 调用；
+  `-1` 是脚本约定的哨兵值，表示计数 key 缺失需要回填，不可能与正常返回值冲突。
 - **原子性**：Lua 中完成「读 → 取剩余额度 → 累加 → 续期」，避免并发超额。
 - **Redis 与 DB 非同一事务**：Redis 可能多扣（DB 插入失败时少发），但不会多发；这是刻意取舍。
-- **bizDate 用运动发生日**，补投消息也能计入正确日期。
+- **bizDate 用事件携带的提交日**，补投/延迟消息也能计入正确日期。
 
 ### 4.2 `handleInvalidated(SportRecordInvalidatedEvent)`
 
@@ -81,7 +90,8 @@ boardService.increment(userId, -original.points, original.seasonId)
 
 - 由 `SignService.sign()` 在同一事务内调用；
 - bizKey = `sign:{yyyy-MM-dd}`，保证一天一笔；
-- pointsType=2，`sportType=0`；
+- pointsType=2（基础分与连续奖励合并为一笔，不再写 type=3）；
+- **不执行任何日上限**，签到积分全部入账；
 - 写流水后累加榜单。
 
 ### 4.4 `queryToday(userId)`
@@ -90,12 +100,14 @@ boardService.increment(userId, -original.points, original.seasonId)
 
 ```text
 items = [
-  {type:1, name:"运动积分", points:Σ, limit: dailyTotalCap},
-  {type:2, name:"签到",     points:Σ, limit: 0},
+  {type:1, name:"运动积分", points:Σ, limit: sportDailyCap},  // 默认 100
+  {type:2, name:"签到",     points:Σ, limit: 0},              // 0 = 不限
   {type:4, name:"调整",     points:Σ, limit: 0}
 ]
 total = Σ 所有类型
 ```
+
+`limit = 0` 表示该类型不设上限、前端不展示进度条；当前只有运动积分有值。
 
 ### 4.5 `queryPage(userId, query)`
 
@@ -103,8 +115,8 @@ total = Σ 所有类型
 
 ### 4.6 `ensureDailyCounter(...)`
 
-- 先 `hasKey`，存在即返回；
-- 否则按当日 `pointsType=1` 流水求和（可再按 sportType 过滤），`setIfAbsent` 写入，TTL 2 天；
+- 仅在 Lua 返回 `-1`（计数 key 不存在）时被调用，因此不再做 `hasKey` 预检；
+- 按当日 `pointsType=1` 流水求和，`setIfAbsent` 写入，TTL 2 天；
 - 目的：Redis key 丢失/切换实例后仍保留已用额度，防止「刷新上限」。
 
 ## 5. Lua 脚本 `add_points.lua`
@@ -112,12 +124,14 @@ total = Σ 所有类型
 位置：`yuedong-points/src/main/resources/lua/add_points.lua`。
 
 ```lua
--- KEYS[1] 当日全类型 key，KEYS[2] 当日单类型 key
--- ARGV[1] 原始积分，ARGV[2] 单类型上限（0=不限），ARGV[3] 全类型上限
-读两个 key 当前值
-按剩余额度裁剪：grant = min(raw, typeRemain, totalRemain)
+-- KEYS[1] 当日运动积分 key：yuedong:points:daily:total:{yyyy-MM-dd}:{userId}
+-- ARGV[1] 原始积分，ARGV[2] 每日上限（0=不限）
+raw <= 0 -> 返回 0
+EXISTS key == 0 -> 返回 -1（哨兵，表示需要回填，本次不扣额度）
+读 key 当前值
+按剩余额度裁剪：grant = min(raw, cap - current)
 grant <= 0 -> 返回 0
-INCRBY 两个 key，并刷新过期时间
+INCRBY key，并 EXPIRE 172800
 返回 grant
 ```
 
@@ -127,11 +141,53 @@ INCRBY 两个 key，并刷新过期时间
 
 - **BitMap key**：`yuedong:sign:{userId}:{yyyyMM}`，第 n 天占第 n-1 位（低位为月初）。
 - **防重**：`SETBIT` 返回旧值，`true` 即今天已签到 → `40005 SIGN_DUPLICATE`。
-- **连续天数**：`BITFIELD GET unsigned(今天日号)`，从低位起数连续 1（`SignBitUtils.continuousDays`）。
+- **连续天数（入账口径）**：`BITFIELD GET unsigned(今天日号)`，从低位起数连续 1（`SignBitUtils.continuousDays`）。
+- **连续天数（展示口径）**：`query()` 用 `continuousDaysEndingAtLastSign`——先跳过月末未签的 0 位再数连续 1，
+  今天未签时展示「截至最后一次签到」的天数；**不再读签到表**，日历与连续天数同源。
 - **奖励阶梯**：7 天 +10、14 天 +20、28 天 +40；每日基础 1 分；合计写入流水（bizKey `sign:{date}`）。
-- **落库**：写 `sport_sign_record`，唯一冲突忽略（Redis 已挡住重复）。
+- **落库**：只写 `user_id + sign_date`（连续天数可重算、积分以流水为准，均不落库），唯一冲突忽略（Redis 已挡住重复）。
 - **月历查询**：`BITFIELD GET unsigned(当月天数)` 一次读出整月位图，`SignBitUtils.signedDays` 解析。
+- **连续性只在当月内计算**：`countSignDays` 读的是当月 key，跨月后连续天数从 1 重新开始，
+  想拿到 28 天奖励必须在同一自然月内从 1 号起一天不漏。
+- **奖励按天数精确匹配**：`switch(signDays)` 只命中 7 / 14 / 28，漏签后连续天数归 1，奖励不补发也不重复发。
+- **签到无积分上限**：`sign()` 不读任何 cap，每天 1 分 + 阶梯奖励全部入账。
+- **TTL**：签到成功后续期 40 天（当月 + 跨月缓冲），与签到表的按月清理策略对齐。`SETBIT` 本身不会设置过期，必须显式 `EXPIRE`。
+- **兜底回填**：`query()` 发现当月 key 不存在时，从 `sport_sign_record` 逐日 `SETBIT` 重建并设置 TTL，回填后打 info 日志。
+  签到表因此只承担「审计 + Redis 丢失后的兜底」，不参与正常展示。
 - **一致性**：Redis 位先写入，若后续 DB 失败，当天无法再次签到（宁可少发，不可重复发）。
+
+### 6.1 对账任务（SignReconcileService）
+
+| 项 | 说明 |
+|---|---|
+| 触发 | `@Scheduled(cron = "0 20 3 * * ?")`，与榜单重建 03:00 错开 |
+| 分布式锁 | `yuedong:lock:sign:reconcile`，`setIfAbsent` + 10 分钟，finally 删除 |
+| 扫描窗口 | **仅当月**（1 号至月末），按主键游标分批（1000 行/批）；签到表本身也只保留当月，无需回溯历史 |
+| 修复方向 | **单向**：只补「表有、位图缺」。位图有而表无说明落库失败，位图是业务事实，不回写表，仅记日志 |
+| 补位后 | 重新 `EXPIRE`，防止对账产生永久键 |
+| 日志 | 有差异打 `warn` 并给出扫描数/修复 key 数/补位数；无差异打 `info` |
+
+为什么需要它：`query()` 的按需回填只覆盖「整个 key 不存在」。Redis 被清空后用户再签一天，key 会被重建、
+只含最新一天，属于「key 存在但内容残缺」，按需回填不会触发——这个缺口由定时对账补上。
+
+两个任务的差异：榜单重建是**全量覆盖**（先算临时 key 再 rename），签到对账是**增量补位**（只写缺失的位），因此后者可以反复执行且开销很小。
+
+### 6.2 清理任务（SignRecordCleanupService）
+
+| 项 | 说明 |
+|---|---|
+| 触发 | `@Scheduled(cron = "0 0 4 1 * ?")`，每月 1 号 04:00，排在 03:00 重建、03:20 对账之后 |
+| 分布式锁 | `yuedong:lock:sign:cleanup`，`setIfAbsent` + 10 分钟，finally 删除 |
+| 删除条件 | `sign_date < 本月 1 号`，只保留当月；条件幂等，重复执行不会删到当月数据 |
+| 分批 | `DELETE ... LIMIT 1000` 循环，避免大事务与主从延迟 |
+| 索引依赖 | `idx_sign_date(sign_date)`。删除条件只有 `sign_date`，以 `user_id` 开头的 `uk_user_date` 用不上，缺索引会退化为全表扫描 |
+| 与位图的关系 | 表只留当月，位图保留 40 天，两者都按「当月」生命周期管理 |
+
+为什么可以清：前端只展示当月签到；历史「哪天签了到」在 `sport_points_record` 的签到流水里永久保留
+（`points_type=2`、`biz_key=sign:{date}`），本表不是唯一事实来源。
+
+代价：`GET /api/sign-records?month=上月` 在清理后只能依赖位图（40 天内有效），更早月份会返回空日历。
+前端固定查当月，不受影响。
 
 ## 7. BoardService（赛季榜）
 
@@ -167,9 +223,13 @@ rebuildCurrentSeason()
 ```
 
 - 分布式锁：`yuedong:lock:board:rebuild`，`setIfAbsent` 5 分钟，finally 删除；
-- 全量扫描当前赛季流水，按 userId 求和；
+- **数据库侧聚合**：`SELECT user_id, SUM(points) FROM sport_points_record WHERE season_id = ?
+  GROUP BY user_id HAVING SUM(points) <> 0`，只返回「每人一行」，不把流水明细读进 JVM；
+  依赖**覆盖索引** `idx_season_user_points(season_id, user_id, points)`——只建两列会因回表取 points 而更慢；
+- **批量写**：`ZADD tempKey <全部成员>` 一次往返写完，不再按用户逐个 `ZINCRBY`；
 - 先写临时 key，删正式 key，`RENAME` 临时 → 正式；
-- 已知窗口：删除与 rename 之间的增量会丢失，靠次日重建或重算修正。
+- 已知窗口：删除与 rename 之间的增量会丢失，靠次日重建修正；**赛季最后一次重建**丢掉的那部分则永久缺失。
+- 实时链路仍是「写一笔流水 → `ZINCRBY` 一次」，重建只负责纠偏，不承担日常更新。
 
 ## 8. SeasonService
 
@@ -235,7 +295,8 @@ rebuildCurrentSeason()
 | `spring.datasource.url` | `yuedong_points` |
 | `spring.data.redis.*` | Redis 连接 |
 | `spring.rabbitmq.*` | RabbitMQ 连接 |
-| `yuedong.points.daily-total-cap` | 全类型日上限，默认 100 |
+| `yuedong.points.sport.points-per-10min` | 每满 10 分钟获得的运动积分，默认 1 |
+| `yuedong.points.sport.daily-cap` | 单用户每日运动积分总上限，默认 100 |
 | `yuedong.internal.token` | 调 user 内部接口 |
 
 ## 12. 一致性与限制
@@ -244,3 +305,6 @@ rebuildCurrentSeason()
 2. 榜单以 Redis ZSet 为实时源，可能丢数据；每日 03:00 重建，重建切换窗口有增量丢失风险。
 3. 签到以 Redis 为事实源，DB 仅审计；Redis 数据丢失会导致签到状态丢失（无回填逻辑）。
 4. `sport_board` 快照表当前未参与主链路读写。
+5. **删记录后日计数不回退**：`handleInvalidated` 只写负数调整流水、不减少当日计数 key，
+   同一天删除记录后再运动，额度仍按「已用」计算，可能少发。
+6. **日上限只针对运动积分**：签到不计入 100 分上限，`totalPoints` 是运动 + 签到 + 调整的合计。

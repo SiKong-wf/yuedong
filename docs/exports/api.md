@@ -9,6 +9,13 @@
 | 接口数量 | Spring 业务接口 44 个（含 1 个内部接口）；Agent 对外接口 13 个（附录） |
 | 文档说明 | 本文档基于仓库当前源码逐文件核对生成，路径、方法、字段名、校验注解与状态枚举均以源码为准；如与旧文档冲突，以本文档和源码为准。 |
 
+> **⚠️ 状态说明（2026-11-25 核对）**：本文档**运动域**章节已失效。
+> 其中的 `/api/sport/types`、`/api/sport/rules`、`/api/admin/sport/rules`、`/api/admin/records/{id}/audit`，
+> 以及 `SportType`、`SportPointsRule`、`SportRecord.status`、`sportType/distance/rawPoints` 等结构，
+> 都属于运动模块简化前的接口，当前代码中不存在。
+> 运动域现状见 [code-wiki/06](../code-wiki/06-运动服务-sport.md)，积分与签到现状见 [code-wiki/07](../code-wiki/07-积分服务-points.md)。
+> 其余域未逐节复核。
+
 ---
 
 ## 阅读指南

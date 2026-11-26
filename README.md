@@ -24,7 +24,7 @@
 |---|---|---|
 | `yuedong-gateway` | 8080 | 网关、JWT 校验、角色校验、路由 |
 | `yuedong-user` | 8081 | 用户、登录、注册、内部用户查询 |
-| `yuedong-sport` | 8082 | 运动类型、积分规则、运动记录、审核 |
+| `yuedong-sport` | 8082 | 我的运动、运动记录、事件发布 |
 | `yuedong-points` | 8083 | 积分、签到、赛季总榜、榜单重建 |
 | `yuedong-product` | 8084 | 运动产品、优惠券、订单、模拟支付 |
 | `yuedong-agent` | 8090 | Coordinator：FastAPI AI 教练、DeepSeek、SSE、规则路由、对外 `/agent/**` |
@@ -497,7 +497,7 @@ docker compose --env-file .env.compose down -v
 - [x] 运动记录 + RabbitMQ 积分
 - [x] 积分日上限 + 积分流水
 - [x] 签到 + 总榜 + 个人排名
-- [x] 管理端积分规则 + 记录审核
+- [x] 管理端记录查看（只读）
 - [x] Vue 3 前端
 - [x] 本地联调
 - [x] 商品/优惠券/订单

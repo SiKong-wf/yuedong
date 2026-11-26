@@ -50,3 +50,6 @@ agent/eval/routing_result.json
 yuedong_sport-db-view.html
 *.html.zip
 docs/**/*.pdf
+
+# Agent 会话记忆（本机数据，不入库）
+.workbuddy/

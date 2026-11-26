@@ -8,6 +8,7 @@
 package com.yuedong.points.util;
 
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.List;
 
 /**
@@ -52,5 +53,41 @@ public final class SignBitUtils {
             bits >>>= 1;
         }
         return count;
+    }
+
+    /**
+     * 统计「以最后一次签到为终点」的连续签到天数。
+     *
+     * <p>与 {@link #continuousDays(int)} 的区别：先跳过月末尚未签到的那几个 0 位。
+     * 用于签到日历展示——本月今天没签时，应显示截至昨天（最后一次签到）的连续天数，
+     * 而不是因为今天没签就直接显示 0。
+     *
+     * @param bits 整月位图整数（第 0 位为 1 号）
+     * @return 连续签到天数，整月无签到时返回 0
+     */
+    public static int continuousDaysEndingAtLastSign(int bits) {
+        if (bits == 0) {
+            return 0;
+        }
+        // 末尾连续 0 的个数＝最后一次签到之后空白天数，整体右移即可对齐到该次签到
+        return continuousDays(bits >>> Integer.numberOfTrailingZeros(bits));
+    }
+
+    /**
+     * 找出「签到记录里有、位图里没有」的日期，供对账任务补位。
+     *
+     * @param bits       整月位图整数
+     * @param days       当月天数（字段宽度，用于把日期换算成位偏移）
+     * @param signedDays 签到表里该月已存在的日期（允许重复、乱序、越界值）
+     * @return 需要补写的日期，升序去重；无差异时返回空列表
+     */
+    public static List<Integer> missingDays(int bits, int days, Collection<Integer> signedDays) {
+        return signedDays.stream()
+                .filter(day -> day != null && day >= 1 && day <= days)
+                .distinct()
+                .sorted()
+                // 与 signedDays 保持同一套位序：day=1 位于字段最高位
+                .filter(day -> ((bits >>> (days - day)) & 1) == 0)
+                .toList();
     }
 }

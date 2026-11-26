@@ -35,7 +35,7 @@ spring:
           filters:
             # 去掉第一段 /api，转到下游的真实路径
             - StripPrefix=1
-        # 运动记录与后台审核
+        # 我的运动与运动记录
         - id: yuedong-sport
           uri: lb://yuedong-sport
           predicates:

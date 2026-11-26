@@ -32,8 +32,8 @@ yuedong-web/
         ├── Orders.vue
         ├── MyCoupons.vue
         ├── Assistant.vue
-        ├── AdminRules.vue
         ├── AdminRecords.vue
+        ├── AdminUsers.vue
         ├── AdminProducts.vue
         ├── AdminCoupons.vue
         └── AdminSeasons.vue
@@ -70,8 +70,8 @@ Vite 代理（开发）：
 | `/orders` | Orders | auth | 订单 |
 | `/coupons` | MyCoupons | auth | 我的优惠券 |
 | `/assistant` | Assistant | auth | AI 教练 |
-| `/admin/rules` | AdminRules | auth+admin | 积分规则 |
-| `/admin/records` | AdminRecords | auth+admin | 记录审核 |
+| `/admin/records` | AdminRecords | auth+admin | 运动记录（只读） |
+| `/admin/users` | AdminUsers | auth+admin | 用户管理 |
 | `/admin/products` | AdminProducts | auth+admin | 商品管理 |
 | `/admin/coupons` | AdminCoupons | auth+admin | 优惠券管理 |
 | `/admin/seasons` | AdminSeasons | auth+admin | 赛季管理 |
@@ -145,7 +145,7 @@ actions: login(form), refreshMe(), logout()
 `MainLayout.vue`：
 
 - 顶部/侧边菜单：概览、运动、积分、榜单、商城、订单、优惠券、AI 教练；
-- `isAdmin` 时显示管理端菜单：积分规则、记录审核、商品管理、优惠券管理、赛季管理；
+- `isAdmin` 时显示管理端菜单：运动记录（只读）、用户管理、商品管理、优惠券管理、赛季管理；
 - 退出登录调用 `auth.logout()` 并跳转 `/login`。
 
 ## 9. AI 教练页（`Assistant.vue`）
@@ -203,14 +203,13 @@ decoder = new TextDecoder('utf-8')
 |---|---|---|
 | Dashboard | `getMe`、`getTodayPoints`、`getMyRank` | 概览卡片 |
 | SportRecords | 运动类型/记录 CRUD | 提交记录、查看/申诉删除 |
-| Points | 今日积分、流水、签到 | 签到日历 |
+| Points | 今日积分、流水、签到 | 本月签到日历（7 列网格，已签/未签/今天） |
 | Board | 总榜、我的排名、赛季 | 支持游客 |
 | Mall | 商品分页/详情/分类 | 领券、下单 |
 | Orders | 订单分页/详情/支付/取消 | 模拟支付 |
 | MyCoupons | 可领券、我的券 | 领券 |
 | Assistant | `/agent/**` | SSE 对话 + 记忆管理 |
-| AdminRules | 规则 CRUD | 积分规则 |
-| AdminRecords | 记录分页/审核 | action=1/2 |
+| AdminRecords | 记录分页（只读） | — |
 | AdminProducts | 商品 CRUD/上下架 | — |
 | AdminCoupons | 券列表/新建/发放/暂停 | — |
 | AdminSeasons | 赛季列表/新建/关闭 | — |

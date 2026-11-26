@@ -19,7 +19,9 @@ import org.springframework.scheduling.annotation.EnableScheduling;
  *
  * <p>关键约束：
  * <ul>
- *   <li>{@code @EnableScheduling} 支撑赛季榜每日 03:00 重建任务（BoardService#rebuildCurrentSeason）；</li>
+ *   <li>{@code @EnableScheduling} 支撑三个定时任务：赛季榜每日 03:00 重建（BoardService#rebuildCurrentSeason）、
+ *       签到表与位图每日 03:20 对账（SignReconcileService#reconcileDaily）、
+ *       签到记录每月 1 号 04:00 清理（SignRecordCleanupService#cleanupMonthly）；</li>
  *   <li>{@code @EnableFeignClients} 只扫描公共 api 包，用于调用 yuedong-user 的内部用户接口补全榜单昵称；</li>
  *   <li>{@code scanBasePackages} 必须包含 common/api，否则统一返回体、用户上下文、事件 DTO 无法注入。</li>
  * </ul>

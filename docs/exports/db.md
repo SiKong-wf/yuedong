@@ -368,7 +368,8 @@ erDiagram
 | `uk_user_biz` | 唯一 | `user_id`, `biz_key` | 业务幂等：一次运动/一天签到/一次调整只入账一次 |
 | `idx_user_date` | 普通 | `user_id`, `biz_date` | 今日积分汇总、按日分页 |
 | `idx_user_sport_date` | 普通 | `user_id`, `user_sport_id`, `biz_date` | 按运动维度统计与日上限回填 |
-| `idx_season_type` | 普通 | `season_id`, `points_type` | 赛季汇总/榜单重建 |
+| `idx_season_type` | 普通 | `season_id`, `points_type` | 赛季汇总 |
+| `idx_season_user_points` | 普通（覆盖） | `season_id`, `user_id`, `points` | 榜单重建：分组列与聚合列都在索引内，免回表 |
 | `idx_sport_record` | 普通 | `sport_record_id` | 反查某次运动产生的积分（前端单次得分展示） |
 
 **业务约束与枚举**
@@ -384,7 +385,7 @@ erDiagram
 - 今日积分：`WHERE user_id = ? AND biz_date = ?` → `idx_user_date`。
 - 日上限回填：`WHERE user_id = ? AND biz_date = ? AND points_type = 1 AND points > 0` → `idx_user_date`。
 - 单次运动得分：`WHERE user_id = ? AND points_type = 1 AND sport_record_id IN (...)` → `idx_sport_record`。
-- 赛季榜单重建：`WHERE season_id = ?` → `idx_season_type` 前缀（`points_type` 不参与时可走索引扫描）。
+- 赛季榜单重建：`WHERE season_id = ? GROUP BY user_id` → `idx_season_user_points` 覆盖扫描（无回表、无临时表）。
 - 按运动汇总：`WHERE user_id = ? AND user_sport_id = ? AND biz_date BETWEEN ? AND ?` → `idx_user_sport_date`。
 
 #### 5.3.2 sport_sign_record · 签到记录
@@ -394,15 +395,13 @@ erDiagram
 | 表名 | `sport_sign_record` |
 | 中文名 | 签到记录（Redis BitMap 的落库审计） |
 | 归属服务 | yuedong-points |
-| 用途 | 实时签到判断走 Redis BitMap，本表持久化签到事实与连续天数快照 |
+| 用途 | 实时签到判断走 Redis BitMap，本表持久化「谁在哪天签了」，作为位图丢失后的重建来源 |
 
 | 字段 | 类型 | NULL | 默认值 | 键 | 说明 |
 |---|---|---|---|---|---|
 | `id` | bigint | 否 | AUTO_INCREMENT | PK | 签到记录 id |
-| `user_id` | bigint | 否 | 无 | UK组合、IDX | 用户 id |
-| `sign_date` | date | 否 | 无 | UK组合、IDX | 签到日期 |
-| `continuous_days` | int | 否 | `1` | — | 连续签到天数 |
-| `points` | int | 否 | `0` | — | 本次签到总积分（基础分 + 连续奖励） |
+| `user_id` | bigint | 否 | 无 | UK组合 | 用户 id |
+| `sign_date` | date | 否 | 无 | UK组合 | 签到日期 |
 | `create_time` | datetime | 否 | `CURRENT_TIMESTAMP` | — | 创建时间 |
 
 **索引设计**
@@ -410,8 +409,8 @@ erDiagram
 | 索引名 | 类型 | 字段 | 设计目的 |
 |---|---|---|---|
 | `PRIMARY` | 主键 | `id` | 按 id 取记录 |
-| `uk_user_date` | 唯一 | `user_id`, `sign_date` | 一天一条，数据库级防重 |
-| `idx_user_date` | 普通 | `user_id`, `sign_date` | 连续天数计算、按月回显（与唯一键列重复，供不同执行计划使用） |
+| `uk_user_date` | 唯一 | `user_id`, `sign_date` | 一天一条，数据库级防重；同时支撑按用户查某月 |
+| `idx_sign_date` | 普通 | `sign_date` | 按月清理任务按日期范围删除，组合索引以 user_id 开头无法服务 |
 
 **业务约束与枚举**
 
@@ -439,8 +438,6 @@ erDiagram
 | `begin_date` | date | 否 | 无 | IDX | 开始日期 |
 | `end_date` | date | 否 | 无 | IDX | 结束日期 |
 | `status` | tinyint | 否 | `0` | — | 状态：0 未开始、1 进行中、2 已结束 |
-| `create_time` | datetime | 否 | `CURRENT_TIMESTAMP` | — | 创建时间 |
-| `update_time` | datetime | 否 | `CURRENT_TIMESTAMP`（更新自动刷新） | — | 更新时间 |
 
 **索引设计**
 
@@ -454,6 +451,7 @@ erDiagram
 
 - 种子赛季：`2026年11月赛季`（2026-11-01 ~ 2026-11-30，status=1）。
 - 同时可有多个 `status=1` 的赛季，`SeasonService` 取 id 最大者作为当前赛季。
+- 表上不设 `create_time` / `update_time`：赛季周期已由 `begin_date` / `end_date` 表达，创建时间不提供额外信息。
 
 **典型查询与索引匹配**
 
@@ -476,8 +474,6 @@ erDiagram
 | `user_id` | bigint | 否 | 无 | UK组合 | 用户 id |
 | `points` | int | 否 | `0` | IDX | 赛季总积分 |
 | `rank_no` | int | 是 | NULL | IDX | 归档时的名次 |
-| `create_time` | datetime | 否 | `CURRENT_TIMESTAMP` | — | 创建时间 |
-| `update_time` | datetime | 否 | `CURRENT_TIMESTAMP`（更新自动刷新） | — | 更新时间 |
 
 **索引设计**
 
@@ -492,6 +488,8 @@ erDiagram
 
 - 只保存归档快照；实时排名仍以 `yuedong:board:total:{seasonId}` 为准。
 - 净积分为 0 的用户在 Redis 重建时不入榜，归档时同样可不落行。
+- 表上不设 `create_time` / `update_time`：归档语义是「写一次、永不修改」，`update_time` 永远等于 `create_time`。
+  该表目前未被任何代码读写（归档逻辑尚未落地）。
 
 **典型查询与索引匹配**
 
@@ -1387,7 +1385,7 @@ flowchart LR
 - 防重：`SETBIT key offset 1` 返回旧值；旧值为 1 表示当天已签到，直接抛 `SIGN_DUPLICATE`。
 - 连续天数：`BITFIELD GET unsigned(dayOfMonth)` 读取本月已过天数，从低位起数连续 1。
 - 奖励：连续 7/14/28 天分别 +10/+20/+40；基础 1 分；合计写入账本 `biz_key='sign:{date}'`、`points_type=2`。
-- 落库：`sport_sign_record` 写 `continuous_days` 与 `points`，`uk_user_date` 兜底。
+- 落库：`sport_sign_record` 只写 `user_id + sign_date`（连续天数可重算，积分以流水为准），`uk_user_date` 兜底。
 - 取舍：Redis 位已置但后续失败时，当天不能再次签到（宁可少发，不可重复发）。
 
 **赛季 ZSet 与重建**

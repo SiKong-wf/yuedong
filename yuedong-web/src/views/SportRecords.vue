@@ -176,6 +176,14 @@ function formatMinutes(seconds) {
   return Math.max(1, Math.round((seconds || 0) / 60))
 }
 
+// 判断提交时间是否为今天（submitTime 形如 yyyy-MM-dd HH:mm:ss）
+function isToday(submitTime) {
+  if (!submitTime) return false
+  const now = new Date()
+  const prefix = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`
+  return submitTime.startsWith(prefix)
+}
+
 // 单条记录积分展示：优先展示实际入账值；未入账时按“时长不足 / 今日上限 / 计算中”推断
 function rowPoints(row) {
   const actual = pointsMap.value[row.id]
@@ -185,9 +193,7 @@ function rowPoints(row) {
   if ((row.duration || 0) < 600) {
     return { text: '0', color: '#94a3b8' }
   }
-  const today = new Date()
-  const todayStr = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}-${String(today.getDate()).padStart(2, '0')}`
-  if ((row.submitTime || '').startsWith(todayStr)) {
+  if (isToday(row.submitTime)) {
     if (sportCap.value > 0 && sportToday.value >= sportCap.value) {
       return { text: '0（今日上限）', color: '#f59e0b' }
     }
@@ -232,6 +238,44 @@ async function loadRecordPoints() {
   pointsMap.value = map
 }
 
+// 积分到账轮询参数：MQ 消费通常几百毫秒内完成，最多补查 4 次（约 2.8 秒）
+const POINTS_POLL_TIMES = 4
+const POINTS_POLL_INTERVAL = 700
+
+// 提交后等待异步积分到账：load() 时流水可能还没写入，若不补查页面会一直停在「计算中」，
+// 用户必须手动刷新才能看到分数。这里只轮询可能产生积分的记录，避免无谓请求。
+async function waitForPoints() {
+  const pending = records.value
+    .filter((row) => (row.duration || 0) >= 600) // 不足 10 分钟必然 0 分，后端不会写流水
+    .filter((row) => pointsMap.value[row.id] === undefined) // 已入账的不再查
+    .filter((row) => isToday(row.submitTime)) // 历史记录不会再有新流水
+    .map((row) => row.id)
+  // 已触达每日上限时当天不再产生流水，直接交给 rowPoints 展示「今日上限」
+  if (!pending.length || (sportCap.value > 0 && sportToday.value >= sportCap.value)) {
+    return
+  }
+  const remaining = new Set(pending)
+  for (let i = 0; i < POINTS_POLL_TIMES && remaining.size; i++) {
+    await new Promise((resolve) => setTimeout(resolve, POINTS_POLL_INTERVAL))
+    const list = await getSportRecordPoints([...remaining])
+    for (const item of list || []) {
+      // 直接补进 pointsMap，表格的积分列会立即由「计算中」变为实际分数
+      pointsMap.value[item.recordId] = item.points
+      remaining.delete(item.recordId)
+    }
+  }
+  // 同步一次今日积分，保证后续记录的「今日上限」推断使用最新值
+  const today = await getTodayPoints()
+  const sportItem = (today?.items || []).find((item) => item.type === 1)
+  sportToday.value = sportItem?.points || 0
+  // 本页第一条即最新提交的记录，到账后给出明确反馈
+  const latest = records.value[0]
+  const gained = latest ? pointsMap.value[latest.id] : undefined
+  if (gained > 0) {
+    ElMessage.success(`本次运动 +${gained} 分`)
+  }
+}
+
 // 刷新启用中的我的运动
 async function refreshMySports() {
   mySports.value = await getMySports()
@@ -257,13 +301,15 @@ async function submit() {
       userSportId: form.userSportId,
       duration: form.durationMinutes * 60
     })
-    ElMessage.success('记录成功，积分会异步到账')
+    ElMessage.success('记录成功，正在计算积分…')
     dialogVisible.value = false
     page.pageNo = 1
     await load()
   } finally {
     saving.value = false
   }
+  // 弹窗已关闭，积分要等 MQ 消费后才落库；后台补查结果，不占用按钮 loading 状态
+  waitForPoints().catch(() => {})
 }
 
 // 删除记录：物理删除并同步扣回积分

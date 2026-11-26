@@ -11,7 +11,7 @@
 | 03 | [公共模块 common 与 api](03-公共模块-common与api.md) | 统一响应体、异常体系、JWT、用户上下文、分页模型、Feign 客户端、事件 DTO | 后端 |
 | 04 | [网关 gateway](04-网关-gateway.md) | 路由表、JWT 校验、管理员校验、限流、身份头清理、CORS | 后端 / 运维 |
 | 05 | [用户服务 user](05-用户服务-user.md) | 登录注册、JWT 签发、当前用户、内部批量查询 | 后端 |
-| 06 | [运动服务 sport](06-运动服务-sport.md) | 运动类型/积分规则、记录提交、积分计算、审核、RabbitMQ 事件 | 后端 |
+| 06 | [运动服务 sport](06-运动服务-sport.md) | 我的运动、记录提交、计分归属、删除扣分、RabbitMQ 事件 | 后端 |
 | 07 | [积分服务 points](07-积分服务-points.md) | 积分账本、日上限 Lua、签到 BitMap、赛季榜 ZSet、榜单重建 | 后端 |
 | 08 | [商品服务 product](08-商品服务-product.md) | 商品、优惠券、订单状态机、库存/优惠券并发控制、超时关单 | 后端 |
 | 09 | [AI 教练 Agent 总览](09-AI教练Agent总览.md) | Coordinator 生命周期、规则/LLM 路由、五条专家链路、SSE 协议、租约 | AI / 后端 |
@@ -38,7 +38,7 @@ yuedong
 ├── yuedong-api      # Feign 客户端、共享 DTO、MQ 事件契约
 ├── yuedong-gateway  # Spring Cloud Gateway：路由、JWT、限流（8080）
 ├── yuedong-user     # 用户与认证（8081）
-├── yuedong-sport    # 运动记录与审核（8082）
+├── yuedong-sport    # 我的运动与运动记录（8082）
 ├── yuedong-points   # 积分、签到、赛季榜（8083）
 ├── yuedong-product  # 商品、优惠券、订单（8084）
 ├── agent            # Python Agent：Coordinator + Memory + 专家 + MCP（8090-8096）
