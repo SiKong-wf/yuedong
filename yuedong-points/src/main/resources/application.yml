@@ -70,3 +70,10 @@ management:
 logging:
   level:
     com.yuedong: debug
+  # 落文件便于事后排查：定时巡检的告警日志不能只在控制台，否则重启即丢
+  file:
+    name: logs/yuedong-points-${server.port}.log
+  logback:
+    rollingpolicy:
+      max-file-size: 50MB
+      max-history: 7

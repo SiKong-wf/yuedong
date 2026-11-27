@@ -9,10 +9,12 @@ package com.yuedong.points.mapper;
 
 import com.baomidou.mybatisplus.core.mapper.BaseMapper;
 import com.yuedong.points.domain.entity.PointsRecord;
+import com.yuedong.points.domain.vo.PointsTypeSumVO;
 import com.yuedong.points.domain.vo.UserPointsSumVO;
 import org.apache.ibatis.annotations.Param;
 import org.apache.ibatis.annotations.Select;
 
+import java.time.LocalDate;
 import java.util.List;
 
 /**
@@ -42,4 +44,42 @@ public interface PointsRecordMapper extends BaseMapper<PointsRecord> {
             + "GROUP BY user_id "
             + "HAVING SUM(points) <> 0")
     List<UserPointsSumVO> sumPointsBySeason(@Param("seasonId") Integer seasonId);
+
+    /**
+     * 按积分类型聚合某用户某一天的积分，供「今日积分」汇总使用。
+     *
+     * <p>聚合下推到 SQL：只返回「每种类型一行」（最多 3 行），不再把当天流水整行读进 JVM。
+     * 依赖覆盖索引 {@code idx_user_date_type_points(user_id, biz_date, points_type, points)}，
+     * 分组列与聚合列都在索引内，无需回表。
+     *
+     * @param userId  用户 id
+     * @param bizDate 业务日期
+     * @return 每种积分类型的当日净积分；当天无流水时返回空列表
+     */
+    @Select("SELECT points_type AS pointsType, SUM(points) AS total "
+            + "FROM sport_points_record "
+            + "WHERE user_id = #{userId} AND biz_date = #{bizDate} "
+            + "GROUP BY points_type")
+    List<PointsTypeSumVO> sumPointsByType(@Param("userId") Long userId,
+                                          @Param("bizDate") LocalDate bizDate);
+
+    /**
+     * 取某赛季净积分最高的前 N 名，供赛季结束归档使用。
+     *
+     * <p>排序规则固定为「积分倒序、同分按 userId 升序」，保证同一赛季多次执行结果可复现——
+     * 不能用 Redis 的 ZSet 顺序代替（同分时 ZSet 按 member 字典序，"100" 会排在 "99" 前）。
+     *
+     * @param seasonId 赛季 id
+     * @param limit    取前多少名
+     * @return 按名次排好的用户与积分
+     */
+    @Select("SELECT user_id AS userId, SUM(points) AS total "
+            + "FROM sport_points_record "
+            + "WHERE season_id = #{seasonId} "
+            + "GROUP BY user_id "
+            + "HAVING SUM(points) <> 0 "
+            + "ORDER BY SUM(points) DESC, user_id ASC "
+            + "LIMIT #{limit}")
+    List<UserPointsSumVO> topUsersBySeason(@Param("seasonId") Integer seasonId,
+                                           @Param("limit") int limit);
 }

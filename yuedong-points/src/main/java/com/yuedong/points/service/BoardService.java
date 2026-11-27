@@ -19,6 +19,7 @@ import com.yuedong.points.domain.vo.BoardVO;
 import com.yuedong.points.domain.vo.SeasonVO;
 import com.yuedong.points.domain.vo.UserPointsSumVO;
 import com.yuedong.points.mapper.PointsRecordMapper;
+import com.yuedong.points.support.RedisLock;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
@@ -55,6 +56,11 @@ public class BoardService {
     private final SeasonService seasonService;
     private final UserClient userClient;
     private final PointsRecordMapper pointsRecordMapper;
+    private final RedisLock redisLock;
+
+    // 重建锁：key 固定，TTL 只承担「进程崩溃后自动解锁」，不代表任务执行上限。
+    private static final String REBUILD_LOCK_KEY = RedisKeys.PREFIX + "lock:board:rebuild";
+    private static final Duration REBUILD_LOCK_TTL = Duration.ofMinutes(5);
 
     // 调用用户服务内部接口所需的共享 token，由 yuedong.internal.token 注入，与 user 服务校验值一致。
     @Value("${yuedong.internal.token:}")
@@ -187,19 +193,10 @@ public class BoardService {
      */
     @Scheduled(cron = "0 0 3 * * ?")
     public void rebuildCurrentSeason() {
-        // 分布式锁：setIfAbsent + 5 分钟过期，保证多实例部署时同一时刻只有一个节点执行重建。
-        String lockKey = RedisKeys.PREFIX + "lock:board:rebuild";
-        Boolean locked = redisTemplate.opsForValue()
-                .setIfAbsent(lockKey, "1", Duration.ofMinutes(5));
-        if (!Boolean.TRUE.equals(locked)) {
+        // 锁只用于跨实例互斥：正常耗时不足 1 秒，5 分钟是进程崩溃后自动解锁的兜底。
+        boolean executed = redisLock.runIfLocked(REBUILD_LOCK_KEY, REBUILD_LOCK_TTL, this::doRebuildCurrentSeason);
+        if (!executed) {
             log.info("榜单重建任务已被其他实例执行，跳过");
-            return;
-        }
-        try {
-            doRebuildCurrentSeason();
-        } finally {
-            // 释放锁放在 finally，避免重建异常导致锁一直占用到过期。
-            redisTemplate.delete(lockKey);
         }
     }
 

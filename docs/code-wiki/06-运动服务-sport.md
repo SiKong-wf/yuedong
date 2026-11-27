@@ -21,8 +21,10 @@ yuedong-sport/src/main/java/com/yuedong/sport/
 ├── config/{MybatisPlusConfig,RabbitConfig}.java
 ├── controller/{SportController,UserSportController,AdminSportController}.java
 ├── service/{SportService,UserSportService}.java
-├── mq/SportEventPublisher.java
-├── mapper/{SportRecordMapper,UserSportMapper}.java
+├── mq/SportEventOutbox.java                       # 事件写入发件箱
+├── task/{OutboxTask,OutboxHealthCheck}.java        # 投递/清理 + 健康巡检
+├── service/OutboxService.java                     # outbox 落库
+├── mapper/{SportRecordMapper,UserSportMapper,MqOutboxMapper}.java
 └── domain/{dto,entity,vo}/
 ```
 
@@ -52,7 +54,8 @@ duration <= 0                     -> 40002 时长必须大于0
 duration > 6*3600                 -> 40002 单次运动时长不能超过6小时
 user_sport 不存在/非本人/非启用   -> 400 运动类型不存在或已停用
 save(sport_record)                // id 雪花，create_time 由 DB 默认值生成
-afterCommit 发 sport.record.created（只带 durationSec + bizDate=今天）
+同事务写入 mq_outbox（sport.record.created，只带 durationSec + bizDate=今天）
+投递任务异步发出 -> Broker 确认落盘后才标记已发
 ```
 
 - **不算分**：本模块不读规则、不计算积分，事件里也没有积分字段。
@@ -103,7 +106,7 @@ afterCommit 发 sport.record.created（只带 durationSec + bizDate=今天）
 
 ## 6. 事件发布
 
-`SportEventPublisher`：
+`SportEventOutbox`（旧 `SportEventPublisher` 已删除）：
 
 | routingKey | 事件 | 消费方 |
 |---|---|---|
@@ -111,8 +114,21 @@ afterCommit 发 sport.record.created（只带 durationSec + bizDate=今天）
 | `sport.record.invalidated` | 删除/扣回 | 积分失效队列 |
 
 - 交换机：`yuedong.sport.topic`（Topic，持久化，不自动删除）。
-- 发送时机：存在事务 → 注册 `afterCommit`；否则立即发送。
-- 发送异常只记录日志，不阻断主流程（极端情况下可能丢事件，无补偿重试）。
+- **不再直接发送**：事件写入 `mq_outbox` 表，与业务数据共用调用方事务（`createRecord` / `deleteMyRecord` 均为 `@Transactional`），
+  保证「记录在则消息在，记录回滚则消息不在」。
+- **异步投递**：`OutboxTask#relay` 每 2 秒扫一次待发消息（`status=0 AND next_retry_at<=NOW()`，按 id 升序保证顺序），
+  用条件更新 `UPDATE ... WHERE id=? AND status=0` 认领（影响行数 1 才算抢到），多副本无需分布式锁。
+- **成功判定**：以 publisher confirm 的 `ack` 为准（`publisher-confirm-type: correlated` + `publisher-returns: true` +
+  `template.mandatory: true`）。队列与消息均持久化，因此 ack 在落盘之后返回；同时检查 `CorrelationData#getReturned()`，
+  因为「到了交换机但没有队列匹配」时 Broker 会先退回、再回 ack=true。
+- **失败处理**：指数退避（2s→4s→…→300s）重试，上限 10 次转 `status=2` 并告警；不可路由的立即转失败。
+- **清理**：每天 05:00 删除 7 天前的 `status=1`，分批 1000 行；`status=2` 永不自动删。
+- **巡检**（`OutboxHealthCheck`，每 10 分钟，只读不加锁）：
+  最老待发等待 > 120 秒（投递卡住）或 今日新增 `status=2` > 0（彻底失败）时打 error 日志，
+  附带待发数、最老年龄、失败原因 Top 3；正常时每小时整点打一条 info 作为「任务存活」心跳。
+  只告警不自动修复——失败消息的问题在于内容或配置本身，自动重发只会再失败一次。
+- **日志落盘**：`logging.file.name=logs/yuedong-sport-${server.port}.log`，50MB 滚动、保留 7 天；
+  告警只在控制台等于没有监控，重启即丢。
 - `RabbitConfig`（sport）只声明交换机与 `Jackson2JsonMessageConverter`；队列/死信由积分服务声明。
 
 ## 7. 接口

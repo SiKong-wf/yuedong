@@ -21,6 +21,12 @@ spring:
     username: ${RABBITMQ_USERNAME:guest}
     password: ${RABBITMQ_PASSWORD:guest}
     virtual-host: /
+    # 发件箱投递依赖发布确认：ack 才代表 Broker 已收下（持久化队列下即已落盘）
+    publisher-confirm-type: correlated
+    # 路由不到队列时回调，避免消息被交换机静默丢弃
+    publisher-returns: true
+    template:
+      mandatory: true
   cloud:
     nacos:
       discovery:
@@ -44,3 +50,10 @@ management:
 logging:
   level:
     com.yuedong: debug
+  # 落文件便于事后排查：定时巡检的告警日志不能只在控制台，否则重启即丢
+  file:
+    name: logs/yuedong-sport-${server.port}.log
+  logback:
+    rollingpolicy:
+      max-file-size: 50MB
+      max-history: 7

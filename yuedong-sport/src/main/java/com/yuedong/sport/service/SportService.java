@@ -2,7 +2,7 @@
  * 文件说明：运动业务服务（service 层）。
  * 职责：运动记录提交（落库 + 发计分事件）、本人记录分页/详情/删除、管理端记录分页。
  * 被谁调用：SportController、AdminSportController。
- * 依赖：SportRecordMapper（经 ServiceImpl 复用 CRUD）、UserSportMapper、SportEventPublisher；
+ * 依赖：SportRecordMapper（经 ServiceImpl 复用 CRUD）、UserSportMapper、SportEventOutbox；
  * 当前登录人身份从 UserContext 读取。
  */
 package com.yuedong.sport.service;
@@ -23,7 +23,7 @@ import com.yuedong.sport.domain.entity.UserSport;
 import com.yuedong.sport.domain.vo.SportRecordVO;
 import com.yuedong.sport.mapper.SportRecordMapper;
 import com.yuedong.sport.mapper.UserSportMapper;
-import com.yuedong.sport.mq.SportEventPublisher;
+import com.yuedong.sport.mq.SportEventOutbox;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -49,7 +49,7 @@ public class SportService extends ServiceImpl<SportRecordMapper, SportRecord> {
     private static final int MAX_DURATION_SEC = 6 * 3600;
 
     private final UserSportMapper userSportMapper;
-    private final SportEventPublisher eventPublisher;
+    private final SportEventOutbox eventOutbox;
 
     /**
      * 提交运动记录：校验时长与运动归属 -> 落库 -> 事务提交后发送计分事件。
@@ -80,7 +80,7 @@ public class SportService extends ServiceImpl<SportRecordMapper, SportRecord> {
         save(record);
 
         // 事件只带时长，积分服务按“每满 10 分钟 1 分”计算并执行单日上限
-        eventPublisher.publishCreated(SportRecordCreatedEvent.builder()
+        eventOutbox.publishCreated(SportRecordCreatedEvent.builder()
                 .eventId(UUID.randomUUID().toString())
                 .recordId(record.getId())
                 .userId(userId)
@@ -140,7 +140,7 @@ public class SportService extends ServiceImpl<SportRecordMapper, SportRecord> {
         }
         removeById(id);
         // 业务日期取提交日，积分服务按原流水日期冲减当日积分
-        eventPublisher.publishInvalidated(SportRecordInvalidatedEvent.builder()
+        eventOutbox.publishInvalidated(SportRecordInvalidatedEvent.builder()
                 .eventId(UUID.randomUUID().toString())
                 .recordId(record.getId())
                 .userId(userId)

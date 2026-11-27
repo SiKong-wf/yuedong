@@ -148,10 +148,14 @@ const calendarCells = computed(() => {
   return cells
 })
 
-// 加载顶部的今日积分与本月签到概况
+// 加载今日积分与本月签到概况：两个接口互不依赖，并行发出
 async function loadToday() {
-  today.value = await getTodayPoints()
-  signInfo.value = await getSignRecords(currentMonth())
+  const [todayData, signData] = await Promise.all([
+    getTodayPoints(),
+    getSignRecords(currentMonth())
+  ])
+  today.value = todayData
+  signInfo.value = signData
 }
 
 // 分页加载积分流水；未选择类型时不传 type，由后端返回全部
@@ -180,8 +184,8 @@ async function doSign() {
 }
 
 onMounted(async () => {
-  await loadToday()
-  await loadRecords()
+  // 首屏三块数据互不依赖，并行拉取：总耗时从「三者之和」降为「最慢的那一个」
+  await Promise.all([loadToday(), loadRecords()])
 })
 </script>
 

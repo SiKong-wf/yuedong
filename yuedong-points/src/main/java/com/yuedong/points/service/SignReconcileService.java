@@ -11,6 +11,7 @@ import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.yuedong.points.constants.RedisKeys;
 import com.yuedong.points.domain.entity.SignRecord;
 import com.yuedong.points.mapper.SignRecordMapper;
+import com.yuedong.points.support.RedisLock;
 import com.yuedong.points.util.SignBitUtils;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -56,10 +57,13 @@ public class SignReconcileService {
     // 单批读取行数：按主键游标分批推进，避免一次性装载当月全部记录。
     private static final int BATCH_SIZE = 1000;
 
-    private static final String LOCK_KEY = RedisKeys.PREFIX + "lock:sign:reconcile";
+    // 对账锁：正常耗时秒级，10 分钟只承担「进程崩溃后自动解锁」，不代表任务执行上限。
+    private static final String RECONCILE_LOCK_KEY = RedisKeys.PREFIX + "lock:sign:reconcile";
+    private static final Duration RECONCILE_LOCK_TTL = Duration.ofMinutes(10);
 
     private final StringRedisTemplate redisTemplate;
     private final SignRecordMapper signRecordMapper;
+    private final RedisLock redisLock;
 
     /**
      * 每日 03:20 对账；与榜单重建（03:00）错开，避免同时争抢数据库连接。
@@ -68,16 +72,10 @@ public class SignReconcileService {
      */
     @Scheduled(cron = "0 20 3 * * ?")
     public void reconcileDaily() {
-        Boolean locked = redisTemplate.opsForValue()
-                .setIfAbsent(LOCK_KEY, "1", Duration.ofMinutes(10));
-        if (!Boolean.TRUE.equals(locked)) {
+        // 锁只用于跨实例互斥，抢不到说明别的实例在跑，直接跳过。
+        boolean executed = redisLock.runIfLocked(RECONCILE_LOCK_KEY, RECONCILE_LOCK_TTL, this::reconcile);
+        if (!executed) {
             log.info("签到对账任务已被其他实例执行，跳过");
-            return;
-        }
-        try {
-            reconcile();
-        } finally {
-            redisTemplate.delete(LOCK_KEY);
         }
     }
 

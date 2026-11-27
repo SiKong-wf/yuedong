@@ -80,6 +80,29 @@ CREATE TABLE IF NOT EXISTS `sport_record`
 ) ENGINE = InnoDB
   DEFAULT CHARSET = utf8mb4 COMMENT ='运动记录';
 
+-- 事务发件箱：与业务数据同事务写入，由投递任务扫描后发送到 RabbitMQ。
+-- 目的：解决「数据库提交成功但消息没发出去」的静默丢分；
+-- status：0 待发、3 发送中（已被某个实例认领）、1 已发（Broker 已确认落盘）、2 失败（重试超限，需人工）。
+CREATE TABLE IF NOT EXISTS `mq_outbox`
+(
+    `id`            bigint       NOT NULL AUTO_INCREMENT COMMENT '主键',
+    `event_id`      varchar(64)  NOT NULL COMMENT '事件唯一id，用于去重与排查',
+    `exchange`      varchar(100) NOT NULL COMMENT '目标交换机',
+    `routing_key`   varchar(100) NOT NULL COMMENT '路由键',
+    `payload`       text         NOT NULL COMMENT '消息体 JSON',
+    `status`        tinyint      NOT NULL DEFAULT 0 COMMENT '0待发 3发送中 1已发 2失败',
+    `retry_count`   int          NOT NULL DEFAULT 0 COMMENT '已重试次数',
+    `next_retry_at` datetime     DEFAULT NULL COMMENT '下次可发送/超时回收时间',
+    `sent_at`       datetime     DEFAULT NULL COMMENT 'Broker 确认落盘的时间',
+    `last_error`    varchar(500) DEFAULT NULL COMMENT '最近一次失败原因',
+    `create_time`   datetime     NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
+    PRIMARY KEY (`id`),
+    UNIQUE KEY `uk_event` (`event_id`),
+    KEY `idx_pending` (`status`, `id`),
+    KEY `idx_cleanup` (`status`, `create_time`)
+) ENGINE = InnoDB
+  DEFAULT CHARSET = utf8mb4 COMMENT ='事务发件箱';
+
 
 -- ============================================================
 -- 三、积分服务库
@@ -132,7 +155,8 @@ CREATE TABLE IF NOT EXISTS `sport_sign_record`
 
 -- 积分流水/账本：所有积分变动的唯一真相，余额由流水汇总得出
 -- uk_user_biz：业务幂等键唯一（运动一次/签到一天/调整一次只入账一次）；
--- idx_user_date：今日积分展示与每日上限校验；idx_user_sport_date：按运动维度统计；
+-- idx_user_date_type_points：今日积分按类型聚合与每日上限校验（覆盖索引，免回表）；
+-- idx_user_sport_date：按运动维度统计；
 -- idx_season_type：赛季汇总；idx_sport_record：反查某次运动产生的积分
 CREATE TABLE IF NOT EXISTS `sport_points_record`
 (
@@ -148,7 +172,8 @@ CREATE TABLE IF NOT EXISTS `sport_points_record`
     `create_time`     datetime NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
     PRIMARY KEY (`id`),
     UNIQUE KEY `uk_user_biz` (`user_id`, `biz_key`),
-    KEY `idx_user_date` (`user_id`, `biz_date`),
+    -- 覆盖索引：今日积分按类型聚合时，过滤列、分组列、聚合列都在索引内，无需回表
+    KEY `idx_user_date_type_points` (`user_id`, `biz_date`, `points_type`, `points`),
     KEY `idx_user_sport_date` (`user_id`, `user_sport_id`, `biz_date`),
     KEY `idx_season_type` (`season_id`, `points_type`),
     -- 覆盖索引：榜单重建的 GROUP BY user_id 与 SUM(points) 都能在索引内完成，避免回表

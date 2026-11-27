@@ -11,9 +11,9 @@ import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.yuedong.points.constants.RedisKeys;
 import com.yuedong.points.domain.entity.SignRecord;
 import com.yuedong.points.mapper.SignRecordMapper;
+import com.yuedong.points.support.RedisLock;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
-import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 
@@ -43,10 +43,12 @@ public class SignRecordCleanupService {
     // 单批删除行数：控制单条 SQL 的行锁范围，避免长事务。
     private static final int BATCH_SIZE = 1000;
 
-    private static final String LOCK_KEY = RedisKeys.PREFIX + "lock:sign:cleanup";
+    // 清理锁：正常耗时秒级，10 分钟只承担「进程崩溃后自动解锁」，不代表任务执行上限。
+    private static final String CLEANUP_LOCK_KEY = RedisKeys.PREFIX + "lock:sign:cleanup";
+    private static final Duration CLEANUP_LOCK_TTL = Duration.ofMinutes(10);
 
-    private final StringRedisTemplate redisTemplate;
     private final SignRecordMapper signRecordMapper;
+    private final RedisLock redisLock;
 
     /**
      * 每月 1 号 04:00 清理历史签到记录，只保留当月。
@@ -56,16 +58,10 @@ public class SignRecordCleanupService {
      */
     @Scheduled(cron = "0 0 4 1 * ?")
     public void cleanupMonthly() {
-        Boolean locked = redisTemplate.opsForValue()
-                .setIfAbsent(LOCK_KEY, "1", Duration.ofMinutes(10));
-        if (!Boolean.TRUE.equals(locked)) {
+        // 锁只用于跨实例互斥，抢不到说明别的实例在跑，直接跳过。
+        boolean executed = redisLock.runIfLocked(CLEANUP_LOCK_KEY, CLEANUP_LOCK_TTL, () -> cleanup());
+        if (!executed) {
             log.info("签到记录清理任务已被其他实例执行，跳过");
-            return;
-        }
-        try {
-            cleanup();
-        } finally {
-            redisTemplate.delete(LOCK_KEY);
         }
     }
 

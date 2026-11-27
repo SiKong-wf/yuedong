@@ -14,6 +14,7 @@ import com.yuedong.common.exception.ErrorCode;
 import com.yuedong.points.domain.dto.SeasonFormDTO;
 import com.yuedong.points.domain.entity.Season;
 import com.yuedong.points.mapper.SeasonMapper;
+import lombok.RequiredArgsConstructor;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -29,7 +30,10 @@ import java.util.List;
  * 由 {@code uk_name} 唯一索引兜底并发重复创建；调用方（积分、榜单）默认总是能拿到一个赛季。
  */
 @Service
+@RequiredArgsConstructor
 public class SeasonService extends ServiceImpl<SeasonMapper, Season> {
+
+    private final BoardArchiveService boardArchiveService;
 
     /**
      * 取当前进行中的赛季（status=1，id 最大者）；不存在则按当前自然月自动创建。
@@ -139,6 +143,11 @@ public class SeasonService extends ServiceImpl<SeasonMapper, Season> {
         if (season == null) {
             throw new BizException(ErrorCode.SEASON_NOT_FOUND, "赛季不存在");
         }
-        lambdaUpdate().set(Season::getStatus, 2).eq(Season::getId, id).update();
+        // 已结束的赛季重复关闭直接返回：避免把归档结果重写一遍
+        if (season.getStatus() != null && season.getStatus() == 2) {
+            return;
+        }
+        // 先归档前 N 名再改状态，保证「已结束」与「已归档」同时成立
+        boardArchiveService.archiveAndClose(season);
     }
 }

@@ -21,7 +21,8 @@ yuedong-points/src/main/java/com/yuedong/points/
 ├── constants/RedisKeys.java
 ├── controller/{PointsController,SignController,BoardController,AdminSeasonController}.java
 ├── mq/PointsMqListener.java
-├── service/{PointsService,SignService,SignReconcileService,BoardService,SeasonService}.java
+├── service/{PointsService,SignService,SignReconcileService,SignRecordCleanupService,BoardService,BoardArchiveService,SeasonService}.java
+├── task/DlqHealthCheck.java
 ├── util/SignBitUtils.java
 ├── mapper/...
 └── domain/{dto,entity,vo}/
@@ -34,7 +35,7 @@ yuedong-points/src/main/java/com/yuedong/points/
 | `sport_points_record` | 积分流水（所有积分变动的唯一事实） | `uk_user_biz(user_id, biz_key)` |
 | `sport_sign_record` | 签到记录（只记「谁在哪天签了」，供位图重建与审计） | `uk_user_date(user_id, sign_date)` |
 | `sport_season` | 赛季定义（name/begin/end/status） | `uk_name` |
-| `sport_board` | 榜单快照表（预留给后台/审计；实时榜以 Redis 为准） | — |
+| `sport_board` | 赛季榜单归档（**只存前 100 名**，赛季结束写入） | `uk_season_user` |
 
 流水字段要点：`user_id`、`sport_record_id`、`user_sport_id`、`biz_key`、`points_type`、`points`、`season_id`、`biz_date`。
 简化后已无 `sport_type` 与 `remark` 字段。
@@ -96,7 +97,11 @@ boardService.increment(userId, -original.points, original.seasonId)
 
 ### 4.4 `queryToday(userId)`
 
-直接按 `biz_date = today` 汇总流水（含负数调整），不读 Redis，保证展示与账本一致：
+直接按 `biz_date = today` 汇总流水（含负数调整），不读 Redis，保证展示与账本一致。
+聚合下推到 SQL：`SELECT points_type, SUM(points) ... GROUP BY points_type`，最多返回 3 行，
+走覆盖索引 `idx_user_date_type_points(user_id, biz_date, points_type, points)`，无回表。
+
+返回结构：
 
 ```text
 items = [
@@ -161,7 +166,7 @@ INCRBY key，并 EXPIRE 172800
 | 项 | 说明 |
 |---|---|
 | 触发 | `@Scheduled(cron = "0 20 3 * * ?")`，与榜单重建 03:00 错开 |
-| 分布式锁 | `yuedong:lock:sign:reconcile`，`setIfAbsent` + 10 分钟，finally 删除 |
+| 分布式锁 | `yuedong:lock:sign:reconcile`，经 `RedisLock` 获取：`SET NX` + 10 分钟，释放时 Lua 校验 token |
 | 扫描窗口 | **仅当月**（1 号至月末），按主键游标分批（1000 行/批）；签到表本身也只保留当月，无需回溯历史 |
 | 修复方向 | **单向**：只补「表有、位图缺」。位图有而表无说明落库失败，位图是业务事实，不回写表，仅记日志 |
 | 补位后 | 重新 `EXPIRE`，防止对账产生永久键 |
@@ -177,7 +182,7 @@ INCRBY key，并 EXPIRE 172800
 | 项 | 说明 |
 |---|---|
 | 触发 | `@Scheduled(cron = "0 0 4 1 * ?")`，每月 1 号 04:00，排在 03:00 重建、03:20 对账之后 |
-| 分布式锁 | `yuedong:lock:sign:cleanup`，`setIfAbsent` + 10 分钟，finally 删除 |
+| 分布式锁 | `yuedong:lock:sign:cleanup`，经 `RedisLock` 获取：`SET NX` + 10 分钟，释放时 Lua 校验 token |
 | 删除条件 | `sign_date < 本月 1 号`，只保留当月；条件幂等，重复执行不会删到当月数据 |
 | 分批 | `DELETE ... LIMIT 1000` 循环，避免大事务与主从延迟 |
 | 索引依赖 | `idx_sign_date(sign_date)`。删除条件只有 `sign_date`，以 `user_id` 开头的 `uk_user_date` 用不上，缺索引会退化为全表扫描 |
@@ -222,7 +227,7 @@ tuples = ZREVRANGE WITHSCORES [offset, offset+size-1]
 rebuildCurrentSeason()
 ```
 
-- 分布式锁：`yuedong:lock:board:rebuild`，`setIfAbsent` 5 分钟，finally 删除；
+- 分布式锁：`yuedong:lock:board:rebuild`，经 `RedisLock` 获取（`SET NX` + token + Lua 释放），TTL 5 分钟；
 - **数据库侧聚合**：`SELECT user_id, SUM(points) FROM sport_points_record WHERE season_id = ?
   GROUP BY user_id HAVING SUM(points) <> 0`，只返回「每人一行」，不把流水明细读进 JVM；
   依赖**覆盖索引** `idx_season_user_points(season_id, user_id, points)`——只建两列会因回表取 points 而更慢；
@@ -230,6 +235,48 @@ rebuildCurrentSeason()
 - 先写临时 key，删正式 key，`RENAME` 临时 → 正式；
 - 已知窗口：删除与 rename 之间的增量会丢失，靠次日重建修正；**赛季最后一次重建**丢掉的那部分则永久缺失。
 - 实时链路仍是「写一笔流水 → `ZINCRBY` 一次」，重建只负责纠偏，不承担日常更新。
+
+#### 死信巡检（`DlqHealthCheck`）
+
+- 每 10 分钟（错开整点 5 分钟）查 `yuedong.points.sport.*.dlq` 的 `message_count`，**任一非 0 即打 error**。
+- 死信队列没有任何消费者，消息进去后永远躺着；每条死信都对应一笔未入账的积分，且系统不会报任何错。
+- 队列不存在时返回 0 并 warn，避免把「未声明的队列」误判成「空的队列」。
+- 只告警不自动重放：死信说明消息内容或消费逻辑有问题，自动重放会立即再失败并回到死信，形成循环。
+
+#### 关于锁（`support/RedisLock`）
+
+三个定时任务共用同一个实现：`SET key <uuid> NX EX ttl` 抢占，释放时用 `lua/unlock.lua` 比对 token 再删。
+
+- **TTL 是「进程崩溃后自动解锁」的兜底，不是任务执行上限**。Redis 的 key 过期不会中断正在执行的线程，
+  所以卡死的任务不会因为锁到期而停止——它只会在锁被别的实例抢走后变成「两个实例同时跑」。
+  超时保护必须由任务自己负责（SQL 执行时间上限、分批循环里检查耗时）。
+- **释放必须校验持有者**。若 A 跑太久导致锁过期、B 已拿到锁，A 结束时无条件 `DEL` 会删掉 B 的锁，
+  第三个实例随即可以进入。`unlock.lua` 在 `GET == token` 时才删除，正是为了堵这个口子。
+- **不需要看门狗**：任务正常耗时远小于 TTL（重建 <1 秒 vs 5 分钟），出现「正常但超时」的概率几乎为零；
+  真超时说明任务已异常，应当失败而不是续命。
+
+### 7.6 赛季归档（BoardArchiveService）
+
+| 项 | 说明 |
+|---|---|
+| 触发 | 每日 03:40（`0 40 3 * * ?`），扫「`status=1` 且 `end_date < 今天`」的赛季 |
+| 动作 | 归档前 100 名 → 写入 `sport_board` → 赛季置为已结束（2），同一事务 |
+| 锁 | `yuedong:lock:board:archive`，经 `RedisLock` 获取，TTL 10 分钟 |
+| 手动入口 | `SeasonService#closeSeason` 同样走归档；已结束的赛季重复关闭直接返回 |
+| 排序 | `ORDER BY SUM(points) DESC, user_id ASC`，同分按 userId 升序，结果可复现 |
+| 幂等 | 先 `DELETE WHERE season_id` 再批量插入，`uk_season_user` 再兜一层 |
+
+**为什么只存前 100**：全量排名可由流水随时重算（`SUM(points) GROUP BY user_id`），归档的价值是「查得快 + 不怕 Redis 丢」，
+而用户真正会看的只有头部这一段；全量写库的成本是「每赛季用户数 × 行数」，随规模线性增长。
+
+**为什么按流水聚合而不是导出 ZSet**：ZSet 可能已丢失或与账本不一致；以流水为准，归档结果天然与账本对得上。
+同分排序也不能沿用 ZSet 的 member 字典序（"100" 会排在 "99" 前），必须显式指定 `user_id ASC`。
+
+**为什么用 TransactionTemplate**：该方法会被同类内部的定时任务调用，自调用不经过 Spring 代理，
+`@Transactional` 不生效，用编程式事务才能保证「写归档 + 改状态」同时成立。
+
+**取舍**：归档后查不到第 100 名以后的历史名次，需要时按流水重算；月末结束的赛季在次月 1 号凌晨归档，
+若某天执行失败，次日仍会重新扫到，等价于自动重试。
 
 ## 8. SeasonService
 
@@ -302,9 +349,12 @@ rebuildCurrentSeason()
 ## 12. 一致性与限制
 
 1. Redis 计数与 DB 流水不在同一事务：DB 失败会少发，不会多发。
-2. 榜单以 Redis ZSet 为实时源，可能丢数据；每日 03:00 重建，重建切换窗口有增量丢失风险。
-3. 签到以 Redis 为事实源，DB 仅审计；Redis 数据丢失会导致签到状态丢失（无回填逻辑）。
-4. `sport_board` 快照表当前未参与主链路读写。
-5. **删记录后日计数不回退**：`handleInvalidated` 只写负数调整流水、不减少当日计数 key，
+2. 榜单以 Redis ZSet 为实时源，可能丢数据；每日 03:00 以流水重建，重建切换窗口仍有增量丢失风险（赛季最后一次重建丢的增量永久缺失），赛季结束时另有 `sport_board` 归档兜底。
+3. 签到以 Redis 位图为事实源，DB 为审计：整月缺失由查询时按需回填，个别日期缺失由每日 03:20 对账补位；签到表只保留当月，更早月份无法回填。
+4. `sport_board` 只归档每个赛季的前 100 名；第 100 名以后的历史名次需按流水重算。
+5. **幂等键只保证「不重复」，不保证「第一次算对了」**：同一 `biz_key` 重投且分数不同时，
+   代码只打 WARN（关键字「幂等命中但分数不一致」）留痕，不修正历史流水——流水不可改写，
+   需要补偿时应另发一条 `adjust:` 前缀的调整流水。注意误报来源：当初若被日上限裁剪，入账分本就小于本次算出分。
+6. **删记录后日计数不回退**：`handleInvalidated` 只写负数调整流水、不减少当日计数 key，
    同一天删除记录后再运动，额度仍按「已用」计算，可能少发。
 6. **日上限只针对运动积分**：签到不计入 100 分上限，`totalPoints` 是运动 + 签到 + 调整的合计。

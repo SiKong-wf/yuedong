@@ -19,6 +19,7 @@ import com.yuedong.points.domain.entity.Season;
 import com.yuedong.points.domain.vo.PointsRecordVO;
 import com.yuedong.points.domain.vo.PointsTodayVO;
 import com.yuedong.points.domain.vo.PointsTypeStatVO;
+import com.yuedong.points.domain.vo.PointsTypeSumVO;
 import com.yuedong.points.domain.vo.SportRecordPointsVO;
 import com.yuedong.points.mapper.PointsRecordMapper;
 import lombok.RequiredArgsConstructor;
@@ -90,14 +91,27 @@ public class PointsService extends ServiceImpl<PointsRecordMapper, PointsRecord>
             return;
         }
         String bizKey = "sport:" + event.getRecordId();
-        // 幂等预检：消息可能重复投递，已存在同一业务键的流水则直接忽略。
-        if (lambdaQuery().eq(PointsRecord::getUserId, event.getUserId())
-                .eq(PointsRecord::getBizKey, bizKey).count() > 0) {
-            return;
-        }
         int duration = event.getDurationSec() == null ? 0 : event.getDurationSec();
         // 每满 10 分钟计 1 次，不足部分舍去
         int rawPoints = (duration / SECONDS_PER_UNIT) * pointsPer10Min;
+
+        // 幂等预检：消息可能重复投递，已存在同一业务键的流水则直接忽略。
+        // 这里查整行而不是 count：重复投递时顺便比对分数，发现「当初入账」与「按当前规则算出」不一致就留痕。
+        // 只告警不修正——流水不可改写，需要补偿时应另发一条调整流水（biz_key 用 adjust: 前缀）。
+        PointsRecord existing = lambdaQuery()
+                .eq(PointsRecord::getUserId, event.getUserId())
+                .eq(PointsRecord::getBizKey, bizKey)
+                .one();
+        if (existing != null) {
+            if (!Integer.valueOf(rawPoints).equals(existing.getPoints())) {
+                // 注意误报来源：当初若被日上限裁剪，入账分 < 本次算出分，属正常情况。
+                // 反之（入账分 > 本次算出分）只能是规则下调或参数变更，值得人工看一眼。
+                log.warn("幂等命中但分数不一致：userId={}, bizKey={}, 已入账={} 分, 当前规则算出={} 分"
+                                + "（前者小于后者可能是当初被日上限裁剪，属正常）",
+                        event.getUserId(), bizKey, existing.getPoints(), rawPoints);
+            }
+            return;
+        }
         if (rawPoints <= 0) {
             return;
         }
@@ -198,13 +212,10 @@ public class PointsService extends ServiceImpl<PointsRecordMapper, PointsRecord>
      */
     public PointsTodayVO queryToday(Long userId) {
         LocalDate today = LocalDate.now();
-        List<PointsRecord> records = lambdaQuery()
-                .eq(PointsRecord::getUserId, userId)
-                .eq(PointsRecord::getBizDate, today)
-                .list();
-        Map<Integer, Integer> sum = records.stream()
-                .collect(Collectors.groupingBy(PointsRecord::getPointsType,
-                        Collectors.summingInt(p -> p.getPoints() == null ? 0 : p.getPoints())));
+        // 聚合下推到 SQL：每种类型只返回一行（最多 3 行），不再把当天流水整行读进 JVM。
+        Map<Integer, Integer> sum = baseMapper.sumPointsByType(userId, today).stream()
+                .filter(item -> item.getPointsType() != null && item.getTotal() != null)
+                .collect(Collectors.toMap(PointsTypeSumVO::getPointsType, PointsTypeSumVO::getTotal));
         List<PointsTypeStatVO> items = List.of(
                 new PointsTypeStatVO(1, "运动积分", sum.getOrDefault(1, 0), sportDailyCap),
                 new PointsTypeStatVO(2, "签到", sum.getOrDefault(2, 0), 0),

@@ -366,7 +366,7 @@ erDiagram
 |---|---|---|---|
 | `PRIMARY` | 主键 | `id` | 流水详情、分页游标 |
 | `uk_user_biz` | 唯一 | `user_id`, `biz_key` | 业务幂等：一次运动/一天签到/一次调整只入账一次 |
-| `idx_user_date` | 普通 | `user_id`, `biz_date` | 今日积分汇总、按日分页 |
+| `idx_user_date_type_points` | 普通（覆盖） | `user_id`, `biz_date`, `points_type`, `points` | 今日积分按类型聚合、日上限回填：过滤+分组+求和全在索引内 |
 | `idx_user_sport_date` | 普通 | `user_id`, `user_sport_id`, `biz_date` | 按运动维度统计与日上限回填 |
 | `idx_season_type` | 普通 | `season_id`, `points_type` | 赛季汇总 |
 | `idx_season_user_points` | 普通（覆盖） | `season_id`, `user_id`, `points` | 榜单重建：分组列与聚合列都在索引内，免回表 |
@@ -382,8 +382,8 @@ erDiagram
 
 **典型查询与索引匹配**
 
-- 今日积分：`WHERE user_id = ? AND biz_date = ?` → `idx_user_date`。
-- 日上限回填：`WHERE user_id = ? AND biz_date = ? AND points_type = 1 AND points > 0` → `idx_user_date`。
+- 今日积分：`WHERE user_id = ? AND biz_date = ? GROUP BY points_type` → `idx_user_date_type_points` 覆盖扫描（`Extra: Using index`）。
+- 日上限回填：`WHERE user_id = ? AND biz_date = ? AND points_type = 1` → `idx_user_date_type_points` 前三列。
 - 单次运动得分：`WHERE user_id = ? AND points_type = 1 AND sport_record_id IN (...)` → `idx_sport_record`。
 - 赛季榜单重建：`WHERE season_id = ? GROUP BY user_id` → `idx_season_user_points` 覆盖扫描（无回表、无临时表）。
 - 按运动汇总：`WHERE user_id = ? AND user_sport_id = ? AND biz_date BETWEEN ? AND ?` → `idx_user_sport_date`。
@@ -419,8 +419,8 @@ erDiagram
 
 **典型查询与索引匹配**
 
-- 最近一次签到：`WHERE user_id = ? ORDER BY sign_date DESC LIMIT 1` → `idx_user_date` 反向扫描。
-- 当月记录：`WHERE user_id = ? AND sign_date BETWEEN ? AND ?` → `idx_user_date` 范围。
+- 按用户取某月记录（回填/对账）：`WHERE user_id = ? AND sign_date BETWEEN ? AND ?` → `uk_user_date` 范围扫描。
+- 按月清理：`WHERE sign_date < 本月1号` → `idx_sign_date` 单列范围（组合索引以 user_id 开头，服务不了）。
 
 #### 5.3.3 sport_season · 运动赛季
 
@@ -465,7 +465,7 @@ erDiagram
 | 表名 | `sport_board` |
 | 中文名 | 赛季总榜归档（实时榜在 Redis ZSet） |
 | 归属服务 | yuedong-points |
-| 用途 | 赛季结束/定时把 Redis ZSet 结果固化，供历史榜单查询 |
+| 用途 | 赛季结束后按流水聚合，固化**前 100 名**供历史榜单查询（实时榜仍在 Redis ZSet） |
 
 | 字段 | 类型 | NULL | 默认值 | 键 | 说明 |
 |---|---|---|---|---|---|
@@ -487,9 +487,10 @@ erDiagram
 **业务约束与枚举**
 
 - 只保存归档快照；实时排名仍以 `yuedong:board:total:{seasonId}` 为准。
-- 净积分为 0 的用户在 Redis 重建时不入榜，归档时同样可不落行。
+- 净积分为 0 的用户在 Redis 重建时不入榜，归档时同样不落行。
+- **只存前 100 名**：全量排名可由流水重算，归档只覆盖用户真正会看的头部；`rank_no` 从 1 开始，按「积分倒序、同分按 user_id 升序」。
+- 写入方式：先 `DELETE WHERE season_id` 再批量插入，重复归档不叠加。
 - 表上不设 `create_time` / `update_time`：归档语义是「写一次、永不修改」，`update_time` 永远等于 `create_time`。
-  该表目前未被任何代码读写（归档逻辑尚未落地）。
 
 **典型查询与索引匹配**
 
@@ -1818,7 +1819,7 @@ WHERE table_schema = 'public';
 | 10 | `sport_order.status` 3（已完成）、4（已退款）在 DDL 中定义，当前实现只写 0/1/2 | 查询/报表需容忍不存在的状态 | 接入真实支付/退款后再实现流转 |
 | 11 | `coupon.status` 1（待发放）、2（未开始）、4（已结束）在 DDL 中定义，当前实现只用 3（发放中）/5（暂停） | 后台状态筛选需按实际使用范围提示 | 保持现有两态；如需完整生命周期再补定时任务 |
 | 12 | PostgreSQL 表的默认值大多在 SQLAlchemy 应用层，迁移未设置 `server_default`；仅 `agent_outbox.status/attempts` 有数据库默认值 | 绕过 ORM 的直接 SQL 插入必须显式赋值 | 运维脚本插入时补齐 `created_at`、`status`、`attempts` 等字段 |
-| 13 | `sport_sign_record` 同时有 `uk_user_date` 与 `idx_user_date`，字段完全相同 | 多一个冗余索引，写入有额外开销 | 可评估删除 `idx_user_date`，保留唯一键即可覆盖查询 |
+| 13 | `sport_sign_record` 已删除与 `uk_user_date` 重复的 `idx_user_date`，并新增 `idx_sign_date(sign_date)` | 按月清理按单列范围删除，缺该索引会退化为全表扫描 | 已通过 `patch-simplify-sign-record.sql` 处理 |
 | 14 | `sport_order.coupon_ids` 用逗号分隔字符串保存用户券 id，当前一次最多一张 | 多券场景无法做外键/索引关联，统计困难 | 多券上线前改为 `sport_order_coupon` 关联表 |
 | 15 | `user_coupon.request_id`、`sport_order.request_id`、`agent_message.client_message_id` 可为 NULL，唯一索引允许多个 NULL | 历史数据/手工数据可重复 NULL，不会报错 | 新写入路径应始终生成非空幂等号 |
 | 16 | `product_category.id` 无 `AUTO_INCREMENT`，由种子/手工指定；实体使用 `IdType.INPUT` | 新增分类必须显式给 id | 避免与已有种子 id 冲突 |
