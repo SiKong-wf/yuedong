@@ -36,7 +36,7 @@ public class ProductController {
     private final ProductService productService;
 
     /**
-     * 查询启用中的商品分类，按 sort 升序。
+     * 查询启用中的商品分类，按 sort 升序；分类列表缓存 30 分钟，Redis 异常时回源 MySQL。
      *
      * <p>HTTP：GET /products/categories，公开接口，无需登录。</p>
      *
@@ -66,7 +66,7 @@ public class ProductController {
      * 由全局异常处理器转换为统一错误响应。</p>
      *
      * @param id 商品 id
-     * @return 含轮播图与图文详情的商品详情
+     * @return 含封面与图文详情的商品详情
      */
     @GetMapping("/{id}")
     public R<ProductDetailVO> detail(@PathVariable("id") Long id) {

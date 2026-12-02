@@ -53,6 +53,11 @@ export const getProducts = (params) => request.get('/products/page', { params })
 export const getProduct = (id) => request.get(`/products/${id}`)
 export const getProductCategories = () => request.get('/products/categories')
 
+// 限时秒杀（用户端）：活动列表、提交抢购、轮询排队结果
+export const getSeckillList = () => request.get('/seckill/list')
+export const submitSeckillOrder = (seckillId, data) => request.post(`/seckill/${seckillId}/order`, data)
+export const getSeckillOrderResult = (orderId) => request.get(`/seckill/orders/${orderId}/result`)
+
 // 优惠券（用户端）：可领取列表、领取、我的优惠券分页
 export const getAvailableCoupons = () => request.get('/user-coupons/available')
 export const receiveCoupon = (couponId) => request.post(`/user-coupons/${couponId}/receive`)
@@ -70,6 +75,13 @@ export const getAdminProducts = (params) => request.get('/admin/products/page', 
 export const saveProduct = (data) => request.post('/admin/products', data)
 export const updateProduct = (id, data) => request.put(`/admin/products/${id}`, data)
 export const changeProductStatus = (id, status) => request.put(`/admin/products/${id}/status`, null, { params: { status } })
+
+// 管理端：秒杀活动维护与预热发布
+export const getAdminSeckillList = () => request.get('/admin/seckill/list')
+export const createSeckill = (data) => request.post('/admin/seckill', data)
+export const publishSeckill = (id) => request.put(`/admin/seckill/${id}/publish`)
+export const reheatSeckill = (id) => request.put(`/admin/seckill/${id}/reheat`)
+export const offlineSeckill = (id) => request.put(`/admin/seckill/${id}/offline`)
 
 // 管理端：优惠券创建、开始发放、暂停发放
 export const getAdminCoupons = () => request.get('/admin/coupons/list')

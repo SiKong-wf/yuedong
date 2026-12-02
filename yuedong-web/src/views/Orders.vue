@@ -20,7 +20,12 @@
 
     <div class="page-card">
       <el-table :data="orders" empty-text="还没有订单">
-        <el-table-column prop="orderNo" label="订单号" min-width="200" />
+        <el-table-column prop="orderNo" label="订单号" min-width="220">
+          <template #default="{ row }">
+            <span>{{ row.orderNo }}</span>
+            <el-tag v-if="row.seckillId" type="danger" size="small" style="margin-left: 6px">秒杀</el-tag>
+          </template>
+        </el-table-column>
         <el-table-column label="商品" min-width="220">
           <template #default="{ row }">
             <div v-for="item in row.items" :key="item.productId">

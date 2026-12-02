@@ -24,10 +24,12 @@ import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.jdbc.core.JdbcTemplate;
 
+import java.time.Duration;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
@@ -65,9 +67,12 @@ class PointsConcurrencyTest {
     private static final long DUP_USER = 9_000_002L;
     /** 签到用例的专用用户。 */
     private static final long SIGN_USER = 9_000_003L;
+    /** 宕机重投幂等用例的专用用户。 */
+    private static final long CRASH_USER = 9_000_004L;
     /** 远离真实业务的业务日期。 */
     private static final LocalDate CAP_DATE = LocalDate.of(2099, 1, 1);
     private static final LocalDate DUP_DATE = LocalDate.of(2099, 1, 2);
+    private static final LocalDate CRASH_DATE = LocalDate.of(2099, 1, 3);
     /** 日上限配置值，与 @SpringBootTest 的属性保持一致。 */
     private static final int DAILY_CAP = 10;
     /** 并发线程数。 */
@@ -87,19 +92,21 @@ class PointsConcurrencyTest {
     @BeforeEach
     @AfterEach
     void cleanTestData() {
-        jdbcTemplate.update("DELETE FROM sport_points_record WHERE user_id IN (?, ?, ?)",
-                CAP_USER, DUP_USER, SIGN_USER);
+        jdbcTemplate.update("DELETE FROM sport_points_record WHERE user_id IN (?, ?, ?, ?)",
+                CAP_USER, DUP_USER, SIGN_USER, CRASH_USER);
         jdbcTemplate.update("DELETE FROM sport_sign_record WHERE user_id = ?", SIGN_USER);
 
         redisTemplate.delete(List.of(
                 RedisKeys.DAILY_TOTAL + CAP_DATE + ":" + CAP_USER,
                 RedisKeys.DAILY_TOTAL + DUP_DATE + ":" + DUP_USER,
+                RedisKeys.DAILY_TOTAL + CRASH_DATE + ":" + CRASH_USER,
                 RedisKeys.SIGN + SIGN_USER + ":"
                         + LocalDate.now().format(DateTimeFormatter.ofPattern("yyyyMM"))));
 
         for (Season season : seasonService.list()) {
             redisTemplate.opsForZSet().remove(RedisKeys.BOARD_TOTAL + season.getId(),
-                    String.valueOf(CAP_USER), String.valueOf(DUP_USER), String.valueOf(SIGN_USER));
+                    String.valueOf(CAP_USER), String.valueOf(DUP_USER),
+                    String.valueOf(SIGN_USER), String.valueOf(CRASH_USER));
         }
     }
 
@@ -116,12 +123,45 @@ class PointsConcurrencyTest {
         Integer rows = jdbcTemplate.queryForObject(
                 "SELECT COUNT(*) FROM sport_points_record WHERE user_id = ? AND biz_date = ?",
                 Integer.class, CAP_USER, CAP_DATE);
-        String counter = redisTemplate.opsForValue()
-                .get(RedisKeys.DAILY_TOTAL + CAP_DATE + ":" + CAP_USER);
+        int redisSum = redisTemplate.opsForHash()
+                .values(RedisKeys.DAILY_TOTAL + CAP_DATE + ":" + CAP_USER)
+                .stream()
+                .mapToInt(v -> Integer.parseInt(String.valueOf(v)))
+                .sum();
 
         assertEquals(DAILY_CAP, sum, "实发总分必须恰好等于日上限，不能被并发突破");
         assertEquals(DAILY_CAP, rows, "只有被额度接受的记录才会写流水");
-        assertEquals(String.valueOf(DAILY_CAP), counter, "Redis 计数必须与流水一致");
+        assertEquals(DAILY_CAP, redisSum, "Redis Hash 汇总计数必须与流水一致");
+    }
+
+    @Test
+    @DisplayName("Redis 占完额度后宕机未落库，MQ 重投同一 recordId 仍可足额补发")
+    void recordIdIdempotentWhenCrashBeforeDbCommit() {
+        long firstRecordId = 9_400_000_000_000_000L;
+        long crashRecordId = 9_400_000_000_000_001L;
+
+        // 1. 先正常入账 8 分
+        pointsService.handleCreated(createdEvent(CRASH_USER, CRASH_DATE, 4800, firstRecordId));
+
+        // 2. 模拟第 2 条记录已在 Redis Hash 占位 2 分（总额达到上限 10），但未及写 MySQL 即宕机
+        String key = RedisKeys.DAILY_TOTAL + CRASH_DATE + ":" + CRASH_USER;
+        redisTemplate.opsForHash().put(key, String.valueOf(crashRecordId), "2");
+        redisTemplate.expire(key, Duration.ofDays(2));
+
+        // 3. MQ 重投第 2 条记录：应直接复用原占位 2 分并落库，不因上限已满被吞掉
+        pointsService.handleCreated(createdEvent(CRASH_USER, CRASH_DATE, 1200, crashRecordId));
+
+        Integer sum = jdbcTemplate.queryForObject(
+                "SELECT COALESCE(SUM(points), 0) FROM sport_points_record "
+                        + "WHERE user_id = ? AND biz_date = ? AND points_type = 1",
+                Integer.class, CRASH_USER, CRASH_DATE);
+        assertEquals(DAILY_CAP, sum, "同一 recordId 重投不得重复占用额度或少发积分");
+
+        Map<Object, Object> entries = redisTemplate.opsForHash().entries(key);
+        int redisSum = entries.values().stream()
+                .mapToInt(v -> Integer.parseInt(String.valueOf(v)))
+                .sum();
+        assertEquals(DAILY_CAP, redisSum, "Redis Hash 总额应保持 10 分");
     }
 
     @Test

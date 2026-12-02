@@ -1,0 +1,473 @@
+/*
+ * 职责：秒杀商品域核心业务服务，涵盖后台创建/发布预热/校准预热/下线、零DB前台列表、防穿透校验、Lua 预扣抢购、MQ 投递与下单结果轮询。
+ * 所属层：service（含过期活动自动下线定时任务）
+ * 被谁调用：SeckillController、AdminSeckillController、Spring 调度线程
+ * 依赖：SeckillProductMapper、ProductMapper、SportOrderMapper、SportOrderItemMapper、SeckillCacheService、RabbitTemplate
+ */
+package com.yuedong.product.service;
+
+import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
+import com.baomidou.mybatisplus.core.toolkit.IdWorker;
+import com.yuedong.common.context.UserContext;
+import com.yuedong.common.exception.BizException;
+import com.yuedong.common.exception.ErrorCode;
+import com.yuedong.product.config.RabbitConfig;
+import com.yuedong.product.domain.dto.SeckillFormDTO;
+import com.yuedong.product.domain.dto.SeckillOrderDTO;
+import com.yuedong.product.domain.dto.SeckillOrderMessage;
+import com.yuedong.product.domain.entity.Product;
+import com.yuedong.product.domain.entity.SeckillProduct;
+import com.yuedong.product.domain.entity.SportOrder;
+import com.yuedong.product.domain.entity.SportOrderItem;
+import com.yuedong.product.domain.vo.OrderItemVO;
+import com.yuedong.product.domain.vo.OrderVO;
+import com.yuedong.product.domain.vo.SeckillOrderResultVO;
+import com.yuedong.product.domain.vo.SeckillOrderSubmitVO;
+import com.yuedong.product.domain.vo.SeckillProductVO;
+import com.yuedong.product.mapper.ProductMapper;
+import com.yuedong.product.mapper.SeckillProductMapper;
+import com.yuedong.product.mapper.SportOrderItemMapper;
+import com.yuedong.product.mapper.SportOrderMapper;
+import com.yuedong.product.mq.SeckillMqCallbackRegistrar;
+import com.yuedong.product.service.SeckillCacheService.SeckillInfoCache;
+import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.amqp.rabbit.connection.CorrelationData;
+import org.springframework.amqp.rabbit.core.RabbitTemplate;
+import org.springframework.scheduling.annotation.Scheduled;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+import org.springframework.util.StringUtils;
+
+import java.time.Duration;
+import java.time.LocalDateTime;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+import java.util.stream.Collectors;
+
+/**
+ * 秒杀商品服务。
+ */
+@Slf4j
+@Service
+@RequiredArgsConstructor
+public class SeckillService {
+
+    private final SeckillProductMapper seckillProductMapper;
+    private final ProductMapper productMapper;
+    private final SportOrderMapper orderMapper;
+    private final SportOrderItemMapper orderItemMapper;
+    private final SeckillCacheService seckillCacheService;
+    private final RabbitTemplate rabbitTemplate;
+
+    /**
+     * 管理端查询全部秒杀活动（按创建时间倒序）。
+     */
+    public List<SeckillProductVO> listAdmin() {
+        List<SeckillProduct> list = seckillProductMapper.selectList(
+                new LambdaQueryWrapper<SeckillProduct>().orderByDesc(SeckillProduct::getCreateTime));
+        return toVOList(list, false);
+    }
+
+    /**
+     * 前台查询进行中的秒杀活动：优先全量走 Redis（active:ids + info + stock + bought），零 DB 读压力，过滤已过期活动。
+     */
+    public List<SeckillProductVO> listActive() {
+        List<Long> activeIds = seckillCacheService.readActiveIds();
+        if (activeIds == null) {
+            return listActiveFromDb(false);
+        }
+        if (activeIds.isEmpty()) {
+            if (seckillCacheService.isActiveEmptyCached()) {
+                return List.of();
+            }
+            return listActiveFromDb(true);
+        }
+
+        Map<Long, SeckillInfoCache> infoMap = seckillCacheService.readInfosBatch(activeIds);
+        List<SeckillInfoCache> validInfos = new ArrayList<>(activeIds.size());
+        LocalDateTime now = LocalDateTime.now();
+        for (Long id : activeIds) {
+            SeckillInfoCache info = infoMap.get(id);
+            if (info == null) {
+                info = loadInfo(id);
+            }
+            if (info == null || info.getStatus() == null || info.getStatus() != 1
+                    || (info.getEndTime() != null && info.getEndTime().isBefore(now))) {
+                seckillCacheService.removeFromActiveIds(id);
+                continue;
+            }
+            validInfos.add(info);
+        }
+        if (validInfos.isEmpty()) {
+            return List.of();
+        }
+        validInfos.sort(Comparator.comparing(SeckillInfoCache::getStartTime, Comparator.nullsLast(Comparator.naturalOrder())));
+        List<Long> validIds = validInfos.stream().map(SeckillInfoCache::getId).toList();
+        Map<Long, Integer> stockMap = seckillCacheService.readStocksBatch(validIds);
+        Long userId = UserContext.getUserId();
+
+        return validInfos.stream().map(info -> {
+            Integer liveStock = stockMap.get(info.getId());
+            int available = liveStock == null ? 0 : Math.max(liveStock, 0);
+            int bought = userId == null ? 0 : seckillCacheService.readUserBought(info.getId(), userId);
+            return toVO(info, available, bought);
+        }).toList();
+    }
+
+    /**
+     * 后台创建秒杀活动（初始为 0 未上线，需点击发布预热）。
+     */
+    @Transactional
+    public Long create(SeckillFormDTO dto) {
+        if (!dto.getEndTime().isAfter(dto.getStartTime())) {
+            throw new BizException(ErrorCode.BAD_REQUEST, "活动结束时间必须晚于开始时间");
+        }
+        Product product = productMapper.selectById(dto.getProductId());
+        if (product == null) {
+            throw new BizException(ErrorCode.PRODUCT_NOT_FOUND, "关联商品不存在");
+        }
+        SeckillProduct entity = new SeckillProduct();
+        entity.setProductId(dto.getProductId());
+        entity.setSeckillPrice(dto.getSeckillPrice());
+        entity.setTotalStock(dto.getTotalStock());
+        entity.setAvailableStock(dto.getTotalStock());
+        entity.setPerUserLimit(dto.getPerUserLimit());
+        entity.setStartTime(dto.getStartTime());
+        entity.setEndTime(dto.getEndTime());
+        entity.setStatus(0);
+        seckillProductMapper.insert(entity);
+        return entity.getId();
+    }
+
+    /**
+     * 发布秒杀活动并预热库存到 Redis。
+     */
+    @Transactional
+    public void publish(Long seckillId) {
+        SeckillProduct activity = seckillProductMapper.selectById(seckillId);
+        if (activity == null) {
+            throw new BizException(ErrorCode.PRODUCT_NOT_FOUND, "秒杀活动不存在");
+        }
+        Product product = requireOnSaleProduct(activity.getProductId());
+        if (activity.getEndTime().isBefore(LocalDateTime.now())) {
+            throw new BizException(ErrorCode.CONFLICT, "活动结束时间已过，无法发布");
+        }
+        seckillProductMapper.update(null, new LambdaUpdateWrapper<SeckillProduct>()
+                .set(SeckillProduct::getStatus, 1)
+                .eq(SeckillProduct::getId, seckillId));
+
+        SeckillInfoCache info = toInfoCache(activity, product, 1);
+        seckillCacheService.preheat(info, activity.getAvailableStock(), ttlToBuffer(activity.getEndTime()));
+    }
+
+    /**
+     * 校准预热：以数据库真实余量与有效订单限购统计为准，重建 Redis 活动元信息、库存与已购记录。
+     */
+    public void reheat(Long seckillId) {
+        SeckillProduct activity = seckillProductMapper.selectById(seckillId);
+        if (activity == null) {
+            throw new BizException(ErrorCode.PRODUCT_NOT_FOUND, "秒杀活动不存在");
+        }
+        if (activity.getStatus() == null || activity.getStatus() != 1) {
+            throw new BizException(ErrorCode.CONFLICT, "仅进行中的活动支持校准预热");
+        }
+        if (activity.getEndTime().isBefore(LocalDateTime.now())) {
+            throw new BizException(ErrorCode.CONFLICT, "活动已过期，无法校准预热");
+        }
+        Product product = requireOnSaleProduct(activity.getProductId());
+        List<SportOrderMapper.UserBought> rows = orderMapper.listUserBoughtInSeckill(seckillId);
+        Map<Long, Integer> boughtMap = new HashMap<>();
+        if (rows != null) {
+            for (SportOrderMapper.UserBought row : rows) {
+                if (row.getUserId() != null && row.getQuantity() != null && row.getQuantity() > 0) {
+                    boughtMap.put(row.getUserId(), row.getQuantity());
+                }
+            }
+        }
+        SeckillInfoCache info = toInfoCache(activity, product, 1);
+        seckillCacheService.reheat(info, activity.getAvailableStock(), boughtMap, ttlToBuffer(activity.getEndTime()));
+    }
+
+    /**
+     * 下线秒杀活动并清理 Redis 缓存。
+     */
+    @Transactional
+    public void offline(Long seckillId) {
+        SeckillProduct activity = seckillProductMapper.selectById(seckillId);
+        if (activity == null) {
+            throw new BizException(ErrorCode.PRODUCT_NOT_FOUND, "秒杀活动不存在");
+        }
+        seckillProductMapper.update(null, new LambdaUpdateWrapper<SeckillProduct>()
+                .set(SeckillProduct::getStatus, 2)
+                .eq(SeckillProduct::getId, seckillId));
+        seckillCacheService.evictActivity(seckillId);
+    }
+
+    /**
+     * 定时自动下线已过结束时间的秒杀活动并清理 Redis 缓存，避免长期占用前台版面。
+     */
+    @Scheduled(fixedDelay = 60_000)
+    public void closeExpiredActivities() {
+        List<SeckillProduct> expired = seckillProductMapper.selectList(
+                new LambdaQueryWrapper<SeckillProduct>()
+                        .eq(SeckillProduct::getStatus, 1)
+                        .lt(SeckillProduct::getEndTime, LocalDateTime.now()));
+        if (expired == null || expired.isEmpty()) {
+            return;
+        }
+        for (SeckillProduct activity : expired) {
+            try {
+                int updated = seckillProductMapper.update(null, new LambdaUpdateWrapper<SeckillProduct>()
+                        .set(SeckillProduct::getStatus, 2)
+                        .eq(SeckillProduct::getId, activity.getId())
+                        .eq(SeckillProduct::getStatus, 1));
+                if (updated > 0) {
+                    seckillCacheService.evictActivity(activity.getId());
+                }
+            } catch (Exception e) {
+                log.error("自动下线过期秒杀活动失败，seckillId={}", activity.getId(), e);
+            }
+        }
+    }
+
+    /**
+     * 秒杀抢购入口：活动校验 → 本地售罄挡板 → Lua 原子限购+预扣 → 带确认投递 RabbitMQ。
+     */
+    public SeckillOrderSubmitVO submitOrder(Long seckillId, SeckillOrderDTO dto) {
+        Long userId = requireUser();
+        int quantity = dto == null || dto.getQuantity() == null ? 1 : dto.getQuantity();
+        if (quantity < 1) {
+            throw new BizException(ErrorCode.BAD_REQUEST, "购买数量至少为1");
+        }
+        SeckillInfoCache info = loadInfo(seckillId);
+        if (info == null || info.getStatus() == null || info.getStatus() != 1) {
+            throw new BizException(ErrorCode.PRODUCT_NOT_FOUND, "秒杀活动不存在或未开启");
+        }
+        LocalDateTime now = LocalDateTime.now();
+        if (now.isBefore(info.getStartTime())) {
+            throw new BizException(ErrorCode.CONFLICT, "秒杀活动尚未开始");
+        }
+        if (now.isAfter(info.getEndTime())) {
+            throw new BizException(ErrorCode.CONFLICT, "秒杀活动已结束");
+        }
+        if (seckillCacheService.isLocalSoldOut(seckillId)) {
+            throw new BizException(ErrorCode.CONFLICT, "商品已抢光");
+        }
+
+        int limit = info.getPerUserLimit() == null ? 1 : info.getPerUserLimit();
+        long code;
+        try {
+            code = seckillCacheService.deduct(seckillId, userId, quantity, limit);
+        } catch (Exception e) {
+            log.warn("秒杀扣减 Redis 异常，seckillId={}, userId={}", seckillId, userId, e);
+            throw new BizException(ErrorCode.SERVER_BUSY, "活动太火爆，请稍后再试");
+        }
+
+        if (code == -1L) {
+            throw new BizException(ErrorCode.CONFLICT, "商品已抢光");
+        }
+        if (code == -2L) {
+            throw new BizException(ErrorCode.CONFLICT, "超出每人限购数量（限购 " + limit + " 件）");
+        }
+        if (code != 1L) {
+            throw new BizException(ErrorCode.BAD_REQUEST, "抢购参数异常");
+        }
+
+        long orderId = IdWorker.getId();
+        String requestId = (dto != null && StringUtils.hasText(dto.getRequestId()))
+                ? dto.getRequestId()
+                : "seckill:" + orderId + ":" + UUID.randomUUID().toString().substring(0, 8);
+        SeckillOrderMessage message = SeckillOrderMessage.builder()
+                .orderId(orderId)
+                .seckillId(seckillId)
+                .productId(info.getProductId())
+                .productName(info.getProductName())
+                .productCover(info.getCoverUrl())
+                .userId(userId)
+                .quantity(quantity)
+                .seckillPrice(info.getSeckillPrice())
+                .perUserLimit(limit)
+                .requestId(requestId)
+                .build();
+
+        seckillCacheService.recordMqPending(orderId, seckillId, userId, quantity);
+        CorrelationData correlationData = new CorrelationData(SeckillMqCallbackRegistrar.ORDER_CORRELATION_PREFIX + orderId);
+        try {
+            rabbitTemplate.convertAndSend(
+                    RabbitConfig.SECKILL_EXCHANGE, RabbitConfig.SECKILL_ORDER_KEY, message, correlationData);
+        } catch (Exception e) {
+            seckillCacheService.consumeMqPending(orderId);
+            seckillCacheService.rollback(seckillId, userId, quantity);
+            seckillCacheService.markOrderFailed(orderId, "系统繁忙，请重新抢购");
+            log.error("秒杀订单发送 MQ 失败，已回滚 Redis 预扣，seckillId={}, userId={}", seckillId, userId, e);
+            throw new BizException(ErrorCode.SERVER_BUSY, "系统繁忙，请重新抢购");
+        }
+        return new SeckillOrderSubmitVO(orderId, "QUEUING");
+    }
+
+    /**
+     * 轮询查询秒杀排队结果：订单已落库返回 CREATED，死信或投递失败返回 FAILED + 原因，其余返回 QUEUING。
+     */
+    public SeckillOrderResultVO queryOrderResult(Long orderId) {
+        Long userId = requireUser();
+        SportOrder order = orderMapper.selectById(orderId);
+        if (order != null && userId.equals(order.getUserId())) {
+            List<SportOrderItem> items = orderItemMapper.selectList(
+                    new LambdaQueryWrapper<SportOrderItem>().eq(SportOrderItem::getOrderId, orderId));
+            return new SeckillOrderResultVO("CREATED", toOrderVO(order, items));
+        }
+        String failReason = seckillCacheService.readOrderFailReason(orderId);
+        if (StringUtils.hasText(failReason)) {
+            return SeckillOrderResultVO.failed(failReason);
+        }
+        return new SeckillOrderResultVO("QUEUING", null);
+    }
+
+    private SeckillInfoCache loadInfo(Long seckillId) {
+        SeckillInfoCache cached = seckillCacheService.readInfo(seckillId);
+        if (cached != null) {
+            return cached;
+        }
+        if (seckillCacheService.isNullInfoCached(seckillId)) {
+            return null;
+        }
+        SeckillProduct activity = seckillProductMapper.selectById(seckillId);
+        if (activity == null) {
+            seckillCacheService.cacheNullInfo(seckillId);
+            return null;
+        }
+        Product product = productMapper.selectById(activity.getProductId());
+        SeckillInfoCache info = toInfoCache(activity, product, activity.getStatus());
+        if (activity.getStatus() != null && activity.getStatus() == 1
+                && activity.getEndTime() != null && activity.getEndTime().isAfter(LocalDateTime.now())) {
+            seckillCacheService.cacheInfo(info, ttlToBuffer(activity.getEndTime()));
+        }
+        return info;
+    }
+
+    private List<SeckillProductVO> listActiveFromDb(boolean syncCache) {
+        List<SeckillProduct> list = seckillProductMapper.selectList(
+                new LambdaQueryWrapper<SeckillProduct>()
+                        .eq(SeckillProduct::getStatus, 1)
+                        .gt(SeckillProduct::getEndTime, LocalDateTime.now())
+                        .orderByAsc(SeckillProduct::getStartTime));
+        List<SeckillProductVO> vos = toVOList(list, true);
+        if (syncCache) {
+            List<SeckillInfoCache> infos = vos.stream().map(v -> new SeckillInfoCache(
+                    v.getId(),
+                    v.getProductId(),
+                    v.getProductName(),
+                    v.getCoverUrl(),
+                    v.getOriginalPrice(),
+                    v.getSeckillPrice(),
+                    v.getTotalStock(),
+                    v.getPerUserLimit(),
+                    v.getStartTime(),
+                    v.getEndTime(),
+                    v.getStatus())).toList();
+            seckillCacheService.replaceActiveCache(infos);
+        }
+        return vos;
+    }
+
+    private Product requireOnSaleProduct(Long productId) {
+        Product product = productMapper.selectById(productId);
+        if (product == null || product.getStatus() == null || product.getStatus() != 1) {
+            throw new BizException(ErrorCode.CONFLICT, "关联商品不存在或未上架，无法开启秒杀");
+        }
+        return product;
+    }
+
+    private SeckillInfoCache toInfoCache(SeckillProduct activity, Product product, Integer status) {
+        return new SeckillInfoCache(
+                activity.getId(),
+                activity.getProductId(),
+                product == null ? "商品#" + activity.getProductId() : product.getName(),
+                product == null ? null : product.getCoverUrl(),
+                product == null ? activity.getSeckillPrice() : product.getPrice(),
+                activity.getSeckillPrice(),
+                activity.getTotalStock(),
+                activity.getPerUserLimit(),
+                activity.getStartTime(),
+                activity.getEndTime(),
+                status);
+    }
+
+    private Duration ttlToBuffer(LocalDateTime endTime) {
+        return Duration.between(LocalDateTime.now(), endTime).plusDays(1);
+    }
+
+    private List<SeckillProductVO> toVOList(List<SeckillProduct> activities, boolean readLiveCache) {
+        if (activities.isEmpty()) {
+            return List.of();
+        }
+        List<Long> productIds = activities.stream().map(SeckillProduct::getProductId).distinct().toList();
+        Map<Long, Product> productMap = productMapper.selectBatchIds(productIds).stream()
+                .collect(Collectors.toMap(Product::getId, p -> p, (a, b) -> a));
+        Long userId = readLiveCache ? UserContext.getUserId() : null;
+        return activities.stream().map(act -> {
+            Product product = productMap.get(act.getProductId());
+            Integer liveStock = readLiveCache ? seckillCacheService.readStock(act.getId()) : null;
+            int available = liveStock != null ? Math.max(liveStock, 0) : act.getAvailableStock();
+            int bought = userId == null ? 0 : seckillCacheService.readUserBought(act.getId(), userId);
+            return toVO(toInfoCache(act, product, act.getStatus()), available, bought);
+        }).toList();
+    }
+
+    private SeckillProductVO toVO(SeckillInfoCache info, int availableStock, int myBought) {
+        SeckillProductVO vo = new SeckillProductVO();
+        vo.setId(info.getId());
+        vo.setProductId(info.getProductId());
+        vo.setProductName(info.getProductName());
+        vo.setCoverUrl(info.getCoverUrl());
+        vo.setOriginalPrice(info.getOriginalPrice());
+        vo.setSeckillPrice(info.getSeckillPrice());
+        vo.setTotalStock(info.getTotalStock());
+        vo.setAvailableStock(availableStock);
+        vo.setPerUserLimit(info.getPerUserLimit());
+        vo.setStartTime(info.getStartTime());
+        vo.setEndTime(info.getEndTime());
+        vo.setStatus(info.getStatus());
+        vo.setMyBought(myBought);
+        return vo;
+    }
+
+    private OrderVO toOrderVO(SportOrder order, List<SportOrderItem> items) {
+        OrderVO vo = new OrderVO();
+        vo.setId(order.getId());
+        vo.setOrderNo(order.getOrderNo());
+        vo.setTotalAmount(order.getTotalAmount());
+        vo.setDiscountAmount(order.getDiscountAmount());
+        vo.setPayAmount(order.getPayAmount());
+        vo.setSeckillId(order.getSeckillId());
+        vo.setStatus(order.getStatus());
+        vo.setCreateTime(order.getCreateTime());
+        vo.setPayTime(order.getPayTime());
+        vo.setItems(items.stream().map(item -> {
+            OrderItemVO itemVO = new OrderItemVO();
+            itemVO.setProductId(item.getProductId());
+            itemVO.setProductName(item.getProductName());
+            itemVO.setProductCover(item.getProductCover());
+            itemVO.setPrice(item.getPrice());
+            itemVO.setQuantity(item.getQuantity());
+            itemVO.setDiscountAmount(item.getDiscountAmount());
+            itemVO.setRealAmount(item.getRealAmount());
+            return itemVO;
+        }).toList());
+        return vo;
+    }
+
+    private Long requireUser() {
+        Long userId = UserContext.getUserId();
+        if (userId == null) {
+            throw new BizException(ErrorCode.UNAUTHORIZED, "未登录");
+        }
+        return userId;
+    }
+}

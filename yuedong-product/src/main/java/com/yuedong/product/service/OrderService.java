@@ -2,7 +2,7 @@
  * 职责：订单域业务逻辑，负责下单（扣库存 + 核销优惠券）、模拟支付、取消与超时关单、订单查询。
  * 所属层：service（含定时任务）
  * 被谁调用：OrderController（用户操作）、Spring 调度线程（cancelTimeoutOrders 每 5 分钟执行）
- * 依赖：ProductMapper、CouponMapper、UserCouponMapper、SportOrderMapper、SportOrderItemMapper、CouponService
+ * 依赖：ProductMapper、CouponMapper、UserCouponMapper、SportOrderMapper、SportOrderItemMapper、CouponService、ProductListCacheService、ProductCacheService、CacheEvictionSupport
  */
 
 package com.yuedong.product.service;
@@ -26,6 +26,7 @@ import com.yuedong.product.domain.vo.OrderItemVO;
 import com.yuedong.product.domain.vo.OrderVO;
 import com.yuedong.product.mapper.CouponMapper;
 import com.yuedong.product.mapper.ProductMapper;
+import com.yuedong.product.mapper.SeckillProductMapper;
 import com.yuedong.product.mapper.SportOrderItemMapper;
 import com.yuedong.product.mapper.SportOrderMapper;
 import com.yuedong.product.mapper.UserCouponMapper;
@@ -57,11 +58,16 @@ import java.util.stream.Collectors;
 public class OrderService {
 
     private final ProductMapper productMapper;
+    private final SeckillProductMapper seckillProductMapper;
     private final CouponMapper couponMapper;
     private final UserCouponMapper userCouponMapper;
     private final SportOrderMapper orderMapper;
     private final SportOrderItemMapper orderItemMapper;
     private final CouponService couponService;
+    private final ProductListCacheService productListCacheService;
+    private final ProductCacheService productCacheService;
+    private final SeckillCacheService seckillCacheService;
+    private final CacheEvictionSupport cacheEvictionSupport;
 
     /**
      * 创建订单（下单主流程）。
@@ -159,6 +165,10 @@ public class OrderService {
                 couponMapper.incrUsedNum(usedCouponId, 1);
             }
         }
+        cacheEvictionSupport.afterCommit(() -> {
+            productCacheService.evictStock(product.getId());
+            productListCacheService.evictCategory(product.getCategoryId());
+        });
         return toVO(order, List.of(item));
     }
 
@@ -207,6 +217,21 @@ public class OrderService {
     }
 
     /**
+     * 秒杀订单 15 分钟延迟关单入口：仅在订单仍为待支付（0）时关单并立即回补 MySQL 与 Redis 秒杀池。
+     */
+    @Transactional
+    public void closeTimeoutSeckillOrder(Long orderId) {
+        if (orderId == null) {
+            return;
+        }
+        SportOrder order = orderMapper.selectById(orderId);
+        if (order == null || order.getStatus() == null || order.getStatus() != 0) {
+            return;
+        }
+        cancelInternal(order);
+    }
+
+    /**
      * 取消订单的内部实现，供用户取消与超时关单共用。
      *
      * <p>只有 status = 0 的订单才会继续执行；状态更新带 eq(status, 0) 条件，避免与并发支付互相覆盖。
@@ -220,15 +245,30 @@ public class OrderService {
             return;
         }
         LocalDateTime now = LocalDateTime.now();
-        // 状态 0 → 2，带原状态条件避免与支付流程并发覆盖
-        orderMapper.update(null, new LambdaUpdateWrapper<SportOrder>()
+        // 状态 0 → 2，严格校验影响行数为 1，防止手动取消与定时关单并发重复回补库存
+        int updated = orderMapper.update(null, new LambdaUpdateWrapper<SportOrder>()
                 .set(SportOrder::getStatus, 2)
                 .set(SportOrder::getCloseTime, now)
                 .eq(SportOrder::getId, order.getId())
                 .eq(SportOrder::getStatus, 0));
-        // 按订单明细逐行回补库存与销量
+        if (updated == 0) {
+            return;
+        }
+        // 按订单明细回补库存：秒杀单回补 seckill_product 与 Redis 秒杀池，普通单回补 product 并删缓存
         for (SportOrderItem item : itemsOf(order.getId())) {
-            productMapper.incrStock(item.getProductId(), item.getQuantity() == null ? 1 : item.getQuantity());
+            int qty = item.getQuantity() == null ? 1 : item.getQuantity();
+            if (order.getSeckillId() != null) {
+                seckillProductMapper.incrStock(order.getSeckillId(), qty);
+                cacheEvictionSupport.afterCommit(() ->
+                        seckillCacheService.rollback(order.getSeckillId(), order.getUserId(), qty));
+                continue;
+            }
+            productMapper.incrStock(item.getProductId(), qty);
+            cacheEvictionSupport.afterCommit(() -> productCacheService.evictStock(item.getProductId()));
+            Product product = productMapper.selectById(item.getProductId());
+            if (product != null) {
+                cacheEvictionSupport.afterCommit(() -> productListCacheService.evictCategory(product.getCategoryId()));
+            }
         }
         // 退还订单使用的用户券：状态 2 → 1、清空使用时间，并回退券模板的核销数量
         if (org.springframework.util.StringUtils.hasText(order.getCouponIds())) {
@@ -268,14 +308,23 @@ public class OrderService {
         if (order.getStatus() == null || order.getStatus() != 0) {
             throw new BizException(ErrorCode.CONFLICT, "订单状态不允许支付");
         }
-        SportOrder update = new SportOrder();
-        update.setId(orderId);
-        update.setStatus(1);
-        update.setPayTime(LocalDateTime.now());
-        update.setUpdateTime(LocalDateTime.now());
-        orderMapper.updateById(update);
+        LocalDateTime now = LocalDateTime.now();
+        // CAS 条件更新（仅 status=0 可转为 1），防止与延迟超时关单并发覆盖导致“已退库存却变成已支付”
+        int updated = orderMapper.update(null, new LambdaUpdateWrapper<SportOrder>()
+                .set(SportOrder::getStatus, 1)
+                .set(SportOrder::getPayTime, now)
+                .set(SportOrder::getUpdateTime, now)
+                .eq(SportOrder::getId, orderId)
+                .eq(SportOrder::getStatus, 0));
+        if (updated == 0) {
+            SportOrder latest = orderMapper.selectById(orderId);
+            if (latest != null && latest.getStatus() != null && latest.getStatus() == 1) {
+                return toVO(latest, itemsOf(latest.getId()));
+            }
+            throw new BizException(ErrorCode.CONFLICT, "订单已关闭或状态不允许支付");
+        }
         order.setStatus(1);
-        order.setPayTime(update.getPayTime());
+        order.setPayTime(now);
         return toVO(order, itemsOf(order.getId()));
     }
 
@@ -334,6 +383,7 @@ public class OrderService {
         vo.setTotalAmount(order.getTotalAmount());
         vo.setDiscountAmount(order.getDiscountAmount());
         vo.setPayAmount(order.getPayAmount());
+        vo.setSeckillId(order.getSeckillId());
         vo.setStatus(order.getStatus());
         vo.setCreateTime(order.getCreateTime());
         vo.setPayTime(order.getPayTime());

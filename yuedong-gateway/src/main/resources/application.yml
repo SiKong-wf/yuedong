@@ -49,11 +49,11 @@ spring:
             - Path=/api/points/**,/api/sign-records/**,/api/boards/**,/api/admin/points/**,/api/admin/seasons/**
           filters:
             - StripPrefix=1
-        # 商品、优惠券与订单
+        # 商品、优惠券、订单与秒杀
         - id: yuedong-product
           uri: lb://yuedong-product
           predicates:
-            - Path=/api/products/**,/api/user-coupons/**,/api/orders/**,/api/admin/products/**,/api/admin/coupons/**
+            - Path=/api/products/**,/api/user-coupons/**,/api/orders/**,/api/seckill/**,/api/admin/products/**,/api/admin/coupons/**,/api/admin/seckill/**
           filters:
             - StripPrefix=1
         # Python Agent 服务：直连本机 8090，不经过 Nacos，且不做 StripPrefix（Agent 自身以 /agent 为前缀）

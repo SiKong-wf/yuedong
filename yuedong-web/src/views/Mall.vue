@@ -34,6 +34,58 @@
       </div>
     </div>
 
+    <div v-if="seckillList.length" class="page-card seckill-section">
+      <div class="toolbar">
+        <div style="display: flex; align-items: center; gap: 10px">
+          <h3 style="margin: 0; color: #dc2626">限时秒杀专区</h3>
+          <el-tag type="danger" effect="dark" size="small">Redis 预扣 · MQ 异步削峰 · 不叠加优惠券</el-tag>
+        </div>
+        <el-button text type="danger" @click="loadSeckill">刷新余量</el-button>
+      </div>
+      <div class="seckill-grid">
+        <div v-for="s in seckillList" :key="s.id" class="seckill-card">
+          <div class="seckill-head">
+            <span class="seckill-name">{{ s.productName }}</span>
+            <el-tag :type="seckillStatusTag(s)" size="small">{{ seckillStatusLabel(s) }}</el-tag>
+          </div>
+          <div class="seckill-price-row">
+            <span class="seckill-price">¥{{ yuan(s.seckillPrice) }}</span>
+            <span class="seckill-orig">¥{{ yuan(s.originalPrice) }}</span>
+          </div>
+          <div class="seckill-meta">
+            <span>剩余 {{ s.availableStock }} / {{ s.totalStock }}</span>
+            <span>限购 {{ s.perUserLimit }} 件（已抢 {{ s.myBought || 0 }}）</span>
+          </div>
+          <el-progress
+            :percentage="stockPercent(s)"
+            :stroke-width="7"
+            status="exception"
+            :show-text="false"
+            style="margin: 6px 0 10px"
+          />
+          <div class="seckill-actions">
+            <el-input-number
+              v-if="s.perUserLimit > 1"
+              v-model="seckillQty[s.id]"
+              :min="1"
+              :max="Math.max(1, Math.min(s.availableStock || 1, s.perUserLimit - (s.myBought || 0)))"
+              size="small"
+              style="width: 96px"
+            />
+            <el-button
+              type="danger"
+              style="flex: 1"
+              :disabled="!canGrab(s)"
+              :loading="grabbingId === s.id"
+              @click="grabSeckill(s)"
+            >
+              {{ grabBtnText(s) }}
+            </el-button>
+          </div>
+        </div>
+      </div>
+    </div>
+
     <div class="product-grid" v-loading="loading">
       <div v-for="p in products" :key="p.id" class="product-card">
         <div class="product-cover">
@@ -44,7 +96,6 @@
         </div>
         <div class="product-body">
           <div class="product-name">{{ p.name }}</div>
-          <div class="product-sub">{{ p.subtitle }}</div>
           <div class="product-price">¥{{ yuan(p.price) }}</div>
           <div class="product-stock">库存 {{ p.stock }} · 已售 {{ p.sold }}</div>
           <el-button type="success" style="width: 100%" :disabled="p.stock <= 0" @click="openBuy(p)">
@@ -93,6 +144,39 @@
         <el-button type="success" :loading="submitting" @click="submitOrder">创建订单</el-button>
       </template>
     </el-dialog>
+
+    <el-dialog v-model="seckillDialog.visible" title="秒杀订单处理" width="440px" :close-on-click-modal="false" @close="stopPoll">
+      <div v-if="seckillDialog.state === 'QUEUING'" style="text-align: center; padding: 18px 0">
+        <div style="font-size: 16px; font-weight: 700; margin-bottom: 8px">已抢到名额，正在排队生成订单...</div>
+        <div style="color: #64748b; font-size: 13px">订单号 ID：{{ seckillDialog.orderId }}</div>
+      </div>
+      <div v-else-if="seckillDialog.state === 'CREATED'" style="padding: 8px 0">
+        <div style="font-size: 16px; font-weight: 700; color: #16a34a; margin-bottom: 10px">订单已生成，待支付</div>
+        <div style="color: #475569; margin-bottom: 6px">订单号：{{ seckillDialog.order?.orderNo }}</div>
+        <div style="color: #dc2626; font-size: 20px; font-weight: 800">
+          应付金额：¥{{ yuan(seckillDialog.order?.payAmount) }}
+        </div>
+      </div>
+      <div v-else-if="seckillDialog.state === 'FAILED'" style="text-align: center; padding: 14px 0">
+        <div style="font-size: 16px; font-weight: 700; color: #dc2626; margin-bottom: 8px">抢购未成功</div>
+        <div style="color: #64748b; font-size: 13px">{{ seckillDialog.failReason }}</div>
+      </div>
+      <div v-else style="text-align: center; padding: 14px 0; color: #64748b">
+        下单排队时间较长，请前往「我的订单」查看生成结果。
+      </div>
+      <template #footer>
+        <el-button @click="closeSeckillDialog">关闭</el-button>
+        <el-button v-if="seckillDialog.state === 'TIMEOUT'" type="primary" @click="goOrders">前往我的订单</el-button>
+        <el-button
+          v-if="seckillDialog.state === 'CREATED'"
+          type="success"
+          :loading="seckillDialog.paying"
+          @click="paySeckillOrder"
+        >
+          立即模拟支付
+        </el-button>
+      </template>
+    </el-dialog>
   </div>
 </template>
 
@@ -100,7 +184,8 @@
 // 商城页组件职责：展示可领取优惠券与商品列表，支持领券、选券下单与模拟支付。
 // 关键状态：categories/products（分类与商品分页）、coupons（可领取券）、myCoupons（下单可选券）、
 // categoryId/page（筛选与分页）、selected + buyForm（购买弹窗：数量、所选券、幂等 requestId）。
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
+import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import {
   createOrder,
@@ -108,12 +193,30 @@ import {
   getMyCoupons,
   getProductCategories,
   getProducts,
+  getSeckillList,
+  getSeckillOrderResult,
   payOrder,
-  receiveCoupon
+  receiveCoupon,
+  submitSeckillOrder
 } from '../api'
 
+const router = useRouter()
 const categories = ref([])
 const products = ref([])
+const seckillList = ref([])
+const seckillQty = reactive({})
+const grabbingId = ref(null)
+const nowMs = ref(Date.now())
+let clockTimer = null
+let pollTimer = null
+const seckillDialog = reactive({
+  visible: false,
+  state: 'QUEUING',
+  orderId: null,
+  order: null,
+  failReason: '',
+  paying: false
+})
 const coupons = ref([])
 const myCoupons = ref([])
 const categoryId = ref(null)
@@ -237,14 +340,227 @@ async function submitOrder() {
   }
 }
 
-// 初始化：先取分类，再并行加载商品与可领取券
+async function loadSeckill() {
+  try {
+    const data = await getSeckillList()
+    seckillList.value = data || []
+    for (const s of seckillList.value) {
+      if (!seckillQty[s.id]) {
+        seckillQty[s.id] = 1
+      }
+    }
+  } catch (e) {
+    seckillList.value = []
+  }
+}
+
+function seckillPhase(s) {
+  const start = new Date(s.startTime).getTime()
+  const end = new Date(s.endTime).getTime()
+  if (nowMs.value < start) return 'NOT_STARTED'
+  if (nowMs.value > end) return 'ENDED'
+  if ((s.availableStock || 0) <= 0) return 'SOLD_OUT'
+  return 'ACTIVE'
+}
+
+function seckillStatusLabel(s) {
+  return {
+    NOT_STARTED: '即将开始',
+    ENDED: '已结束',
+    SOLD_OUT: '已抢光',
+    ACTIVE: '抢购中'
+  }[seckillPhase(s)]
+}
+
+function seckillStatusTag(s) {
+  return {
+    NOT_STARTED: 'warning',
+    ENDED: 'info',
+    SOLD_OUT: 'info',
+    ACTIVE: 'danger'
+  }[seckillPhase(s)]
+}
+
+function stockPercent(s) {
+  if (!s.totalStock) return 0
+  return Math.min(100, Math.round(((s.availableStock || 0) / s.totalStock) * 100))
+}
+
+function canGrab(s) {
+  if (seckillPhase(s) !== 'ACTIVE') return false
+  return (s.myBought || 0) < (s.perUserLimit || 1)
+}
+
+function grabBtnText(s) {
+  const phase = seckillPhase(s)
+  if (phase === 'NOT_STARTED') return '尚未开始'
+  if (phase === 'ENDED') return '已结束'
+  if (phase === 'SOLD_OUT') return '已抢光'
+  if ((s.myBought || 0) >= (s.perUserLimit || 1)) return '已达限购'
+  return '立即抢购'
+}
+
+function stopPoll() {
+  if (pollTimer) {
+    clearTimeout(pollTimer)
+    pollTimer = null
+  }
+}
+
+async function pollResult(orderId, attempt) {
+  try {
+    const res = await getSeckillOrderResult(orderId)
+    if (res?.status === 'CREATED' && res.order) {
+      seckillDialog.state = 'CREATED'
+      seckillDialog.order = res.order
+      await loadSeckill()
+      return
+    }
+    if (res?.status === 'FAILED') {
+      seckillDialog.state = 'FAILED'
+      seckillDialog.failReason = res.failReason || '抢购失败，名额已释放'
+      await loadSeckill()
+      return
+    }
+  } catch (e) {
+    // 忽略单次轮询抖动，继续下次重试
+  }
+  if (attempt >= 15) {
+    seckillDialog.state = 'TIMEOUT'
+    await loadSeckill()
+    return
+  }
+  pollTimer = setTimeout(() => pollResult(orderId, attempt + 1), 600)
+}
+
+async function grabSeckill(s) {
+  grabbingId.value = s.id
+  try {
+    const qty = s.perUserLimit > 1 ? (seckillQty[s.id] || 1) : 1
+    const res = await submitSeckillOrder(s.id, {
+      quantity: qty,
+      requestId: crypto.randomUUID()
+    })
+    seckillDialog.orderId = res.orderId
+    seckillDialog.order = null
+    seckillDialog.failReason = ''
+    seckillDialog.state = 'QUEUING'
+    seckillDialog.visible = true
+    stopPoll()
+    pollResult(res.orderId, 0)
+  } finally {
+    grabbingId.value = null
+  }
+}
+
+async function paySeckillOrder() {
+  if (!seckillDialog.order) return
+  seckillDialog.paying = true
+  try {
+    await payOrder(seckillDialog.order.id)
+    ElMessage.success('模拟支付成功')
+    seckillDialog.visible = false
+    await loadSeckill()
+  } finally {
+    seckillDialog.paying = false
+  }
+}
+
+function closeSeckillDialog() {
+  stopPoll()
+  seckillDialog.visible = false
+  loadSeckill()
+}
+
+function goOrders() {
+  closeSeckillDialog()
+  router.push('/orders')
+}
+
+// 初始化：先取分类，再并行加载商品、可领取券与秒杀活动
 onMounted(async () => {
+  clockTimer = setInterval(() => {
+    nowMs.value = Date.now()
+  }, 1000)
   categories.value = await getProductCategories()
-  await Promise.all([loadProducts(), loadCoupons()])
+  await Promise.all([loadProducts(), loadCoupons(), loadSeckill()])
+})
+
+onUnmounted(() => {
+  stopPoll()
+  if (clockTimer) {
+    clearInterval(clockTimer)
+    clockTimer = null
+  }
 })
 </script>
 
 <style scoped>
+.seckill-section {
+  margin-bottom: 18px;
+  border: 1px solid #fecaca;
+  background: linear-gradient(135deg, #fff5f5 0%, #ffffff 100%);
+}
+
+.seckill-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(250px, 1fr));
+  gap: 14px;
+}
+
+.seckill-card {
+  background: #ffffff;
+  border: 1px solid #fee2e2;
+  border-radius: 12px;
+  padding: 14px;
+}
+
+.seckill-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.seckill-name {
+  font-weight: 800;
+  font-size: 15px;
+  color: #0f172a;
+}
+
+.seckill-price-row {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+
+.seckill-price {
+  color: #dc2626;
+  font-size: 22px;
+  font-weight: 800;
+}
+
+.seckill-orig {
+  color: #94a3b8;
+  font-size: 13px;
+  text-decoration: line-through;
+}
+
+.seckill-meta {
+  display: flex;
+  justify-content: space-between;
+  font-size: 12px;
+  color: #64748b;
+}
+
+.seckill-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
 .coupon-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
@@ -315,12 +631,6 @@ onMounted(async () => {
 .product-name {
   font-weight: 800;
   font-size: 16px;
-}
-
-.product-sub {
-  color: #64748b;
-  font-size: 12px;
-  margin: 4px 0 10px;
 }
 
 .product-price {

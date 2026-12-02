@@ -27,6 +27,7 @@
           <el-menu-item index="/admin/records">运动记录</el-menu-item>
           <el-menu-item index="/admin/users">用户管理</el-menu-item>
           <el-menu-item index="/admin/products">商品管理</el-menu-item>
+          <el-menu-item index="/admin/seckill">秒杀管理</el-menu-item>
           <el-menu-item index="/admin/coupons">优惠券管理</el-menu-item>
           <el-menu-item index="/admin/seasons">赛季管理</el-menu-item>
         </template>

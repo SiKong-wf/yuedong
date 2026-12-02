@@ -60,9 +60,6 @@
         <el-form-item label="商品名称">
           <el-input v-model="form.name" />
         </el-form-item>
-        <el-form-item label="副标题">
-          <el-input v-model="form.subtitle" />
-        </el-form-item>
         <el-form-item label="价格(元)">
           <el-input-number v-model="form.priceYuan" :min="0" :precision="2" style="width: 100%" />
         </el-form-item>
@@ -110,7 +107,6 @@ const form = reactive({
   id: null,
   categoryId: null,
   name: '',
-  subtitle: '',
   priceYuan: 0,
   stock: 0,
   coverUrl: '',
@@ -128,7 +124,6 @@ function reset() {
   form.id = null
   form.categoryId = categories.value[0]?.id || null
   form.name = ''
-  form.subtitle = ''
   form.priceYuan = 0
   form.stock = 0
   form.coverUrl = ''
@@ -147,7 +142,6 @@ function openEdit(row) {
   form.id = row.id
   form.categoryId = row.categoryId
   form.name = row.name
-  form.subtitle = row.subtitle
   form.priceYuan = (row.price || 0) / 100
   form.stock = row.stock
   form.coverUrl = row.coverUrl
@@ -163,18 +157,16 @@ async function load() {
   page.total = data?.total || 0
 }
 
-// 保存：元转分后组请求体（封面色同时作为 images 首图），有 id 更新、无 id 新增
+// 保存：元转分后组请求体，有 id 更新、无 id 新增
 async function submit() {
   saving.value = true
   try {
     const payload = {
       categoryId: form.categoryId,
       name: form.name,
-      subtitle: form.subtitle,
       price: Math.round(form.priceYuan * 100),
       stock: form.stock,
       coverUrl: form.coverUrl,
-      images: form.coverUrl ? [form.coverUrl] : [],
       detail: form.detail,
       status: form.status
     }

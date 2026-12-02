@@ -210,12 +210,10 @@ CREATE TABLE IF NOT EXISTS `product`
     `id`           bigint       NOT NULL COMMENT '商品id',
     `category_id`  bigint       NOT NULL COMMENT '分类id',
     `name`         varchar(100) NOT NULL COMMENT '商品名称',
-    `subtitle`     varchar(255) DEFAULT NULL COMMENT '副标题',
     `price`        int          NOT NULL COMMENT '价格，分',
     `stock`        int          NOT NULL DEFAULT 0 COMMENT '库存',
     `sold`         int          NOT NULL DEFAULT 0 COMMENT '已售数量',
     `cover_url`    varchar(255) DEFAULT NULL COMMENT '封面',
-    `images_json`  text COMMENT '轮播图 JSON',
     `detail`       text COMMENT '商品详情',
     `status`       tinyint      NOT NULL DEFAULT 1 COMMENT '状态：0下架 1上架',
     `create_time`  datetime     NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
@@ -283,6 +281,7 @@ CREATE TABLE IF NOT EXISTS `sport_order`
     `discount_amount` int         NOT NULL DEFAULT 0 COMMENT '优惠金额，分',
     `pay_amount`      int         NOT NULL COMMENT '实付金额，分',
     `coupon_ids`      varchar(255) DEFAULT NULL COMMENT '使用的用户券id，逗号分隔',
+    `seckill_id`      bigint       DEFAULT NULL COMMENT '秒杀活动id，普通订单为空',
     `status`          tinyint     NOT NULL DEFAULT 0 COMMENT '状态：0待支付 1已支付 2已取消 3已完成 4已退款',
     `pay_time`        datetime    DEFAULT NULL COMMENT '支付时间',
     `close_time`      datetime    DEFAULT NULL COMMENT '关闭时间',
@@ -292,9 +291,30 @@ CREATE TABLE IF NOT EXISTS `sport_order`
     UNIQUE KEY `uk_order_no` (`order_no`),
     UNIQUE KEY `uk_request_id` (`request_id`),
     KEY `idx_user_status` (`user_id`, `status`),
+    KEY `idx_seckill_user` (`seckill_id`, `user_id`),
     KEY `idx_create_time` (`create_time`)
 ) ENGINE = InnoDB
   DEFAULT CHARSET = utf8mb4 COMMENT ='运动产品订单';
+
+-- 秒杀活动商品：独立库存池，金额单位为分
+CREATE TABLE IF NOT EXISTS `seckill_product`
+(
+    `id`              bigint       NOT NULL COMMENT '秒杀活动id',
+    `product_id`      bigint       NOT NULL COMMENT '关联商品id',
+    `seckill_price`   int          NOT NULL COMMENT '秒杀价，分',
+    `total_stock`     int          NOT NULL DEFAULT 0 COMMENT '秒杀总库存',
+    `available_stock` int          NOT NULL DEFAULT 0 COMMENT '秒杀剩余库存',
+    `per_user_limit`  int          NOT NULL DEFAULT 1 COMMENT '每人限购数量',
+    `start_time`      datetime     NOT NULL COMMENT '开始时间',
+    `end_time`        datetime     NOT NULL COMMENT '结束时间',
+    `status`          tinyint      NOT NULL DEFAULT 0 COMMENT '状态：0未上线 1进行中 2已结束',
+    `create_time`     datetime     NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
+    `update_time`     datetime     NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
+    PRIMARY KEY (`id`),
+    KEY `idx_product_id` (`product_id`),
+    KEY `idx_status_time` (`status`, `start_time`, `end_time`)
+) ENGINE = InnoDB
+  DEFAULT CHARSET = utf8mb4 COMMENT ='秒杀活动商品';
 
 -- 订单明细
 CREATE TABLE IF NOT EXISTS `sport_order_item`

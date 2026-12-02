@@ -564,12 +564,10 @@ erDiagram
 | `categoryId` | long | 分类 id |
 | `categoryName` | string | 分类名 |
 | `name` | string | 商品名 |
-| `subtitle` | string | 副标题 |
 | `price` | int | 单价（分） |
 | `stock` | int | 库存 |
 | `sold` | int | 已售 |
 | `coverUrl` | string | 封面 |
-| `images` | array\<string\> | 轮播图（仅详情返回） |
 | `detail` | string | 图文详情（仅详情返回） |
 | `status` | int | 0 下架、1 上架 |
 
@@ -1990,7 +1988,7 @@ erDiagram
 
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
-| `items` | array\<Product\> | 见 §3.3.12（不含 `images`/`detail`） |
+| `items` | array\<Product\> | 见 §3.3.12（不含 `detail`） |
 | `page` / `size` / `total` / `totalPages` | — | 标准分页字段 |
 
 ```json
@@ -2001,7 +1999,6 @@ erDiagram
       "categoryId": 1,
       "categoryName": "运动服饰",
       "name": "速干跑步T恤",
-      "subtitle": "轻薄透气",
       "price": 12900,
       "stock": 88,
       "sold": 12,
@@ -2041,7 +2038,7 @@ erDiagram
 
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
-| 资源 | Product | 见 §3.3.12，含 `images`、`detail` |
+| 资源 | Product | 见 §3.3.12，含 `detail` |
 
 ```json
 {
@@ -2049,15 +2046,10 @@ erDiagram
   "categoryId": 1,
   "categoryName": "运动服饰",
   "name": "速干跑步T恤",
-  "subtitle": "轻薄透气",
   "price": 12900,
   "stock": 88,
   "sold": 12,
   "coverUrl": "https://cdn.example.com/p/3001.png",
-  "images": [
-    "https://cdn.example.com/p/3001-1.png",
-    "https://cdn.example.com/p/3001-2.png"
-  ],
   "detail": "<p>速干面料，适合日常训练。</p>",
   "status": 1
 }
@@ -2104,7 +2096,6 @@ erDiagram
       "categoryId": 1,
       "categoryName": "运动服饰",
       "name": "速干跑步T恤",
-      "subtitle": "轻薄透气",
       "price": 12900,
       "stock": 88,
       "sold": 12,
@@ -2140,11 +2131,9 @@ erDiagram
 | --- | --- | --- | --- | --- |
 | `categoryId` | long | 是 | 分类 id | `@NotNull` |
 | `name` | string | 是 | 商品名 | `@NotBlank` |
-| `subtitle` | string | 否 | 副标题 | — |
 | `price` | int | 是 | 单价（分） | `@NotNull` |
 | `stock` | int | 是 | 库存 | `@NotNull` |
 | `coverUrl` | string | 否 | 封面 | — |
-| `images` | array\<string\> | 否 | 轮播图，落库 JSON | — |
 | `detail` | string | 否 | 图文详情 | — |
 | `status` | int | 否 | 0 下架、1 上架，默认 1 | — |
 
@@ -2160,12 +2149,10 @@ erDiagram
   "categoryId": 1,
   "categoryName": "运动服饰",
   "name": "轻量训练短裤",
-  "subtitle": "速干弹力",
   "price": 9900,
   "stock": 120,
   "sold": 0,
   "coverUrl": "https://cdn.example.com/p/3002.png",
-  "images": ["https://cdn.example.com/p/3002-1.png"],
   "detail": "<p>轻量速干。</p>",
   "status": 1
 }
@@ -2200,11 +2187,9 @@ erDiagram
 | --- | --- | --- | --- |
 | `categoryId` | long | 否 | 分类 id |
 | `name` | string | 否 | 商品名 |
-| `subtitle` | string | 否 | 副标题 |
 | `price` | int | 否 | 单价（分） |
 | `stock` | int | 否 | 库存 |
 | `coverUrl` | string | 否 | 封面 |
-| `images` | array\<string\> | 否 | 轮播图 |
 | `detail` | string | 否 | 图文详情 |
 
 **成功响应 `200 OK`**
@@ -2219,12 +2204,10 @@ erDiagram
   "categoryId": 1,
   "categoryName": "运动服饰",
   "name": "速干跑步T恤（新款）",
-  "subtitle": "轻薄透气升级版",
   "price": 13900,
   "stock": 100,
   "sold": 12,
   "coverUrl": "https://cdn.example.com/p/3001.png",
-  "images": ["https://cdn.example.com/p/3001-1.png"],
   "detail": "<p>升级速干面料。</p>",
   "status": 1
 }

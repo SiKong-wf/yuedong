@@ -10,21 +10,18 @@ VALUES (1, '跑步装备', 1, 1),
        (2, '骑行装备', 2, 1),
        (3, '健身器材', 3, 1);
 
--- 示例商品：price 单位为分（29900 即 299 元），images_json 为轮播图数组，
+-- 示例商品：price 单位为分（29900 即 299 元），cover_url 存封面图，
 -- detail 存富文本；status=1 表示上架，stock/sold 为库存与累计销量
 INSERT IGNORE INTO product
-(id, category_id, name, subtitle, price, stock, sold, cover_url, images_json, detail, status)
-VALUES (1001, 1, '轻量缓震跑鞋', '日常训练，轻盈回弹', 29900, 100, 0,
+(id, category_id, name, price, stock, sold, cover_url, detail, status)
+VALUES (1001, 1, '轻量缓震跑鞋', 29900, 100, 0,
         'https://images.unsplash.com/photo-1542291026-7eec264c27ff?w=600',
-        '["https://images.unsplash.com/photo-1542291026-7eec264c27ff?w=600"]',
         '<p>适合日常 5-10km 训练的轻量跑鞋。</p>', 1),
-       (1002, 2, '骑行安全头盔', '透气轻量，城市通勤', 19900, 80, 0,
+       (1002, 2, '骑行安全头盔', 19900, 80, 0,
         'https://images.unsplash.com/photo-1558981806-ec527fa84c39?w=600',
-        '["https://images.unsplash.com/photo-1558981806-ec527fa84c39?w=600"]',
         '<p>城市骑行通勤头盔，带反光条。</p>', 1),
-       (1003, 3, '加厚防滑瑜伽垫', '加厚 8mm，居家训练', 8900, 200, 0,
+       (1003, 3, '加厚防滑瑜伽垫', 8900, 200, 0,
         'https://images.unsplash.com/photo-1592432678016-e910b452f9a2?w=600',
-        '["https://images.unsplash.com/photo-1592432678016-e910b452f9a2?w=600"]',
         '<p>加厚防滑瑜伽垫，附收纳带。</p>', 1);
 
 -- 示例优惠券：

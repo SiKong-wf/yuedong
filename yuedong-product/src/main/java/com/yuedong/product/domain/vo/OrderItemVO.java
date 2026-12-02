@@ -7,6 +7,8 @@
 
 package com.yuedong.product.domain.vo;
 
+import com.fasterxml.jackson.databind.annotation.JsonSerialize;
+import com.fasterxml.jackson.databind.ser.std.ToStringSerializer;
 import lombok.Data;
 
 /**
@@ -17,6 +19,7 @@ import lombok.Data;
  */
 @Data
 public class OrderItemVO {
+    @JsonSerialize(using = ToStringSerializer.class)
     private Long productId;
     private String productName;
     private String productCover;

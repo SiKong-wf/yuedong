@@ -6,7 +6,7 @@
 |---|---|
 | 项目名称 | 悦动（yuedong）· 运动打卡与积分平台 |
 | 文档名称 | 数据库设计文档（MySQL + PostgreSQL/pgvector + Redis + RabbitMQ） |
-| 生成日期 | 2026-11-24 |
+| 生成日期 | 2026-11-28 |
 | 文档版本 | v3.0 |
 | 数据来源 | `docs/sql/yuedong-schema.sql`、`docs/sql/patch-simplify-sport.sql`、`docs/sql/phase2-seed.sql`、`docs/sql/fix-encoding.sql`、各 Java 服务 `domain/entity/*.java`、`agent/app/memory/models.py` 及 Alembic 迁移、`RedisKeys.java`、`PointsService.java`、`RabbitConfig.java`、`CouponService.java`、`OrderService.java` |
 | 适用范围 | 开发、测试、DBA 建库、联调排障、运动计分与前端展示联调、Agent 记忆子系统维护 |
@@ -66,7 +66,7 @@
 | Redis | `yuedong:` 前缀 | Redis 6+ | 运动日积分计数、签到 BitMap、赛季 ZSet、重建锁、领券锁、网关限流 |
 | RabbitMQ | `yuedong.*` / `agent.*` | RabbitMQ 3.x | 运动计分/扣分事件、Agent 会话完成事件 |
 
-MySQL 共 **13 张表**（用户 1 + 运动 2 + 积分 4 + 商品 6），PostgreSQL 共 **12 张表**，Redis 共 **7 类 key 模式**（另有 1 个榜单重建临时 key）。
+MySQL 共 **13 张表**（用户 1 + 运动 2 + 积分 4 + 商品 6），PostgreSQL 共 **12 张表**，Redis 共 **10 类 key 模式**（另有 1 个榜单重建临时 key）。
 
 > v3.0 核心变化：运动名称完全由用户创建，删除运动类型字典、积分规则、审核与挑战赛共 5 张表；积分统一按时长计算并只保留单日总上限；购物支付不返积分。
 
@@ -549,12 +549,10 @@ erDiagram
 | `id` | bigint | 否 | 无 | PK | 商品 id，雪花 ID |
 | `category_id` | bigint | 否 | 无 | IDX | 分类 id（逻辑） |
 | `name` | varchar(100) | 否 | 无 | — | 商品名称 |
-| `subtitle` | varchar(255) | 是 | NULL | — | 副标题 |
 | `price` | int | 否 | 无 | — | 价格，分 |
 | `stock` | int | 否 | `0` | — | 库存 |
 | `sold` | int | 否 | `0` | — | 已售数量 |
 | `cover_url` | varchar(255) | 是 | NULL | — | 封面 |
-| `images_json` | text | 是 | NULL | — | 轮播图 JSON 数组 |
 | `detail` | text | 是 | NULL | — | 商品详情（富文本） |
 | `status` | tinyint | 否 | `1` | IDX | 状态：0 下架、1 上架 |
 | `create_time` | datetime | 否 | `CURRENT_TIMESTAMP` | IDX | 创建时间 |
@@ -1567,7 +1565,7 @@ stateDiagram-v2
 
 ## 8. Redis Key 设计附录
 
-Redis 仅用于计数、榜单、签到、锁与限流，所有 key 以 `yuedong:` 为前缀。
+Redis 用于计数、榜单、签到、分类缓存、分类商品列表缓存、锁与限流，所有 key 以 `yuedong:` 为前缀。
 
 | # | Key 模式 | 类型 | TTL | 写入方 | 读取方 | 用途 |
 |---|---|---|---|---|---|---|
@@ -1578,6 +1576,9 @@ Redis 仅用于计数、榜单、签到、锁与限流，所有 key 以 `yuedong
 | 5 | `yuedong:lock:coupon:receive:{couponId}:{userId}` | String | 5 秒 | yuedong-product（`CouponService.receive`） | 同左 | 领券短锁，挡同一用户连点；事务提交后释放 |
 | 6 | `yuedong:rate:login:{ip}` | String | 60 秒 | yuedong-gateway（`RateLimitFilter`） | yuedong-gateway | 登录接口固定窗口限流 5 次/分钟 |
 | 7 | `yuedong:rate:api:{ip}` | String | 60 秒 | yuedong-gateway | yuedong-gateway | 通用接口固定窗口限流 120 次/分钟 |
+| 8 | `yuedong:product:categories:enabled` | String | 30 分钟 | yuedong-product（`ProductService.categories`） | 同左 | 启用商品分类列表 JSON；命中直接返回，未命中回源 MySQL 并回填 |
+| 9 | `yuedong:product:category:{categoryId}` | String | 逻辑 45～75 秒 / 物理 5 分钟 | yuedong-product（`ProductListCacheService`） | 同左 | 分类全量上架商品 JSON；逻辑过期返回旧值并异步重建，前台内存分页 |
+| 10 | `yuedong:lock:product:category:{categoryId}` | Redisson RLock | 看门狗自动续期 | yuedong-product（异步重建线程） | 同左 | 多 JVM 分类商品缓存重建互斥锁，未获取到锁直接结束重建 |
 | 辅助 | `yuedong:board:total:{seasonId}:rebuild` | ZSet | 重建结束即删除/重命名 | yuedong-points 重建任务 | 同左 | 重建临时榜，避免读到半成品 |
 
 补充说明：
@@ -1587,6 +1588,9 @@ Redis 仅用于计数、榜单、签到、锁与限流，所有 key 以 `yuedong
 - 日计数 key 由 `add_points.lua` 原子读改写，TTL 在脚本内统一设置。
 - 限流 key 首次 `INCR` 为 1 时设置 60 秒过期，后续计数不刷新过期时间，形成固定窗口。
 - Redis 异常时限流采用 fail-open（放行），避免限流组件故障拖垮网关。
+- 分类缓存使用 String JSON，Redis 读取、写入或解析失败时回源 MySQL；当前没有分类写接口，`ProductService.evictCategoryCache()` 预留给后续分类写路径，TTL 是现阶段自动兜底。
+- 分类商品列表缓存保存分类全量上架商品，前台在 Java 内存分页；逻辑过期后返回旧值并异步重建，Redisson `RLock` 保证多 JVM 下只有一个重建任务。
+- 商品新增、编辑、上下架、换分类及订单库存变化通过 `CacheEvictionSupport` 在事务提交后删除对应分类缓存；MySQL 仍是价格与库存的权威数据源。
 
 ---
 
@@ -1719,6 +1723,9 @@ mysql --default-character-set=utf8mb4 -h 127.0.0.1 -P 3306 -u root -p < docs/sql
 
 # 4) 已有旧库升级到 v3.0（会清空运动记录/用户运动、删除 5 张旧表、重建 sport_record，执行前务必备份）
 mysql --default-character-set=utf8mb4 -h 127.0.0.1 -P 3306 -u root -p < docs/sql/patch-simplify-sport.sql
+
+# 5) 已有旧商品库删除 subtitle / images_json 展示字段（仅执行一次，执行前备份）
+mysql --default-character-set=utf8mb4 -h 127.0.0.1 -P 3306 -u root -p yuedong_product < docs/sql/patch-drop-product-display-fields.sql
 ```
 
 执行后校验：

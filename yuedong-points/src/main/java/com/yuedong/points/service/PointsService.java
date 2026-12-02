@@ -34,6 +34,7 @@ import org.springframework.transaction.annotation.Transactional;
 
 import java.time.Duration;
 import java.time.LocalDate;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.stream.Collectors;
@@ -119,8 +120,8 @@ public class PointsService extends ServiceImpl<PointsRecordMapper, PointsRecord>
         LocalDate bizDate = event.getBizDate() == null ? LocalDate.now() : event.getBizDate();
         Season season = seasonService.currentSeason();
         String totalKey = RedisKeys.DAILY_TOTAL + bizDate + ":" + event.getUserId();
-        // 单次 Lua 完成「存在性检查 + 上限裁剪 + 累加」，key 缺失时由 evalDailyCap 内部回填并重试。
-        int realPoints = evalDailyCap(totalKey, rawPoints, event.getUserId(), bizDate);
+        // 单次 Lua 完成「存在性检查 + recordId 幂等占位 + 上限裁剪」，key 缺失时由 evalDailyCap 内部回填并重试。
+        int realPoints = evalDailyCap(totalKey, rawPoints, event.getUserId(), event.getRecordId(), bizDate);
         if (realPoints <= 0) {
             log.info("运动积分日上限已满，userId={}, recordId={}", event.getUserId(), event.getRecordId());
             return;
@@ -264,18 +265,18 @@ public class PointsService extends ServiceImpl<PointsRecordMapper, PointsRecord>
     }
 
     /**
-     * 申请当日运动积分额度：一次 Lua 调用完成「存在性检查 + 上限裁剪 + 累加」。
+     * 申请当日运动积分额度：一次 Lua 调用完成「存在性检查 + recordId 幂等占位 + 上限裁剪」。
      *
      * <p>key 缺失时脚本返回 {@link #DAILY_KEY_MISSING} 且不扣额度，此时用数据库流水回填后重试一次：
      * 常规路径只有一次 Redis 往返，仅每天首条消息（或实例切换后）才多一次。
      *
      * @return 实际发放积分；0 表示额度已满或无需计分，调用方应放弃本条消息
      */
-    private int evalDailyCap(String key, int rawPoints, Long userId, LocalDate bizDate) {
-        Long actual = executeAddPoints(key, rawPoints);
+    private int evalDailyCap(String key, int rawPoints, Long userId, Long recordId, LocalDate bizDate) {
+        Long actual = executeAddPoints(key, rawPoints, recordId);
         if (actual != null && actual == DAILY_KEY_MISSING) {
             ensureDailyCounter(key, userId, bizDate);
-            actual = executeAddPoints(key, rawPoints);
+            actual = executeAddPoints(key, rawPoints, recordId);
             if (actual != null && actual == DAILY_KEY_MISSING) {
                 // 回填后仍缺失说明 key 被外部删除，按 0 分处理（宁可少发，不可多发）
                 log.warn("日积分计数回填失败，本次不计分，userId={}, date={}", userId, bizDate);
@@ -288,30 +289,43 @@ public class PointsService extends ServiceImpl<PointsRecordMapper, PointsRecord>
     /**
      * 执行加积分脚本，原样返回脚本结果（含 -1 哨兵值）。
      */
-    private Long executeAddPoints(String key, int rawPoints) {
+    private Long executeAddPoints(String key, int rawPoints, Long recordId) {
         return redisTemplate.execute(ADD_POINTS_SCRIPT,
                 List.of(key),
                 String.valueOf(rawPoints),
-                String.valueOf(sportDailyCap));
+                String.valueOf(sportDailyCap),
+                String.valueOf(recordId));
     }
 
     /**
-     * 用当日已落库的运动积分回填计数 key。
+     * 用当日已落库的运动积分流水回填计数 Hash。
      *
      * <p>调用前提：Lua 已返回 -1 表示 key 不存在，故此处不再做存在性预检。
      * 必要性：Redis 计数带 2 天 TTL，若当天发生 key 过期/实例切换，直接从 0 开始会让上限被重复使用。
-     * 用 {@code setIfAbsent} 写入，保证并发回填只有一个生效。
+     * 按 {@code sportRecordId -> points} 写入 Hash（无流水时写哨兵 {@code _init=0} 占位），
+     * 保证既有记录不重复占位、并发回填时新写入的 field 也不会被覆盖。
      */
     private void ensureDailyCounter(String key, Long userId, LocalDate date) {
-        int current = lambdaQuery()
+        List<PointsRecord> records = lambdaQuery()
                 .eq(PointsRecord::getUserId, userId)
                 .eq(PointsRecord::getBizDate, date)
                 .eq(PointsRecord::getPointsType, 1)
-                .list()
-                .stream()
-                .mapToInt(p -> p.getPoints() == null ? 0 : p.getPoints())
-                .sum();
-        redisTemplate.opsForValue().setIfAbsent(key, String.valueOf(current), Duration.ofDays(2));
+                .list();
+        Map<String, String> entries = new HashMap<>();
+        for (PointsRecord record : records) {
+            if (record.getPoints() == null || record.getPoints() <= 0) {
+                continue;
+            }
+            String field = record.getSportRecordId() != null
+                    ? String.valueOf(record.getSportRecordId())
+                    : "legacy:" + record.getId();
+            entries.put(field, String.valueOf(record.getPoints()));
+        }
+        if (entries.isEmpty()) {
+            entries.put("_init", "0");
+        }
+        redisTemplate.opsForHash().putAll(key, entries);
+        redisTemplate.expire(key, Duration.ofDays(2));
     }
 
     /**

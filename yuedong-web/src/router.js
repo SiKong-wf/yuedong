@@ -20,6 +20,7 @@ import Mall from './views/Mall.vue'
 import Orders from './views/Orders.vue'
 import MyCoupons from './views/MyCoupons.vue'
 import AdminProducts from './views/AdminProducts.vue'
+import AdminSeckill from './views/AdminSeckill.vue'
 import AdminCoupons from './views/AdminCoupons.vue'
 import AdminSeasons from './views/AdminSeasons.vue'
 import Assistant from './views/Assistant.vue'
@@ -47,6 +48,7 @@ const routes = [
       { path: 'profile', component: Profile, meta: { auth: true } },
       { path: 'admin/users', component: AdminUsers, meta: { auth: true, admin: true } },
       { path: 'admin/products', component: AdminProducts, meta: { auth: true, admin: true } },
+      { path: 'admin/seckill', component: AdminSeckill, meta: { auth: true, admin: true } },
       { path: 'admin/coupons', component: AdminCoupons, meta: { auth: true, admin: true } },
       { path: 'admin/seasons', component: AdminSeasons, meta: { auth: true, admin: true } },
       { path: 'admin/records', component: AdminRecords, meta: { auth: true, admin: true } }

@@ -39,6 +39,7 @@ public class SportOrder {
     private Integer discountAmount;
     private Integer payAmount;
     private String couponIds;
+    private Long seckillId;
     private Integer status;
     private LocalDateTime payTime;
     private LocalDateTime closeTime;

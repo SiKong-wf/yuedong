@@ -54,7 +54,7 @@ public class AdminProductController {
     /**
      * 新增商品。
      *
-     * <p>HTTP：POST /admin/products，需管理员 token；销量由服务端置 0，轮播图数组序列化为 JSON 落库。</p>
+     * <p>HTTP：POST /admin/products，需管理员 token；销量由服务端置 0。</p>
      *
      * @return 成功时 data 为空
      */

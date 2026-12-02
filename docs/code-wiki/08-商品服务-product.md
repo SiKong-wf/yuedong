@@ -8,7 +8,7 @@
 - 优惠券模板、领券中心、领券、我的优惠券、后台发券/暂停、优惠试算；
 - 订单创建、模拟支付、取消、超时关单、订单查询。
 
-数据库：`yuedong_product`；Redis 用于领券短锁。
+数据库：`yuedong_product`；Redis 用于分类缓存、分类商品列表缓存与领券短锁，Redisson 用于商品列表缓存重建分布式锁。
 
 ## 2. 代码结构
 
@@ -21,7 +21,8 @@ yuedong-product/src/main/java/com/yuedong/product/
 │   ├── OrderController.java
 │   ├── AdminProductController.java
 │   └── AdminCouponController.java
-├── service/{ProductService,CouponService,OrderService}.java
+├── config/{MybatisPlusConfig,CacheRebuildConfig}.java
+├── service/{ProductService,ProductListCacheService,CacheEvictionSupport,CouponService,OrderService}.java
 ├── mapper/{ProductMapper,CouponMapper,UserCouponMapper,SportOrderMapper,SportOrderItemMapper}.java
 └── domain/{dto,entity,vo}/
 ```
@@ -31,7 +32,7 @@ yuedong-product/src/main/java/com/yuedong/product/
 | 表 | 说明 | 关键约束 |
 |---|---|---|
 | `product_category` | 分类（name/sort/status） | — |
-| `product` | 商品（category_id/name/subtitle/cover_url/price/stock/sales/status） | — |
+| `product` | 商品（category_id/name/cover_url/price/stock/sales/status） | — |
 | `coupon` | 券模板（discount_type/value/threshold/total/issue/used/user_limit/term/status） | — |
 | `user_coupon` | 用户券（user_id/coupon_id/request_id/状态/有效期） | `uk_request_id` |
 | `sport_order` | 订单（order_no/request_id/user_id/金额/状态/coupon_ids） | `uk_order_no`、`uk_request_id` |
@@ -48,13 +49,16 @@ yuedong-product/src/main/java/com/yuedong/product/
 
 | 方法 | 说明 |
 |---|---|
-| `categories()` | 启用分类，按 sort 升序 |
-| `page(query)` | 只查上架商品，支持分类/关键词，按 sort/创建时间 |
+| `categories()` | 启用分类，按 sort 升序；String JSON 缓存 30 分钟，Redis 异常回源 MySQL |
+| `page(query)` | 前台分类无关键词查询走分类全量商品缓存并内存分页；其他查询走 MySQL |
 | `detail(id)` | 仅上架商品可见，否则 404 |
 | `adminPage(query)` | 全量商品（含下架），可按状态/分类/关键词 |
 | `save(dto)` | 新增商品，默认销量 0、状态 1 |
 | `update(id, dto)` | 覆盖可编辑字段 |
 | `changeStatus(id, status)` | 上下架 |
+| `evictCategoryCache()` | 删除启用分类缓存，供后续分类写路径在事务提交后调用 |
+
+`ProductListCacheService` 使用 `yuedong:product:category:{categoryId}` 缓存分类全量上架商品，逻辑过期 45～75 秒、物理 TTL 5 分钟；逻辑过期后返回旧值并提交异步重建，Redisson `RLock` 保证多 JVM 下只有一个重建任务。商品新增、编辑、上下架、换分类以及订单库存变化在事务提交后删除对应分类缓存。
 
 > 商品详情、列表均为公开接口（网关白名单 `GET /api/products/**`）。
 

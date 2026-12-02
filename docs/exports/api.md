@@ -382,7 +382,6 @@ Redis 不可用时限流 fail-open（放行）。
 | `categoryId` | long | 分类 id |
 | `categoryName` | string | 分类名 |
 | `name` | string | 商品名 |
-| `subtitle` | string | 副标题 |
 | `price` | int | 单价（分） |
 | `stock` | int | 库存 |
 | `sold` | int | 已售数量 |
@@ -393,7 +392,6 @@ Redis 不可用时限流 fail-open（放行）。
 
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
-| `images` | array\<string\> | 轮播图地址数组 |
 | `detail` | string | 图文详情 |
 
 #### 1.6.13 CouponVO / UserCouponVO / CouponReceiveVO
@@ -1724,7 +1722,6 @@ Redis 不可用时限流 fail-open（放行）。
         "categoryId": 1,
         "categoryName": "运动服饰",
         "name": "速干跑步T恤",
-        "subtitle": "轻薄透气",
         "price": 12900,
         "stock": 88,
         "sold": 12,
@@ -1768,15 +1765,10 @@ Redis 不可用时限流 fail-open（放行）。
     "categoryId": 1,
     "categoryName": "运动服饰",
     "name": "速干跑步T恤",
-    "subtitle": "轻薄透气",
     "price": 12900,
     "stock": 88,
     "sold": 12,
     "coverUrl": "https://cdn.example.com/p/3001.png",
-    "images": [
-      "https://cdn.example.com/p/3001-1.png",
-      "https://cdn.example.com/p/3001-2.png"
-    ],
     "detail": "<p>速干面料，适合日常训练。</p>",
     "status": 1
   }
@@ -1827,7 +1819,6 @@ Redis 不可用时限流 fail-open（放行）。
         "categoryId": 1,
         "categoryName": "运动服饰",
         "name": "速干跑步T恤",
-        "subtitle": "轻薄透气",
         "price": 12900,
         "stock": 88,
         "sold": 12,
@@ -1862,11 +1853,9 @@ Redis 不可用时限流 fail-open（放行）。
 | --- | --- | --- | --- | --- |
 | `categoryId` | long | 是 | 分类 id | `@NotNull` |
 | `name` | string | 是 | 商品名称 | `@NotBlank` |
-| `subtitle` | string | 否 | 副标题 | — |
 | `price` | int | 是 | 单价（分） | `@NotNull` |
 | `stock` | int | 是 | 库存 | `@NotNull` |
 | `coverUrl` | string | 否 | 封面图 | — |
-| `images` | array\<string\> | 否 | 轮播图地址数组，落库为 JSON | — |
 | `detail` | string | 否 | 图文详情 | — |
 | `status` | int | 否 | 0 下架、1 上架 | 默认 1 |
 

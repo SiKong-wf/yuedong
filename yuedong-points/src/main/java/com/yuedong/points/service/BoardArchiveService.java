@@ -20,8 +20,11 @@ import com.yuedong.points.mapper.SportBoardMapper;
 import com.yuedong.points.support.RedisLock;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionTemplate;
 
 import java.time.Duration;
@@ -57,6 +60,7 @@ public class BoardArchiveService extends ServiceImpl<SportBoardMapper, SportBoar
     private final SeasonMapper seasonMapper;
     private final RedisLock redisLock;
     private final TransactionTemplate transactionTemplate;
+    private final StringRedisTemplate redisTemplate;
 
     /**
      * 每日 03:40 归档已结束的赛季（排在重建 03:00、对账 03:20 之后）。
@@ -110,7 +114,37 @@ public class BoardArchiveService extends ServiceImpl<SportBoardMapper, SportBoar
                     .eq(Season::getId, season.getId()));
             return count;
         });
+        // 归档事务提交后删除老赛季 Redis ZSet，后续查询统一走 sport_board 归档表
+        evictArchivedBoardAfterCommit(season.getId());
         return result == null ? 0 : result;
+    }
+
+    /**
+     * 事务提交后清理已结束赛季的 Redis 榜单缓存；无外层事务时立即清理。
+     */
+    private void evictArchivedBoardAfterCommit(Integer seasonId) {
+        if (seasonId == null) {
+            return;
+        }
+        if (TransactionSynchronizationManager.isSynchronizationActive()) {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCommit() {
+                    deleteBoardKeysQuietly(seasonId);
+                }
+            });
+            return;
+        }
+        deleteBoardKeysQuietly(seasonId);
+    }
+
+    private void deleteBoardKeysQuietly(Integer seasonId) {
+        String key = RedisKeys.BOARD_TOTAL + seasonId;
+        try {
+            redisTemplate.delete(List.of(key, key + ":rebuild"));
+        } catch (Exception e) {
+            log.warn("清理已归档赛季 Redis 榜单失败，不影响归档结果，seasonId={}", seasonId, e);
+        }
     }
 
     /**

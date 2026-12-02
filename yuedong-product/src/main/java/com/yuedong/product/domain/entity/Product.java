@@ -17,10 +17,9 @@ import java.time.LocalDateTime;
 /**
  * 商品实体。
  *
- * <p>字段含义：id 雪花主键；categoryId 所属分类；name 商品名称；subtitle 副标题；
+ * <p>字段含义：id 雪花主键；categoryId 所属分类；name 商品名称；
  * price 单价（分）；stock 剩余库存；sold 已售数量；coverUrl 封面图；
- * imagesJson 轮播图 JSON 数组字符串，由 Service 解析为 List；detail 图文详情；
- * status 上架状态（0 下架 / 1 上架），前台查询与下单都只认 1。</p>
+ * detail 图文详情；status 上架状态（0 下架 / 1 上架），前台查询与下单都只认 1。</p>
  *
  * <p>关键约束：stock 与 sold 只能通过 ProductMapper#decrStock / #incrStock 的原子 SQL 变更，
  * 不要用 updateById 直接覆盖，否则会绕过超卖保护。</p>
@@ -32,12 +31,10 @@ public class Product {
     private Long id;
     private Long categoryId;
     private String name;
-    private String subtitle;
     private Integer price;
     private Integer stock;
     private Integer sold;
     private String coverUrl;
-    private String imagesJson;
     private String detail;
     private Integer status;
     private LocalDateTime createTime;

@@ -7,6 +7,8 @@
 
 package com.yuedong.product.domain.vo;
 
+import com.fasterxml.jackson.databind.annotation.JsonSerialize;
+import com.fasterxml.jackson.databind.ser.std.ToStringSerializer;
 import lombok.AllArgsConstructor;
 import lombok.Data;
 import lombok.NoArgsConstructor;
@@ -21,6 +23,8 @@ import lombok.NoArgsConstructor;
 @NoArgsConstructor
 @AllArgsConstructor
 public class CouponReceiveVO {
+    @JsonSerialize(using = ToStringSerializer.class)
     private Long userCouponId;
+    @JsonSerialize(using = ToStringSerializer.class)
     private Long couponId;
 }

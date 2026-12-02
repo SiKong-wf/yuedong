@@ -82,4 +82,17 @@ public interface PointsRecordMapper extends BaseMapper<PointsRecord> {
             + "LIMIT #{limit}")
     List<UserPointsSumVO> topUsersBySeason(@Param("seasonId") Integer seasonId,
                                            @Param("limit") int limit);
+
+    /**
+     * 查询单个用户在指定赛季的净积分，用于已归档赛季百名外用户补齐个人积分。
+     *
+     * @param seasonId 赛季 id
+     * @param userId   用户 id
+     * @return 用户本赛季净积分，无流水时返回 0
+     */
+    @Select("SELECT COALESCE(SUM(points), 0) "
+            + "FROM sport_points_record "
+            + "WHERE season_id = #{seasonId} AND user_id = #{userId}")
+    Integer sumUserPointsBySeason(@Param("seasonId") Integer seasonId,
+                                  @Param("userId") Long userId);
 }
