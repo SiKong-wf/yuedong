@@ -51,6 +51,11 @@
             <groupId>org.springframework.boot</groupId>
             <artifactId>spring-boot-starter-data-redis</artifactId>
         </dependency>
+        <!-- Caffeine：用户信息与赛季配置进程内本地缓存 -->
+        <dependency>
+            <groupId>com.github.ben-manes.caffeine</groupId>
+            <artifactId>caffeine</artifactId>
+        </dependency>
         <!-- Feign + 负载均衡：跨服务调用需要按服务名解析实例 -->
         <dependency>
             <groupId>org.springframework.cloud</groupId>

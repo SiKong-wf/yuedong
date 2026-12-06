@@ -18,7 +18,7 @@ import java.time.LocalDateTime;
  * 我的优惠券展示对象。
  *
  * <p>字段含义：id 用户券 id（下单时传 userCouponId 就用这个值）；couponId 券模板 id；
- * name/discountType/discountValue/thresholdAmount/maxDiscountAmount 来自券模板；
+ * name/discountType/discountValue 来自券模板；
  * termBeginTime/termEndTime 本张券的有效期；status 券状态（1 未使用 / 2 已使用 / 3 已过期）。</p>
  */
 @Data
@@ -30,8 +30,6 @@ public class UserCouponVO {
     private String name;
     private Integer discountType;
     private Integer discountValue;
-    private Integer thresholdAmount;
-    private Integer maxDiscountAmount;
     @JsonFormat(pattern = "yyyy-MM-dd HH:mm:ss")
     private LocalDateTime termBeginTime;
     @JsonFormat(pattern = "yyyy-MM-dd HH:mm:ss")

@@ -9,6 +9,8 @@ package com.yuedong.points.service;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
+import com.github.benmanes.caffeine.cache.Cache;
+import com.github.benmanes.caffeine.cache.Caffeine;
 import com.yuedong.api.client.UserClient;
 import com.yuedong.api.dto.UserBriefDTO;
 import com.yuedong.common.context.UserContext;
@@ -78,6 +80,11 @@ public class BoardService {
     private final Set<Integer> dirtySeasons = ConcurrentHashMap.newKeySet();
     /** 记录确认数据库也为空的赛季冷却截止时间戳，防止空榜反复击穿数据库。 */
     private final ConcurrentHashMap<Integer, Long> emptyCooldown = new ConcurrentHashMap<>();
+    /** 用户简要资料本地缓存（TTL 2 分钟），避免翻榜时每次同步 Feign 查 user 服务。 */
+    private final Cache<Long, UserBriefDTO> userBriefCache = Caffeine.newBuilder()
+            .maximumSize(5_000)
+            .expireAfterWrite(Duration.ofMinutes(2))
+            .build();
 
     // 调用用户服务内部接口所需的共享 token，由 yuedong.internal.token 注入，与 user 服务校验值一致。
     @Value("${yuedong.internal.token:}")
@@ -362,9 +369,9 @@ public class BoardService {
     }
 
     /**
-     * 重建实现：由数据库聚合出每位用户的赛季净积分，批量写入临时 key，再整体替换正式榜单 key。
+     * 重建实现：由数据库聚合出每位用户的赛季净积分，批量写入临时 key，再用 RENAME 原子覆盖正式榜单 key。
      *
-     * <p>已知窗口：删除正式 key 到 rename 之间的增量会丢失，由次日重建修正。
+     * <p>非空榜单直接 RENAME 覆盖而不预先 DELETE 正式 key，消除重建切换瞬间的空榜闪烁窗口。</p>
      */
     private void doRebuildSeason(Integer seasonId) {
         String key = RedisKeys.BOARD_TOTAL + seasonId;
@@ -377,14 +384,12 @@ public class BoardService {
                 .map(sum -> ZSetOperations.TypedTuple.of(sum.getUserId().toString(), sum.getTotal().doubleValue()))
                 .collect(Collectors.toSet());
         if (!tuples.isEmpty()) {
-            // 批量 ZADD：一条命令写完整个赛季，避免逐用户往返
+            // 批量 ZADD + 原子 RENAME 覆盖，不出现目标 key 消失的空档
             redisTemplate.opsForZSet().add(tempKey, tuples);
-        }
-        redisTemplate.delete(key);
-        if (!tuples.isEmpty()) {
             redisTemplate.rename(tempKey, key);
             emptyCooldown.remove(seasonId);
         } else {
+            redisTemplate.delete(key);
             emptyCooldown.put(seasonId, System.currentTimeMillis() + EMPTY_COOLDOWN_MILLIS);
         }
         dirtySeasons.remove(seasonId);
@@ -412,15 +417,35 @@ public class BoardService {
         if (userIds == null || userIds.isEmpty()) {
             return Map.of();
         }
-        try {
-            List<UserBriefDTO> users = userClient.listByIds(userIds, internalToken);
-            if (users != null) {
-                return users.stream().collect(Collectors.toMap(UserBriefDTO::getId, u -> u, (a, b) -> a));
+        Map<Long, UserBriefDTO> result = new HashMap<>(userIds.size());
+        List<Long> missingIds = new ArrayList<>();
+        for (Long uid : userIds) {
+            if (uid == null || result.containsKey(uid)) {
+                continue;
             }
-        } catch (Exception e) {
-            log.warn("查询榜单用户信息失败，忽略昵称", e);
+            UserBriefDTO cached = userBriefCache.getIfPresent(uid);
+            if (cached != null) {
+                result.put(uid, cached);
+            } else if (!missingIds.contains(uid)) {
+                missingIds.add(uid);
+            }
         }
-        return Map.of();
+        if (!missingIds.isEmpty()) {
+            try {
+                List<UserBriefDTO> users = userClient.listByIds(missingIds, internalToken);
+                if (users != null) {
+                    for (UserBriefDTO user : users) {
+                        if (user != null && user.getId() != null) {
+                            userBriefCache.put(user.getId(), user);
+                            result.put(user.getId(), user);
+                        }
+                    }
+                }
+            } catch (Exception e) {
+                log.warn("查询榜单用户信息失败，忽略未命中昵称", e);
+            }
+        }
+        return result;
     }
 
     private BoardItemVO toBoardItem(int rank, Long userId, Integer points, UserBriefDTO user) {

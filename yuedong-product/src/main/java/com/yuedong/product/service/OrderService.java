@@ -30,17 +30,16 @@ import com.yuedong.product.mapper.SeckillProductMapper;
 import com.yuedong.product.mapper.SportOrderItemMapper;
 import com.yuedong.product.mapper.SportOrderMapper;
 import com.yuedong.product.mapper.UserCouponMapper;
-import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 
-import java.time.Duration;
 import java.time.LocalDateTime;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.ThreadLocalRandom;
 import java.util.stream.Collectors;
 
 /**
@@ -50,12 +49,14 @@ import java.util.stream.Collectors;
  * 所有状态变更都以“当前状态 = 0”为前提，保证库存回补与优惠券退还最多执行一次。</p>
  *
  * <p>关键约束：库存、销量、优惠券核销数一律通过 Mapper 的原子 SQL 变更；
- * 下单与取消在事务内完成，定时任务逐单处理，单笔失败只记日志、不影响其余订单。</p>
+ * 下单与取消在事务内完成，定时任务按游标分批并在独立事务内逐单处理，单笔失败回滚且不阻塞后续订单。</p>
  */
 @Slf4j
 @Service
-@RequiredArgsConstructor
 public class OrderService {
+
+    private static final int TIMEOUT_BATCH_SIZE = 100;
+    private static final int MAX_TIMEOUT_BATCHES = 20;
 
     private final ProductMapper productMapper;
     private final SeckillProductMapper seckillProductMapper;
@@ -68,6 +69,50 @@ public class OrderService {
     private final ProductCacheService productCacheService;
     private final SeckillCacheService seckillCacheService;
     private final CacheEvictionSupport cacheEvictionSupport;
+    private final TransactionTemplate transactionTemplate;
+
+    public OrderService(ProductMapper productMapper,
+                        SeckillProductMapper seckillProductMapper,
+                        CouponMapper couponMapper,
+                        UserCouponMapper userCouponMapper,
+                        SportOrderMapper orderMapper,
+                        SportOrderItemMapper orderItemMapper,
+                        CouponService couponService,
+                        ProductListCacheService productListCacheService,
+                        ProductCacheService productCacheService,
+                        SeckillCacheService seckillCacheService,
+                        CacheEvictionSupport cacheEvictionSupport) {
+        this(productMapper, seckillProductMapper, couponMapper, userCouponMapper, orderMapper,
+                orderItemMapper, couponService, productListCacheService, productCacheService,
+                seckillCacheService, cacheEvictionSupport, null);
+    }
+
+    @Autowired
+    public OrderService(ProductMapper productMapper,
+                        SeckillProductMapper seckillProductMapper,
+                        CouponMapper couponMapper,
+                        UserCouponMapper userCouponMapper,
+                        SportOrderMapper orderMapper,
+                        SportOrderItemMapper orderItemMapper,
+                        CouponService couponService,
+                        ProductListCacheService productListCacheService,
+                        ProductCacheService productCacheService,
+                        SeckillCacheService seckillCacheService,
+                        CacheEvictionSupport cacheEvictionSupport,
+                        @Autowired(required = false) TransactionTemplate transactionTemplate) {
+        this.productMapper = productMapper;
+        this.seckillProductMapper = seckillProductMapper;
+        this.couponMapper = couponMapper;
+        this.userCouponMapper = userCouponMapper;
+        this.orderMapper = orderMapper;
+        this.orderItemMapper = orderItemMapper;
+        this.couponService = couponService;
+        this.productListCacheService = productListCacheService;
+        this.productCacheService = productCacheService;
+        this.seckillCacheService = seckillCacheService;
+        this.cacheEvictionSupport = cacheEvictionSupport;
+        this.transactionTemplate = transactionTemplate;
+    }
 
     /**
      * 创建订单（下单主流程）。
@@ -130,9 +175,10 @@ public class OrderService {
 
         int payAmount = Math.max(total - discount, 0);
         SportOrder order = new SportOrder();
-        order.setId(IdWorker.getId());
-        // 订单号格式：YD + 毫秒时间戳 + 4 位随机数，由 uk_order_no 唯一索引保证不重复
-        order.setOrderNo(orderNo());
+        long generatedOrderId = IdWorker.getId();
+        order.setId(generatedOrderId);
+        // 订单号基于唯一雪花主键派生（YD + orderId），天然无碰撞
+        order.setOrderNo(orderNo(generatedOrderId));
         order.setRequestId(dto.getRequestId());
         order.setUserId(userId);
         order.setTotalAmount(total);
@@ -154,13 +200,17 @@ public class OrderService {
         item.setRealAmount(payAmount);
         orderItemMapper.insert(item);
 
-        // 核销用户券：状态 1 → 2 并记录使用时间，同时累加券模板的已使用数量
+        // 条件核销用户券：status 1 → 2 并记录使用时间，防同一张券并发下多单；核销成功再累加模板已使用数
         if (userCouponId != null) {
-            UserCoupon update = new UserCoupon();
-            update.setId(userCouponId);
-            update.setStatus(2);
-            update.setUsedTime(LocalDateTime.now());
-            userCouponMapper.updateById(update);
+            int couponUpdated = userCouponMapper.update(null, new LambdaUpdateWrapper<UserCoupon>()
+                    .set(UserCoupon::getStatus, 2)
+                    .set(UserCoupon::getUsedTime, LocalDateTime.now())
+                    .eq(UserCoupon::getId, userCouponId)
+                    .eq(UserCoupon::getUserId, userId)
+                    .eq(UserCoupon::getStatus, 1));
+            if (couponUpdated == 0) {
+                throw new BizException(ErrorCode.CONFLICT, "优惠券不可用");
+            }
             if (usedCouponId != null) {
                 couponMapper.incrUsedNum(usedCouponId, 1);
             }
@@ -195,23 +245,39 @@ public class OrderService {
     }
 
     /**
-     * 定时关单：每 5 分钟扫描一次，取消创建超过 30 分钟仍未支付的订单。
+     * 定时关单：每 5 分钟扫描一次，按主键游标分批取消创建超过 30 分钟仍未支付的订单。
      *
-     * <p>为保证单次执行时长可控，每次最多取 100 条；单笔取消失败只记录错误日志，不中断整批处理。
-     * 调度的开启依赖启动类上的 @EnableScheduling。</p>
+     * <p>每笔订单在独立事务内执行状态扭转、回补库存与退还优惠券，避免半途异常导致状态已取消但漏退库存；
+     * 游标推进保证单笔异常订单不会阻塞后续批次。</p>
      */
     @Scheduled(fixedDelay = 300_000)
     public void cancelTimeoutOrders() {
         LocalDateTime deadline = LocalDateTime.now().minusMinutes(30);
-        List<SportOrder> orders = orderMapper.selectList(new LambdaQueryWrapper<SportOrder>()
-                .eq(SportOrder::getStatus, 0)
-                .lt(SportOrder::getCreateTime, deadline)
-                .last("limit 100"));
-        for (SportOrder order : orders) {
-            try {
-                cancelInternal(order);
-            } catch (Exception e) {
-                log.error("超时订单取消失败，orderId={}", order.getId(), e);
+        long cursor = 0L;
+        for (int batch = 0; batch < MAX_TIMEOUT_BATCHES; batch++) {
+            List<SportOrder> orders = orderMapper.selectList(new LambdaQueryWrapper<SportOrder>()
+                    .eq(SportOrder::getStatus, 0)
+                    .lt(SportOrder::getCreateTime, deadline)
+                    .gt(SportOrder::getId, cursor)
+                    .orderByAsc(SportOrder::getId)
+                    .last("limit " + TIMEOUT_BATCH_SIZE));
+            if (orders == null || orders.isEmpty()) {
+                break;
+            }
+            for (SportOrder order : orders) {
+                cursor = order.getId();
+                try {
+                    if (transactionTemplate != null) {
+                        transactionTemplate.executeWithoutResult(status -> cancelInternal(order));
+                    } else {
+                        cancelInternal(order);
+                    }
+                } catch (Exception e) {
+                    log.error("超时订单取消失败，orderId={}", order.getId(), e);
+                }
+            }
+            if (orders.size() < TIMEOUT_BATCH_SIZE) {
+                break;
             }
         }
     }
@@ -270,17 +336,20 @@ public class OrderService {
                 cacheEvictionSupport.afterCommit(() -> productListCacheService.evictCategory(product.getCategoryId()));
             }
         }
-        // 退还订单使用的用户券：状态 2 → 1、清空使用时间，并回退券模板的核销数量
+        // 退还订单使用的用户券：CAS 校验状态 2 → 1 后清空使用时间，成功时才回退券模板核销数量
         if (org.springframework.util.StringUtils.hasText(order.getCouponIds())) {
             try {
                 Long userCouponId = Long.valueOf(order.getCouponIds());
                 UserCoupon uc = userCouponMapper.selectById(userCouponId);
                 if (uc != null && uc.getStatus() != null && uc.getStatus() == 2) {
-                    userCouponMapper.update(null, new LambdaUpdateWrapper<UserCoupon>()
+                    int ucUpdated = userCouponMapper.update(null, new LambdaUpdateWrapper<UserCoupon>()
                             .set(UserCoupon::getStatus, 1)
                             .set(UserCoupon::getUsedTime, null)
-                            .eq(UserCoupon::getId, userCouponId));
-                    couponMapper.decrUsedNum(uc.getCouponId(), 1);
+                            .eq(UserCoupon::getId, userCouponId)
+                            .eq(UserCoupon::getStatus, 2));
+                    if (ucUpdated > 0) {
+                        couponMapper.decrUsedNum(uc.getCouponId(), 1);
+                    }
                 }
             } catch (Exception e) {
                 log.warn("取消订单退还优惠券失败，orderId={}, couponIds={}", order.getId(), order.getCouponIds(), e);
@@ -407,13 +476,10 @@ public class OrderService {
     }
 
     /**
-     * 生成订单号：YD + 毫秒时间戳 + 4 位随机数。
-     *
-     * <p>同一毫秒内随机冲突由 uk_order_no 唯一索引兜底，本方法不做重试。</p>
+     * 生成订单号：YD + 雪花订单主键 id，确保全局唯一且零碰撞。
      */
-    private String orderNo() {
-        return "YD" + System.currentTimeMillis()
-                + String.format("%04d", ThreadLocalRandom.current().nextInt(10000));
+    private String orderNo(Long orderId) {
+        return "YD" + orderId;
     }
 
     /**

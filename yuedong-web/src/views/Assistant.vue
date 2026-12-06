@@ -31,7 +31,12 @@
             v-for="conv in conversations"
             :key="conv.id"
             :class="['conv-item', { active: conv.id === activeId }]"
+            role="button"
+            tabindex="0"
+            :aria-label="`打开会话：${conv.title}`"
             @click="openConversation(conv.id)"
+            @keyup.enter="openConversation(conv.id)"
+            @keyup.space.prevent="openConversation(conv.id)"
           >
             <div class="conv-title">{{ conv.title }}</div>
             <div class="conv-meta">
@@ -867,9 +872,221 @@ onMounted(async () => {
 }
 
 .hint {
-  color: #94a3b8;
-  font-size: 12px;
   margin-top: 8px;
+  color: var(--color-muted);
+  font-size: 11px;
+}
+
+/* 对话页沿用运动手记：会话索引为深色，回答区域保持纸张般的阅读感。 */
+.toolbar-actions {
+  color: var(--color-muted);
+}
+
+.chat-layout {
+  gap: 20px;
+}
+
+.conv-sidebar {
+  width: 250px;
+  height: calc(100svh - 245px);
+  max-height: 900px;
+  padding: 16px;
+  background: var(--color-primary-deep);
+  border: 0;
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-2);
+}
+
+.conv-list {
+  scrollbar-width: thin;
+}
+
+.conv-item {
+  padding: 12px;
+  border-radius: var(--radius-sm);
+}
+
+.conv-item:hover {
+  background: rgba(247, 244, 233, 0.07);
+}
+
+.conv-item.active {
+  background: var(--color-accent);
+  border-color: var(--color-accent);
+}
+
+.conv-title {
+  color: var(--color-on-dark);
+  font-size: 12px;
+}
+
+.conv-meta,
+.conv-empty {
+  color: var(--color-on-dark-muted);
+}
+
+.conv-item.active .conv-title,
+.conv-item.active .conv-meta {
+  color: var(--color-primary-deep);
+}
+
+.conv-item:focus-within .conv-actions,
+.conv-item:focus-visible .conv-actions {
+  opacity: 1;
+}
+
+.conv-actions .el-button {
+  color: inherit;
+}
+
+.chat-card {
+  height: calc(100svh - 245px);
+  max-height: 900px;
+  padding: 26px;
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-1);
+}
+
+.messages {
+  padding: 8px 10px 20px;
+}
+
+.welcome {
+  position: relative;
+  padding: 40px 16px;
+  overflow: hidden;
+}
+
+.welcome::after {
+  content: "AI";
+  position: absolute;
+  z-index: 0;
+  right: 10px;
+  top: -38px;
+  color: rgba(23, 60, 48, 0.045);
+  font-family: var(--font-display);
+  font-size: 180px;
+  font-weight: 800;
+  line-height: 1;
+  pointer-events: none;
+}
+
+.welcome > * {
+  position: relative;
+  z-index: 1;
+}
+
+.welcome-title {
+  max-width: 440px;
+  color: var(--color-primary-deep);
+  font-family: var(--font-serif);
+  font-size: clamp(25px, 3vw, 36px);
+  font-weight: 600;
+  line-height: 1.4;
+  letter-spacing: -0.04em;
+}
+
+.welcome-sub {
+  margin-top: 14px;
+  color: var(--color-muted);
+}
+
+.suggestions {
+  max-width: 600px;
+  gap: 10px;
+}
+
+.suggestions .el-button {
+  margin: 0;
+  background: transparent;
+  border-color: var(--color-border-strong);
+  color: var(--color-primary);
+  text-align: left;
+}
+
+.suggestions .el-button:hover {
+  background: var(--color-accent-soft);
+  border-color: var(--color-accent);
+}
+
+.message-row {
+  margin-bottom: 18px;
+}
+
+.bubble {
+  max-width: min(78%, 760px);
+  padding: 14px 17px;
+  border-radius: var(--radius-md);
+  font-size: 13px;
+}
+
+.message-row.user .bubble {
+  background: var(--color-primary);
+  border-bottom-right-radius: 3px;
+  color: var(--color-on-dark);
+}
+
+.message-row.assistant .bubble {
+  background: var(--color-primary-soft);
+  border: 1px solid var(--color-border);
+  border-bottom-left-radius: 3px;
+}
+
+.think {
+  color: var(--color-muted);
+}
+
+.bubble-content :deep(th),
+.bubble-content :deep(td) {
+  border-color: var(--color-border-strong);
+}
+
+.bubble-content :deep(th) {
+  background: var(--color-surface-strong);
+}
+
+.step-name {
+  color: var(--color-accent-dark);
+}
+
+.step pre {
+  background: var(--color-primary-deep);
+  color: var(--color-on-dark);
+  border-radius: var(--radius-sm);
+}
+
+.composer {
+  gap: 12px;
+  padding-top: 18px;
+  border-top-color: var(--color-border);
+}
+
+.composer .el-button {
+  align-self: flex-end;
+  min-height: 46px;
+}
+
+.memory-hint,
+.memory-empty,
+.memory-meta {
+  color: var(--color-muted);
+}
+
+.memory-item {
+  padding: 14px;
+  background: var(--color-primary-soft);
+  border-color: var(--color-border);
+  border-radius: var(--radius-sm);
+}
+
+.memory-value {
+  color: var(--color-text);
+}
+
+@media (hover: none) {
+  .conv-actions {
+    opacity: 1;
+  }
 }
 
 @media (max-width: 900px) {

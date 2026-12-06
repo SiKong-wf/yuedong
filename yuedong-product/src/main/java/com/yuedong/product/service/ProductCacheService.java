@@ -8,6 +8,8 @@
 package com.yuedong.product.service;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.github.benmanes.caffeine.cache.Cache;
+import com.github.benmanes.caffeine.cache.Caffeine;
 import com.yuedong.common.exception.BizException;
 import com.yuedong.common.exception.ErrorCode;
 import com.yuedong.product.domain.entity.Product;
@@ -55,6 +57,11 @@ public class ProductCacheService {
     private final ProductCategoryMapper categoryMapper;
     private final Set<Long> rebuildingDetails = ConcurrentHashMap.newKeySet();
     private final Set<Long> rebuildingStocks = ConcurrentHashMap.newKeySet();
+    /** 商品基础详情本地缓存（TTL 5 秒，不含实时 stock/sold，库存仍直查 Redis）。 */
+    private final Cache<Long, ProductDetailCache> localDetailCache = Caffeine.newBuilder()
+            .maximumSize(1_000)
+            .expireAfterWrite(Duration.ofSeconds(5))
+            .build();
 
     public ProductCacheService(
             StringRedisTemplate redisTemplate,
@@ -90,7 +97,7 @@ public class ProductCacheService {
             stock = loadStockWithLock(productId);
         }
         if (stock == null) {
-            deleteQuietly(detailKey(productId));
+            evictDetail(productId);
             throw notFound();
         }
         return merge(detail, stock);
@@ -100,6 +107,7 @@ public class ProductCacheService {
      * 删除商品详情缓存。
      */
     public void evictDetail(Long productId) {
+        localDetailCache.invalidate(productId);
         deleteQuietly(detailKey(productId));
     }
 
@@ -119,13 +127,19 @@ public class ProductCacheService {
     }
 
     private ProductDetailCache readDetail(Long productId) {
+        ProductDetailCache local = localDetailCache.getIfPresent(productId);
+        if (local != null) {
+            return local;
+        }
         String key = detailKey(productId);
         String json = read(key);
         if (json == null) {
             return null;
         }
         try {
-            return objectMapper.readValue(json, ProductDetailCache.class);
+            ProductDetailCache detail = objectMapper.readValue(json, ProductDetailCache.class);
+            localDetailCache.put(productId, detail);
+            return detail;
         } catch (Exception e) {
             log.warn("商品详情缓存内容损坏，删除后回源 MySQL，key={}", key, e);
             deleteQuietly(key);
@@ -197,6 +211,7 @@ public class ProductCacheService {
         ProductDetailCache detail = toDetailCache(product, category);
         ProductStockCache stock = toStockCache(product);
         if (populateCache) {
+            localDetailCache.put(productId, detail);
             writeCache(detailKey(productId), detail, DETAIL_TTL.plusSeconds(ThreadLocalRandom.current().nextLong(0, 301)));
             writeCache(stockKey(productId), stock, STOCK_TTL);
         }

@@ -33,15 +33,15 @@ yuedong-product/src/main/java/com/yuedong/product/
 |---|---|---|
 | `product_category` | 分类（name/sort/status） | — |
 | `product` | 商品（category_id/name/cover_url/price/stock/sales/status） | — |
-| `coupon` | 券模板（discount_type/value/threshold/total/issue/used/user_limit/term/status） | — |
-| `user_coupon` | 用户券（user_id/coupon_id/request_id/状态/有效期） | `uk_request_id` |
+| `coupon` | 券模板（discount_type/value/total/issue/used/user_limit/term/status） | — |
+| `user_coupon` | 用户券（user_id/coupon_id/状态/有效期） | `PRIMARY(id)`（雪花主键） |
 | `sport_order` | 订单（order_no/request_id/user_id/金额/状态/coupon_ids） | `uk_order_no`、`uk_request_id` |
 | `sport_order_item` | 订单明细（商品快照/数量/金额） | — |
 
 状态：
 
 - `product.status`：1 上架 / 0 下架。
-- `coupon.status`：1 待发放 / 2 未开始 / 3 发放中 / 4 已结束 / 5 暂停（领券只认 3）。
+- `coupon.status`：1 待发放 / 2 发放中 / 3 暂停 / 4 已结束（领券只认 2）。
 - `user_coupon.status`：1 未使用 / 2 已使用 / 3 已过期。
 - `sport_order.status`：0 待支付 / 1 已支付 / 2 已取消（3 已完成、4 已退款为表结构预留）。
 
@@ -78,8 +78,8 @@ yuedong-product/src/main/java/com/yuedong/product/
 
 ```text
 1) Redis SET NX 锁  yuedong:lock:coupon:receive:{couponId}:{userId}  (5s)
-2) CouponMapper.incrIssueNum(couponId) 条件更新占名额（status=3 且 issue_num < total_num）
-3) user_coupon.request_id 唯一索引兜底，防重复落库
+2) CouponMapper.incrIssueNum(couponId) 条件更新占名额（status=2 且 issue_num < total_num）
+3) 雪花主键 id 落库（未来异步领券由入队前预生成 id 兜底防重）
 ```
 
 细节：
@@ -96,12 +96,10 @@ yuedong-product/src/main/java/com/yuedong/product/
 
 | discount_type | 规则 |
 |---|---|
-| 1 每满减 | `(total / max(threshold,1)) * discountValue` |
+| 1 无门槛立减 | 直接减 `discountValue` |
 | 2 折扣 | `discountValue` 为折扣率（如 80 表示 8 折）：`total * (100 - value) / 100` |
-| 3 无门槛立减 | 直接减 `discountValue` |
-| 4 满减 | 减 `discountValue`（需先满足 threshold） |
 
-所有类型最终受 `maxDiscountAmount` 上限约束（0 表示不限），且结果夹在 `[0, total]`。
+结果夹在 `[0, total]`。
 
 `calculateDiscount(coupon, total)` 在下单流程中被 `OrderService` 调用，前端下单页可复用同一套规则做本地预估。
 
@@ -111,8 +109,8 @@ yuedong-product/src/main/java/com/yuedong/product/
 |---|---|
 | `listAll()` | 全部券模板（按创建时间倒序） |
 | `createCoupon(dto)` | 新建券模板，issueNum/usedNum 置 0 |
-| `issue(id)` | 开始发放：status → 3，发放开始时间为空则补当前时间 |
-| `pause(id)` | 暂停发放：status → 5，已领取的券不受影响 |
+| `issue(id)` | 开始发放：status → 2，发放开始时间为空则补当前时间 |
+| `pause(id)` | 暂停发放：status → 3，已领取的券不受影响 |
 
 ## 6. OrderService
 

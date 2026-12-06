@@ -9,6 +9,8 @@ package com.yuedong.points.service;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.extension.service.impl.ServiceImpl;
+import com.github.benmanes.caffeine.cache.Cache;
+import com.github.benmanes.caffeine.cache.Caffeine;
 import com.yuedong.common.exception.BizException;
 import com.yuedong.common.exception.ErrorCode;
 import com.yuedong.points.domain.dto.SeasonFormDTO;
@@ -19,6 +21,7 @@ import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.time.Duration;
 import java.time.LocalDate;
 import java.time.format.DateTimeFormatter;
 import java.util.List;
@@ -33,7 +36,21 @@ import java.util.List;
 @RequiredArgsConstructor
 public class SeasonService extends ServiceImpl<SeasonMapper, Season> {
 
+    private static final String CURRENT_SEASON_KEY = "CURRENT";
+
     private final BoardArchiveService boardArchiveService;
+
+    /** 当前进行中赛季本地缓存（TTL 30 秒），避免每次查榜和发积分都查 sport_season 表。 */
+    private final Cache<String, Season> currentSeasonCache = Caffeine.newBuilder()
+            .maximumSize(1)
+            .expireAfterWrite(Duration.ofSeconds(30))
+            .build();
+
+    /** 按赛季 ID 缓存赛季元信息（TTL 1 分钟）。 */
+    private final Cache<Integer, Season> seasonByIdCache = Caffeine.newBuilder()
+            .maximumSize(100)
+            .expireAfterWrite(Duration.ofMinutes(1))
+            .build();
 
     /**
      * 取当前进行中的赛季（status=1，id 最大者）；不存在则按当前自然月自动创建。
@@ -41,15 +58,25 @@ public class SeasonService extends ServiceImpl<SeasonMapper, Season> {
      * <p>注意：自动创建失败（并发唯一键冲突）时会按名称回查，若另一事务尚未提交则可能返回 null。
      */
     public Season currentSeason() {
+        Season cached = currentSeasonCache.getIfPresent(CURRENT_SEASON_KEY);
+        if (cached != null) {
+            return cached;
+        }
         Season season = lambdaQuery()
                 .eq(Season::getStatus, 1)
                 .orderByDesc(Season::getId)
                 .last("limit 1")
                 .one();
-        if (season != null) {
-            return season;
+        if (season == null) {
+            season = createCurrentMonthSeason();
         }
-        return createCurrentMonthSeason();
+        if (season != null) {
+            currentSeasonCache.put(CURRENT_SEASON_KEY, season);
+            if (season.getId() != null) {
+                seasonByIdCache.put(season.getId(), season);
+            }
+        }
+        return season;
     }
 
     /**
@@ -61,10 +88,15 @@ public class SeasonService extends ServiceImpl<SeasonMapper, Season> {
         if (seasonId == null || seasonId == 0) {
             return currentSeason();
         }
+        Season cached = seasonByIdCache.getIfPresent(seasonId);
+        if (cached != null) {
+            return cached;
+        }
         Season season = getById(seasonId);
         if (season == null) {
             throw new BizException(ErrorCode.SEASON_NOT_FOUND, "赛季不存在");
         }
+        seasonByIdCache.put(seasonId, season);
         return season;
     }
 
@@ -127,6 +159,7 @@ public class SeasonService extends ServiceImpl<SeasonMapper, Season> {
         season.setStatus(1);
         try {
             save(season);
+            evictLocalCaches();
         } catch (DuplicateKeyException e) {
             throw new BizException(ErrorCode.CONFLICT, "赛季名称已存在");
         }
@@ -149,5 +182,11 @@ public class SeasonService extends ServiceImpl<SeasonMapper, Season> {
         }
         // 先归档前 N 名再改状态，保证「已结束」与「已归档」同时成立
         boardArchiveService.archiveAndClose(season);
+        evictLocalCaches();
+    }
+
+    private void evictLocalCaches() {
+        currentSeasonCache.invalidateAll();
+        seasonByIdCache.invalidateAll();
     }
 }

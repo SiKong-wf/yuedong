@@ -10,20 +10,57 @@
         <h2 class="page-title">我的订单</h2>
         <div style="color: #64748b">模拟支付订单，不会产生真实扣款</div>
       </div>
-      <el-select v-model="status" clearable placeholder="全部状态" style="width: 150px" @change="load">
-        <el-option label="待支付" :value="0" />
-        <el-option label="已支付" :value="1" />
-        <el-option label="已取消" :value="2" />
-        <el-option label="已完成" :value="3" />
-      </el-select>
+      <div class="status-tabs" role="tablist" aria-label="订单状态筛选">
+        <button
+          v-for="option in statusOptions"
+          :key="option.label"
+          type="button"
+          role="tab"
+          :aria-selected="status === option.value"
+          :class="['status-tab', { active: status === option.value }]"
+          @click="selectStatus(option.value)"
+        >
+          {{ option.label }}
+        </button>
+      </div>
     </div>
 
-    <div class="page-card">
+    <div class="summary-grid">
+      <article class="summary-card is-dark">
+        <span class="summary-label">当前结果</span>
+        <strong class="summary-value">{{ orders.length }}<small>单</small></strong>
+        <span class="summary-note">本页订单数量</span>
+      </article>
+      <article class="summary-card">
+        <span class="summary-label">待支付</span>
+        <strong class="summary-value">{{ orderStats.pending }}<small>单</small></strong>
+        <span class="summary-note">可继续模拟支付</span>
+      </article>
+      <article class="summary-card">
+        <span class="summary-label">已支付</span>
+        <strong class="summary-value">{{ orderStats.paid }}<small>单</small></strong>
+        <span class="summary-note">本页已完成支付</span>
+      </article>
+      <article class="summary-card">
+        <span class="summary-label">已取消</span>
+        <strong class="summary-value">{{ orderStats.cancelled }}<small>单</small></strong>
+        <span class="summary-note">库存与优惠券已退回</span>
+      </article>
+    </div>
+
+    <section class="page-card">
+      <div class="page-section-head">
+        <div>
+          <span class="section-kicker">ORDER LEDGER</span>
+          <h3>订单明细</h3>
+        </div>
+        <span>共 {{ page.total }} 单</span>
+      </div>
       <el-table :data="orders" empty-text="还没有订单">
         <el-table-column prop="orderNo" label="订单号" min-width="220">
           <template #default="{ row }">
-            <span>{{ row.orderNo }}</span>
-            <el-tag v-if="row.seckillId" type="danger" size="small" style="margin-left: 6px">秒杀</el-tag>
+            <span class="order-no">{{ row.orderNo }}</span>
+            <span v-if="row.seckillId" class="legacy-note">秒杀</span>
           </template>
         </el-table-column>
         <el-table-column label="商品" min-width="220">
@@ -35,8 +72,8 @@
         </el-table-column>
         <el-table-column label="金额" width="150">
           <template #default="{ row }">
-            <div>应付：¥{{ yuan(row.payAmount) }}</div>
-            <div style="color: #94a3b8; font-size: 12px">优惠 ¥{{ yuan(row.discountAmount) }}</div>
+            <div class="money">¥{{ yuan(row.payAmount) }}</div>
+            <div class="order-discount">优惠 ¥{{ yuan(row.discountAmount) }}</div>
           </template>
         </el-table-column>
         <el-table-column label="状态" width="100">
@@ -45,17 +82,17 @@
           </template>
         </el-table-column>
         <el-table-column prop="createTime" label="创建时间" min-width="170" />
-        <el-table-column label="操作" width="170">
+        <el-table-column label="操作" width="180">
           <template #default="{ row }">
-            <template v-if="row.status === 0">
+            <div v-if="row.status === 0" class="action-group">
               <el-button text type="success" @click="pay(row)">模拟支付</el-button>
               <el-button text type="danger" @click="cancel(row)">取消</el-button>
-            </template>
-            <span v-else style="color: #94a3b8">-</span>
+            </div>
+            <span v-else class="order-placeholder">—</span>
           </template>
         </el-table-column>
       </el-table>
-      <div style="display: flex; justify-content: flex-end; margin-top: 16px">
+      <div class="table-pagination">
         <el-pagination
           v-model:current-page="page.pageNo"
           v-model:page-size="page.pageSize"
@@ -64,20 +101,39 @@
           @current-change="load"
         />
       </div>
-    </div>
+    </section>
   </div>
 </template>
 
 <script setup>
 // 我的订单页组件职责：按状态分页展示订单，对待支付订单提供模拟支付与取消。
 // 关键状态：orders（当前页订单）、status（状态过滤：0 待支付、1 已支付、2 已取消、3 已完成）、page（分页参数）。
-import { onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref } from 'vue'
 import { ElMessage } from 'element-plus'
 import { cancelOrder, getOrders, payOrder } from '../api'
 
 const orders = ref([])
 const status = ref(null)
 const page = reactive({ pageNo: 1, pageSize: 10, total: 0 })
+const statusOptions = [
+  { label: '全部', value: null },
+  { label: '待支付', value: 0 },
+  { label: '已支付', value: 1 },
+  { label: '已取消', value: 2 },
+  { label: '已完成', value: 3 }
+]
+const orderStats = computed(() => ({
+  pending: orders.value.filter((row) => row.status === 0).length,
+  paid: orders.value.filter((row) => row.status === 1 || row.status === 3).length,
+  cancelled: orders.value.filter((row) => row.status === 2).length
+}))
+
+function selectStatus(value) {
+  if (status.value === value) return
+  status.value = value
+  page.pageNo = 1
+  load()
+}
 
 // 金额格式化：后端以分为单位存储，展示时换算为元并保留两位小数
 function yuan(fen) {
@@ -121,3 +177,23 @@ async function cancel(row) {
 
 onMounted(load)
 </script>
+
+<style scoped>
+.order-no {
+  color: var(--color-primary-deep);
+  font-family: var(--font-display);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.01em;
+}
+.order-discount,
+.order-placeholder {
+  color: var(--color-muted);
+  font-size: 11px;
+}
+.table-pagination {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 18px;
+}
+</style>

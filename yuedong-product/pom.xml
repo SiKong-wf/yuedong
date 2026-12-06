@@ -36,6 +36,11 @@
             <groupId>org.springframework.boot</groupId>
             <artifactId>spring-boot-starter-data-redis</artifactId>
         </dependency>
+        <!-- Caffeine：秒杀/优惠券元信息、MQ上下文及商品只读多级缓存 -->
+        <dependency>
+            <groupId>com.github.ben-manes.caffeine</groupId>
+            <artifactId>caffeine</artifactId>
+        </dependency>
         <!-- Redisson：分类商品缓存重建分布式锁，自动装配 RedissonClient -->
         <dependency>
             <groupId>org.redisson</groupId>

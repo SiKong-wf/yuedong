@@ -402,10 +402,8 @@ Redis 不可用时限流 fail-open（放行）。
 | --- | --- | --- |
 | `id` | long | 券模板 id |
 | `name` | string | 券名 |
-| `discountType` | int | 1 每满减、2 折扣、3 无门槛立减、4 满减 |
-| `discountValue` | int | 优惠值；满减为金额（分），折扣为折扣率（80 表示 8 折） |
-| `thresholdAmount` | int | 使用门槛（分） |
-| `maxDiscountAmount` | int | 最高优惠（分），0 表示不限 |
+| `discountType` | int | 1 无门槛、2 折扣 |
+| `discountValue` | int | 优惠值；无门槛为金额（分），折扣为折扣率（80 表示 8 折） |
 | `termDays` | int | 领取后有效天数 |
 | `issueBeginTime` | string | 发放开始时间，`yyyy-MM-dd HH:mm:ss`，可为 null |
 | `issueEndTime` | string | 发放结束时间，可为 null |
@@ -423,10 +421,8 @@ Redis 不可用时限流 fail-open（放行）。
 | `id` | long | 用户券 id（下单时作为 `userCouponId`） |
 | `couponId` | long | 券模板 id |
 | `name` | string | 券名 |
-| `discountType` | int | 优惠类型 |
+| `discountType` | int | 优惠类型（1 无门槛、2 折扣） |
 | `discountValue` | int | 优惠值 |
-| `thresholdAmount` | int | 使用门槛（分） |
-| `maxDiscountAmount` | int | 最高优惠（分） |
 | `termBeginTime` | string | 本张券生效时间，`yyyy-MM-dd HH:mm:ss` |
 | `termEndTime` | string | 本张券失效时间，`yyyy-MM-dd HH:mm:ss` |
 | `status` | int | 1 未使用、2 已使用、3 已过期 |
@@ -1977,7 +1973,7 @@ Redis 不可用时限流 fail-open（放行）。
 
 **请求参数**：无。
 
-**响应字段（data = array\<CouponVO\>）**：见 §1.6.13。仅返回 `status=3` 且当前时间处于发放窗口内的券；`received` 表示当前用户是否已领过，`available` 表示是否还有余量。
+**响应字段（data = array\<CouponVO\>）**：见 §1.6.13。仅返回 `status=2` 且当前时间处于发放窗口内的券；`received` 表示当前用户是否已领过，`available` 表示是否还有余量。
 
 **成功示例**
 
@@ -1988,18 +1984,16 @@ Redis 不可用时限流 fail-open（放行）。
   "data": [
     {
       "id": 7001,
-      "name": "满 100 减 10",
-      "discountType": 4,
+      "name": "无门槛 10 元券",
+      "discountType": 1,
       "discountValue": 1000,
-      "thresholdAmount": 10000,
-      "maxDiscountAmount": 0,
       "termDays": 30,
       "issueBeginTime": "2026-11-01 00:00:00",
       "issueEndTime": "2026-11-30 23:59:59",
       "totalNum": 1000,
       "issueNum": 236,
       "userLimit": 1,
-      "status": 3,
+      "status": 2,
       "received": false,
       "available": true
     }
@@ -2051,7 +2045,7 @@ Redis 不可用时限流 fail-open（放行）。
 | --- | --- |
 | 401 | 未登录 |
 | 409 | 超出每人限领数量；优惠券已领完；尚未开始发放；发放已结束 |
-| 40404 | 优惠券不存在或未发放（status≠3） |
+| 40404 | 优惠券不存在或未发放（status≠2） |
 | 42900 | 同一用户同一券 5 秒内重复领取，被 Redis 短锁拦截 |
 
 ---
@@ -2088,11 +2082,9 @@ Redis 不可用时限流 fail-open（放行）。
       {
         "id": 8001,
         "couponId": 7001,
-        "name": "满 100 减 10",
-        "discountType": 4,
+        "name": "无门槛 10 元券",
+        "discountType": 1,
         "discountValue": 1000,
-        "thresholdAmount": 10000,
-        "maxDiscountAmount": 0,
         "termBeginTime": "2026-11-24 10:00:00",
         "termEndTime": "2026-12-24 10:00:00",
         "status": 1
@@ -2132,18 +2124,16 @@ Redis 不可用时限流 fail-open（放行）。
   "data": [
     {
       "id": 7001,
-      "name": "满 100 减 10",
-      "discountType": 4,
+      "name": "无门槛 10 元券",
+      "discountType": 1,
       "discountValue": 1000,
-      "thresholdAmount": 10000,
-      "maxDiscountAmount": 0,
       "termDays": 30,
       "issueBeginTime": "2026-11-01 00:00:00",
       "issueEndTime": "2026-11-30 23:59:59",
       "totalNum": 1000,
       "issueNum": 236,
       "userLimit": 1,
-      "status": 3,
+      "status": 2,
       "received": null,
       "available": null
     }
@@ -2173,10 +2163,8 @@ Redis 不可用时限流 fail-open（放行）。
 | 字段 | 类型 | 必填 | 说明 | 校验/默认值 |
 | --- | --- | --- | --- | --- |
 | `name` | string | 是 | 券名 | `@NotBlank` |
-| `discountType` | int | 是 | 1 每满减、2 折扣、3 无门槛立减、4 满减 | `@NotNull` |
+| `discountType` | int | 是 | 1 无门槛、2 折扣 | `@NotNull` |
 | `discountValue` | int | 是 | 优惠值（分；折扣时为折扣率） | `@NotNull` |
-| `thresholdAmount` | int | 否 | 使用门槛（分） | 默认 0 |
-| `maxDiscountAmount` | int | 否 | 最高优惠（分），0 不限 | 默认 0 |
 | `totalNum` | int | 是 | 发放总量 | `@NotNull` |
 | `userLimit` | int | 是 | 每人限领 | `@NotNull` |
 | `issueBeginTime` | string | 否 | 发放开始时间，`yyyy-MM-dd HH:mm:ss` | — |
@@ -2184,7 +2172,7 @@ Redis 不可用时限流 fail-open（放行）。
 | `termDays` | int | 否 | 领取后有效天数 | 默认 30 |
 | `termBeginTime` | string | 否 | 固定有效期开始，`yyyy-MM-dd HH:mm:ss` | — |
 | `termEndTime` | string | 否 | 固定有效期结束，`yyyy-MM-dd HH:mm:ss` | — |
-| `status` | int | 否 | 初始状态 | 默认 3（发放中） |
+| `status` | int | 否 | 初始状态 | 默认 2（发放中） |
 
 **响应字段（data = null）**
 
@@ -2236,7 +2224,7 @@ Redis 不可用时限流 fail-open（放行）。
 {"code":200,"msg":"OK","data":null}
 ```
 
-**行为说明**：状态置为 `3`（发放中）；若 `issueBeginTime` 为空则补为当前时间，已有值则保留。
+**行为说明**：状态置为 `2`（发放中）；若 `issueBeginTime` 为空则补为当前时间，已有值则保留。
 
 **主要错误**
 
@@ -2274,7 +2262,7 @@ Redis 不可用时限流 fail-open（放行）。
 {"code":200,"msg":"OK","data":null}
 ```
 
-**行为说明**：状态置为 `5`（暂停）；暂停后用户无法再领取，已领取的券仍可正常使用。
+**行为说明**：状态置为 `3`（暂停）；暂停后用户无法再领取，已领取的券仍可正常使用。
 
 **主要错误**
 
@@ -2688,10 +2676,9 @@ data: {...}
 | 值 | 名称 | 说明 |
 | --- | --- | --- |
 | 1 | 待发放 | 实体注释定义 |
-| 2 | 未开始 | 实体注释定义 |
-| 3 | 发放中 | 当前服务实际使用；可被领取 |
+| 2 | 发放中 | 当前服务实际使用；可被领取 |
+| 3 | 暂停 | 当前服务实际使用；不可再领取 |
 | 4 | 已结束 | 实体注释定义 |
-| 5 | 暂停 | 当前服务实际使用；不可再领取 |
 
 ### 7.5 用户券状态（`user_coupon.status`）
 
@@ -2723,7 +2710,7 @@ data: {...}
 | 赛季状态 `season.status` | 0 未开始、1 进行中、2 已结束 |
 | 商品状态 `product.status` | 0 下架、1 上架 |
 | 商品分类状态 `product_category.status` | 0 停用、1 启用 |
-| 优惠类型 `coupon.discount_type` | 1 每满减、2 折扣、3 无门槛立减、4 满减 |
+| 优惠类型 `coupon.discount_type` | 1 无门槛立减、2 折扣 |
 | 用户状态 `yd_user.status` | 0 禁用、1 启用（不对外返回） |
 
 ---
@@ -2737,7 +2724,7 @@ data: {...}
 | 运动记录提交 | `clientRecordNo` | `sport_record` 唯一索引 `(user_id, client_record_no)` | 返回 `40001` |
 | 积分入账 | `bizKey` | `sport_points_record` 唯一索引 `(user_id, biz_key)`；运动 `sport:{recordId}`、签到 `sign:{date}`、扣回 `adjust:{recordId}` | 已存在则忽略 |
 | 下单 | `requestId` | 先按 `(userId, requestId)` 查询；`sport_order` 唯一索引 `uk_request_id` 兜底 | 返回首次创建的订单 |
-| 领券 | `user_coupon.request_id` | 每次领取由服务端生成 UUID；唯一索引兜底 | 数据库拒绝重复插入 |
+| 领券 | `user_coupon.id`（雪花主键） | 落库前生成雪花主键 `id`；未来异步 MQ 领券由主键冲突兜底幂等 | — |
 | Agent 对话 | `client_message_id` | Memory Service 会话内去重 | 返回 409 |
 
 ### 8.2 日积分上限
@@ -2754,7 +2741,7 @@ data: {...}
 
 1. **Redis 短锁**：key 为 `yuedong:lock:coupon:receive:{couponId}:{userId}`，`setIfAbsent` 5 秒过期；获取失败返回 `42900`（领取过于频繁）。
 2. **条件更新占名额**：`CouponMapper.incrIssueNum` 要求券处于发放中且未超总量，返回 0 表示已领完，返回 `409`。
-3. **唯一索引兜底**：`user_coupon.request_id` 唯一索引防止同一请求重复落库。
+3. **雪花主键兜底**：`user_coupon.id` 由发券侧生成雪花 ID，未来切异步 MQ 领券时可直接靠主键冲突防重复落库。
 
 Redis 锁在事务完成后释放（`afterCompletion`），避免其他线程在数据提交前读到旧计数。
 
@@ -2804,7 +2791,7 @@ Redis 锁在事务完成后释放（`afterCompletion`），避免其他线程在
 2. **错误码 40003 未使用**：`ErrorCode.DAILY_POINTS_LIMIT` 已定义，但积分服务达到日上限时采用静默截断，不抛出该错误码。
 3. **领券中心匿名访问差异**：`CouponService.available()` 支持未登录浏览（`received` 全为 false），但网关未把 `/api/user-coupons/**` 列入公开路径，实际必须登录。
 4. **订单状态 3/4 未流转**：`3 已完成`、`4 已退款` 仅存在于状态说明与注释中，当前没有接口会把订单改为这两个状态。
-5. **优惠券状态 1/2/4 未主动写入**：实体注释定义了 1 待发放、2 未开始、4 已结束，但当前服务只写入 3 发放中与 5 暂停；创建时默认 3。
+5. **优惠券状态 1/4 未主动写入**：实体注释定义了 1 待发放、4 已结束，但当前服务只写入 2 发放中与 3 暂停；创建时默认 2。
 6. **用户券状态 3 未主动写入**：查询支持按「3 已过期」筛选，但没有定时任务把过期券状态改为 3。
 7. **内部接口不经网关**：`/internal/users` 没有网关路由，外部无法通过 8080 访问；仅供服务间 Feign 调用。
 8. **`GET /api/user-coupons/available` 的可选登录行为**：由于网关前置鉴权，实际调用始终带用户身份，`received` 会按当前用户计算。

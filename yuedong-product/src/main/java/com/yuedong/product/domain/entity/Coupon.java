@@ -17,14 +17,13 @@ import java.time.LocalDateTime;
 /**
  * 优惠券模板实体。
  *
- * <p>字段含义：name 券名；discountType 优惠类型（1 每满减 / 2 折扣 / 3 无门槛立减 / 4 满减）；
- * discountValue 优惠值（满减为金额分，折扣为折扣率，如 80 表示 8 折）；
- * thresholdAmount 使用门槛（分）；maxDiscountAmount 最高优惠金额（分，0 表示不限制）；
+ * <p>字段含义：name 券名；discountType 优惠类型（1 无门槛 / 2 折扣）；
+ * discountValue 优惠值（无门槛为减免金额分，折扣为折扣率，如 80 表示 8 折）；
  * totalNum 发放总量；issueNum 已发放数量；usedNum 已核销数量；userLimit 每人限领数量；
  * issueBeginTime/issueEndTime 发放时间窗口；termDays 领取后有效天数；
- * termBeginTime/termEndTime 固定有效期；status 状态（1 待发放 / 2 未开始 / 3 发放中 / 4 已结束 / 5 暂停）。</p>
+ * termBeginTime/termEndTime 固定有效期；status 状态（1 待发放 / 2 发放中 / 3 暂停 / 4 已结束）。</p>
  *
- * <p>关键约束：本服务只使用 status = 3（发放中）与 status = 5（暂停）两个状态；
+ * <p>关键约束：本服务只使用 status = 2（发放中）与 status = 3（暂停）两个状态；
  * issueNum、usedNum 只能通过 CouponMapper 的原子 SQL 增减，保证不超发、计数不为负。</p>
  */
 @Data
@@ -35,8 +34,6 @@ public class Coupon {
     private String name;
     private Integer discountType;
     private Integer discountValue;
-    private Integer thresholdAmount;
-    private Integer maxDiscountAmount;
     private Integer totalNum;
     private Integer issueNum;
     private Integer usedNum;

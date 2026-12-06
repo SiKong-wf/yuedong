@@ -31,14 +31,19 @@ import com.yuedong.user.domain.vo.AvatarVO;
 import com.yuedong.user.domain.vo.LoginVO;
 import com.yuedong.user.domain.vo.UserVO;
 import com.yuedong.user.mapper.UserMapper;
-import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.dao.DuplicateKeyException;
+import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.util.StringUtils;
 import org.springframework.web.multipart.MultipartFile;
 
+import java.time.Duration;
 import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
@@ -48,13 +53,31 @@ import java.util.Locale;
  * 表对应 yd_user，主键为雪花 id；本类继承 ServiceImpl 仅为复用单表 CRUD，
  * 对外暴露的业务方法都围绕“账号 + 登录态”展开。
  */
+@Slf4j
 @Service
-@RequiredArgsConstructor
 public class UserService extends ServiceImpl<UserMapper, User> {
 
     private final PasswordEncoder passwordEncoder;
     private final JwtProperties jwtProperties;
     private final OssStorageService ossStorageService;
+    private final StringRedisTemplate redisTemplate;
+
+    public UserService(PasswordEncoder passwordEncoder,
+                       JwtProperties jwtProperties,
+                       OssStorageService ossStorageService) {
+        this(passwordEncoder, jwtProperties, ossStorageService, null);
+    }
+
+    @Autowired
+    public UserService(PasswordEncoder passwordEncoder,
+                       JwtProperties jwtProperties,
+                       OssStorageService ossStorageService,
+                       @Autowired(required = false) StringRedisTemplate redisTemplate) {
+        this.passwordEncoder = passwordEncoder;
+        this.jwtProperties = jwtProperties;
+        this.ossStorageService = ossStorageService;
+        this.redisTemplate = redisTemplate;
+    }
 
     /**
      * 登录：按用户名查询用户，校验启用状态与 BCrypt 密码后签发 JWT。
@@ -160,7 +183,7 @@ public class UserService extends ServiceImpl<UserMapper, User> {
     }
 
     /**
-     * 修改当前登录用户密码：校验旧密码后，新密码 BCrypt 加密落库。
+     * 修改当前登录用户密码：校验旧密码后，新密码 BCrypt 加密落库，并在事务提交后吊销历史 JWT。
      */
     @Transactional
     public void changePassword(ChangePasswordDTO dto) {
@@ -173,6 +196,7 @@ public class UserService extends ServiceImpl<UserMapper, User> {
                 .set(User::getPassword, passwordEncoder.encode(dto.getNewPassword()))
                 .eq(User::getId, userId)
                 .update();
+        revokeTokensAfterCommit(userId, System.currentTimeMillis() + 1L);
     }
 
     /**
@@ -196,7 +220,7 @@ public class UserService extends ServiceImpl<UserMapper, User> {
 
     /**
      * 管理端修改用户状态。
-     * 约束：仅允许 0/1；管理员不能禁用自己的账号，避免把自己锁在系统外。
+     * 约束：仅允许 0/1；管理员不能禁用自己的账号，避免把自己锁在系统外；禁用时立即吊销存量 JWT。
      */
     @Transactional
     public void updateStatus(Long id, UpdateStatusDTO dto) {
@@ -213,11 +237,14 @@ public class UserService extends ServiceImpl<UserMapper, User> {
                 .set(User::getStatus, status)
                 .eq(User::getId, id)
                 .update();
+        // 禁用期间置为 MAX_VALUE 拒绝一切已签发 token；重新启用时置为当前时刻，旧 token 仍不可复用但新登录可正常通行
+        long invalidAfter = status == 0 ? Long.MAX_VALUE : System.currentTimeMillis();
+        revokeTokensAfterCommit(id, invalidAfter);
     }
 
     /**
      * 管理端修改用户角色。
-     * 约束：仅允许 USER/ADMIN；管理员不能把自己降级为普通用户。
+     * 约束：仅允许 USER/ADMIN；管理员不能把自己降级为普通用户；角色变更后吊销旧角色 JWT 迫使重新登录。
      */
     @Transactional
     public void updateRole(Long id, UpdateRoleDTO dto) {
@@ -234,6 +261,35 @@ public class UserService extends ServiceImpl<UserMapper, User> {
                 .set(User::getRole, role)
                 .eq(User::getId, id)
                 .update();
+        revokeTokensAfterCommit(id, System.currentTimeMillis() + 1L);
+    }
+
+    /**
+     * 在数据库事务提交后向 Redis 写入该用户的 token 吊销水位线，TTL 对齐 JWT 最大有效期。
+     */
+    private void revokeTokensAfterCommit(Long userId, long invalidAfterMillis) {
+        if (redisTemplate == null || userId == null) {
+            return;
+        }
+        Runnable action = () -> {
+            long ttlMinutes = jwtProperties.getExpireMinutes() > 0 ? jwtProperties.getExpireMinutes() : 10080L;
+            String key = JwtUtils.INVALID_AFTER_KEY_PREFIX + userId;
+            try {
+                redisTemplate.opsForValue().set(key, String.valueOf(invalidAfterMillis), Duration.ofMinutes(ttlMinutes));
+            } catch (Exception e) {
+                log.warn("写入用户 JWT 吊销水位线失败，userId={}", userId, e);
+            }
+        };
+        if (TransactionSynchronizationManager.isSynchronizationActive()) {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCommit() {
+                    action.run();
+                }
+            });
+        } else {
+            action.run();
+        }
     }
 
     /**

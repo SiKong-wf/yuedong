@@ -227,36 +227,33 @@ CREATE TABLE IF NOT EXISTS `product`
 -- 优惠券模板
 CREATE TABLE IF NOT EXISTS `coupon`
 (
-    `id`                   bigint      NOT NULL COMMENT '优惠券id',
-    `name`                 varchar(50) NOT NULL COMMENT '优惠券名称',
-    `discount_type`        tinyint     NOT NULL COMMENT '折扣类型：1每满减 2折扣 3无门槛 4满减',
-    `discount_value`       int         NOT NULL COMMENT '折扣值，满减存金额（分），折扣存折扣率',
-    `threshold_amount`     int         NOT NULL DEFAULT 0 COMMENT '使用门槛，分',
-    `max_discount_amount`  int         NOT NULL DEFAULT 0 COMMENT '最高优惠金额，分，0不限制',
-    `total_num`            int         NOT NULL DEFAULT 0 COMMENT '总数量',
-    `issue_num`            int         NOT NULL DEFAULT 0 COMMENT '已发放数量',
-    `used_num`             int         NOT NULL DEFAULT 0 COMMENT '已使用数量',
-    `user_limit`           int         NOT NULL DEFAULT 1 COMMENT '每人限领数量',
-    `issue_begin_time`     datetime    DEFAULT NULL COMMENT '发放开始时间',
-    `issue_end_time`       datetime    DEFAULT NULL COMMENT '发放结束时间',
-    `term_days`            int         NOT NULL DEFAULT 0 COMMENT '有效期天数，0表示使用固定有效期',
-    `term_begin_time`      datetime    DEFAULT NULL COMMENT '有效期开始时间',
-    `term_end_time`        datetime    DEFAULT NULL COMMENT '有效期结束时间',
-    `status`               tinyint     NOT NULL DEFAULT 1 COMMENT '状态：1待发放 2未开始 3发放中 4已结束 5暂停',
-    `create_time`          datetime    NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
-    `update_time`          datetime    NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
+    `id`               bigint      NOT NULL COMMENT '优惠券id',
+    `name`             varchar(50) NOT NULL COMMENT '优惠券名称',
+    `discount_type`    tinyint     NOT NULL COMMENT '折扣类型：1无门槛 2折扣',
+    `discount_value`   int         NOT NULL COMMENT '折扣值：无门槛存减免金额（分），折扣存折扣率（如80表示8折）',
+    `total_num`        int         NOT NULL DEFAULT 0 COMMENT '总数量',
+    `issue_num`        int         NOT NULL DEFAULT 0 COMMENT '已发放数量',
+    `used_num`         int         NOT NULL DEFAULT 0 COMMENT '已使用数量',
+    `user_limit`       int         NOT NULL DEFAULT 1 COMMENT '每人限领数量',
+    `issue_begin_time` datetime    DEFAULT NULL COMMENT '发放开始时间',
+    `issue_end_time`   datetime    DEFAULT NULL COMMENT '发放结束时间',
+    `term_days`        int         NOT NULL DEFAULT 0 COMMENT '有效期天数，0表示使用固定有效期',
+    `term_begin_time`  datetime    DEFAULT NULL COMMENT '有效期开始时间',
+    `term_end_time`    datetime    DEFAULT NULL COMMENT '有效期结束时间',
+    `status`           tinyint     NOT NULL DEFAULT 1 COMMENT '状态：1待发放 2发放中 3暂停 4已结束',
+    `create_time`      datetime    NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
+    `update_time`      datetime    NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
     PRIMARY KEY (`id`),
     KEY `idx_status_issue` (`status`, `issue_begin_time`)
 ) ENGINE = InnoDB
   DEFAULT CHARSET = utf8mb4 COMMENT ='优惠券';
 
--- 用户优惠券
+-- 用户优惠券：id 采用雪花主键；若未来切为 MQ 异步发券，在入队前预生成 id 即可直接以主键实现幂等
 CREATE TABLE IF NOT EXISTS `user_coupon`
 (
     `id`              bigint   NOT NULL COMMENT '用户券id',
     `user_id`         bigint   NOT NULL COMMENT '用户id',
     `coupon_id`       bigint   NOT NULL COMMENT '优惠券id',
-    `request_id`      varchar(64) DEFAULT NULL COMMENT '领券请求id，MQ消费幂等',
     `term_begin_time` datetime DEFAULT NULL COMMENT '有效期开始时间',
     `term_end_time`   datetime DEFAULT NULL COMMENT '有效期结束时间',
     `used_time`       datetime DEFAULT NULL COMMENT '使用时间',
@@ -264,7 +261,6 @@ CREATE TABLE IF NOT EXISTS `user_coupon`
     `create_time`     datetime NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
     `update_time`     datetime NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
     PRIMARY KEY (`id`),
-    UNIQUE KEY `uk_request_id` (`request_id`),
     KEY `idx_user_status` (`user_id`, `status`),
     KEY `idx_coupon_id` (`coupon_id`)
 ) ENGINE = InnoDB

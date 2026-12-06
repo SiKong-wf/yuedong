@@ -31,10 +31,10 @@ import com.yuedong.product.mapper.SportOrderItemMapper;
 import com.yuedong.product.mapper.SportOrderMapper;
 import com.yuedong.product.mq.SeckillMqCallbackRegistrar;
 import com.yuedong.product.service.SeckillCacheService.SeckillInfoCache;
-import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.amqp.rabbit.connection.CorrelationData;
 import org.springframework.amqp.rabbit.core.RabbitTemplate;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -55,7 +55,6 @@ import java.util.stream.Collectors;
  */
 @Slf4j
 @Service
-@RequiredArgsConstructor
 public class SeckillService {
 
     private final SeckillProductMapper seckillProductMapper;
@@ -64,6 +63,34 @@ public class SeckillService {
     private final SportOrderItemMapper orderItemMapper;
     private final SeckillCacheService seckillCacheService;
     private final RabbitTemplate rabbitTemplate;
+    private final CacheEvictionSupport cacheEvictionSupport;
+
+    public SeckillService(SeckillProductMapper seckillProductMapper,
+                          ProductMapper productMapper,
+                          SportOrderMapper orderMapper,
+                          SportOrderItemMapper orderItemMapper,
+                          SeckillCacheService seckillCacheService,
+                          RabbitTemplate rabbitTemplate) {
+        this(seckillProductMapper, productMapper, orderMapper, orderItemMapper,
+                seckillCacheService, rabbitTemplate, new CacheEvictionSupport());
+    }
+
+    @Autowired
+    public SeckillService(SeckillProductMapper seckillProductMapper,
+                          ProductMapper productMapper,
+                          SportOrderMapper orderMapper,
+                          SportOrderItemMapper orderItemMapper,
+                          SeckillCacheService seckillCacheService,
+                          RabbitTemplate rabbitTemplate,
+                          CacheEvictionSupport cacheEvictionSupport) {
+        this.seckillProductMapper = seckillProductMapper;
+        this.productMapper = productMapper;
+        this.orderMapper = orderMapper;
+        this.orderItemMapper = orderItemMapper;
+        this.seckillCacheService = seckillCacheService;
+        this.rabbitTemplate = rabbitTemplate;
+        this.cacheEvictionSupport = cacheEvictionSupport;
+    }
 
     /**
      * 管理端查询全部秒杀活动（按创建时间倒序）。
@@ -111,11 +138,14 @@ public class SeckillService {
         List<Long> validIds = validInfos.stream().map(SeckillInfoCache::getId).toList();
         Map<Long, Integer> stockMap = seckillCacheService.readStocksBatch(validIds);
         Long userId = UserContext.getUserId();
+        Map<Long, Integer> boughtMap = userId == null
+                ? Map.of()
+                : seckillCacheService.readUserBoughtBatch(validIds, userId);
 
         return validInfos.stream().map(info -> {
             Integer liveStock = stockMap.get(info.getId());
             int available = liveStock == null ? 0 : Math.max(liveStock, 0);
-            int bought = userId == null ? 0 : seckillCacheService.readUserBought(info.getId(), userId);
+            int bought = boughtMap.getOrDefault(info.getId(), 0);
             return toVO(info, available, bought);
         }).toList();
     }
@@ -163,7 +193,9 @@ public class SeckillService {
                 .eq(SeckillProduct::getId, seckillId));
 
         SeckillInfoCache info = toInfoCache(activity, product, 1);
-        seckillCacheService.preheat(info, activity.getAvailableStock(), ttlToBuffer(activity.getEndTime()));
+        int availableStock = activity.getAvailableStock();
+        Duration ttl = ttlToBuffer(activity.getEndTime());
+        cacheEvictionSupport.afterCommit(() -> seckillCacheService.preheat(info, availableStock, ttl));
     }
 
     /**
@@ -206,7 +238,7 @@ public class SeckillService {
         seckillProductMapper.update(null, new LambdaUpdateWrapper<SeckillProduct>()
                 .set(SeckillProduct::getStatus, 2)
                 .eq(SeckillProduct::getId, seckillId));
-        seckillCacheService.evictActivity(seckillId);
+        cacheEvictionSupport.afterCommit(() -> seckillCacheService.evictActivity(seckillId));
     }
 
     /**
@@ -245,6 +277,9 @@ public class SeckillService {
         if (quantity < 1) {
             throw new BizException(ErrorCode.BAD_REQUEST, "购买数量至少为1");
         }
+        if (seckillCacheService.isLocalSoldOut(seckillId)) {
+            throw new BizException(ErrorCode.CONFLICT, "商品已抢光");
+        }
         SeckillInfoCache info = loadInfo(seckillId);
         if (info == null || info.getStatus() == null || info.getStatus() != 1) {
             throw new BizException(ErrorCode.PRODUCT_NOT_FOUND, "秒杀活动不存在或未开启");
@@ -255,9 +290,6 @@ public class SeckillService {
         }
         if (now.isAfter(info.getEndTime())) {
             throw new BizException(ErrorCode.CONFLICT, "秒杀活动已结束");
-        }
-        if (seckillCacheService.isLocalSoldOut(seckillId)) {
-            throw new BizException(ErrorCode.CONFLICT, "商品已抢光");
         }
 
         int limit = info.getPerUserLimit() == null ? 1 : info.getPerUserLimit();
@@ -410,12 +442,17 @@ public class SeckillService {
         List<Long> productIds = activities.stream().map(SeckillProduct::getProductId).distinct().toList();
         Map<Long, Product> productMap = productMapper.selectBatchIds(productIds).stream()
                 .collect(Collectors.toMap(Product::getId, p -> p, (a, b) -> a));
+        List<Long> seckillIds = activities.stream().map(SeckillProduct::getId).toList();
+        Map<Long, Integer> stockMap = readLiveCache ? seckillCacheService.readStocksBatch(seckillIds) : Map.of();
         Long userId = readLiveCache ? UserContext.getUserId() : null;
+        Map<Long, Integer> boughtMap = userId == null
+                ? Map.of()
+                : seckillCacheService.readUserBoughtBatch(seckillIds, userId);
         return activities.stream().map(act -> {
             Product product = productMap.get(act.getProductId());
-            Integer liveStock = readLiveCache ? seckillCacheService.readStock(act.getId()) : null;
+            Integer liveStock = readLiveCache ? stockMap.get(act.getId()) : null;
             int available = liveStock != null ? Math.max(liveStock, 0) : act.getAvailableStock();
-            int bought = userId == null ? 0 : seckillCacheService.readUserBought(act.getId(), userId);
+            int bought = boughtMap.getOrDefault(act.getId(), 0);
             return toVO(toInfoCache(act, product, act.getStatus()), available, bought);
         }).toList();
     }

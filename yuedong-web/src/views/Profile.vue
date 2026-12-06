@@ -13,44 +13,59 @@
       </div>
     </div>
 
-    <div class="profile-grid">
-      <div class="page-card">
-        <h3 class="card-title">头像</h3>
-        <div class="avatar-row">
-          <UserAvatar :avatar="auth.user?.avatar" :name="displayName" :size="96" />
-          <div>
-            <el-upload accept="image/*" :show-file-list="false" :http-request="handleUpload">
-              <el-button type="success" :loading="uploading">上传头像</el-button>
-            </el-upload>
-            <div class="hint">支持 jpg、png 等图片格式，上传后立即生效</div>
+    <div class="profile-layout">
+      <aside class="profile-card">
+        <span class="section-kicker">MEMBER PROFILE</span>
+        <UserAvatar :avatar="auth.user?.avatar" :name="displayName" :size="112" />
+        <h3>{{ displayName }}</h3>
+        <p>@{{ auth.user?.username }}</p>
+        <span class="profile-role">{{ auth.isAdmin ? '管理员' : '运动成员' }}</span>
+        <el-upload accept="image/*" :show-file-list="false" :http-request="handleUpload">
+          <el-button type="success" :loading="uploading">更换头像</el-button>
+        </el-upload>
+        <div class="hint">支持 jpg、png 等图片格式，上传后立即生效</div>
+      </aside>
+
+      <div class="profile-settings">
+        <section class="page-card">
+          <div class="page-section-head">
+            <div>
+              <span class="section-kicker">DISPLAY NAME</span>
+              <h3>昵称</h3>
+            </div>
+            <span>展示在排行榜与个人动态中</span>
           </div>
-        </div>
-      </div>
+          <el-form :model="nicknameForm" label-position="top" @submit.prevent>
+            <el-form-item label="昵称">
+              <el-input v-model="nicknameForm.nickname" maxlength="30" show-word-limit placeholder="请输入昵称" />
+            </el-form-item>
+            <el-button type="success" :loading="savingNickname" @click="saveNickname">保存昵称</el-button>
+          </el-form>
+        </section>
 
-      <div class="page-card">
-        <h3 class="card-title">昵称</h3>
-        <el-form :model="nicknameForm" label-position="top" @submit.prevent>
-          <el-form-item label="昵称">
-            <el-input v-model="nicknameForm.nickname" maxlength="30" show-word-limit placeholder="请输入昵称" />
-          </el-form-item>
-          <el-button type="success" :loading="savingNickname" @click="saveNickname">保存昵称</el-button>
-        </el-form>
-      </div>
-
-      <div class="page-card">
-        <h3 class="card-title">修改密码</h3>
-        <el-form :model="passwordForm" label-position="top" @submit.prevent>
-          <el-form-item label="原密码">
-            <el-input v-model="passwordForm.oldPassword" type="password" show-password placeholder="请输入原密码" />
-          </el-form-item>
-          <el-form-item label="新密码">
-            <el-input v-model="passwordForm.newPassword" type="password" show-password maxlength="30" placeholder="6~30 个字符" />
-          </el-form-item>
-          <el-form-item label="确认新密码">
-            <el-input v-model="passwordForm.confirmPassword" type="password" show-password maxlength="30" placeholder="请再次输入新密码" />
-          </el-form-item>
-          <el-button type="warning" :loading="savingPassword" @click="savePassword">修改密码</el-button>
-        </el-form>
+        <section class="page-card">
+          <div class="page-section-head">
+            <div>
+              <span class="section-kicker">SECURITY</span>
+              <h3>修改密码</h3>
+            </div>
+            <span>建议使用 6~30 位且不与其他平台重复</span>
+          </div>
+          <el-form :model="passwordForm" label-position="top" @submit.prevent>
+            <el-form-item label="原密码">
+              <el-input v-model="passwordForm.oldPassword" type="password" show-password placeholder="请输入原密码" />
+            </el-form-item>
+            <div class="password-grid">
+              <el-form-item label="新密码">
+                <el-input v-model="passwordForm.newPassword" type="password" show-password maxlength="30" placeholder="6~30 个字符" />
+              </el-form-item>
+              <el-form-item label="确认新密码">
+                <el-input v-model="passwordForm.confirmPassword" type="password" show-password maxlength="30" placeholder="请再次输入新密码" />
+              </el-form-item>
+            </div>
+            <el-button type="warning" :loading="savingPassword" @click="savePassword">修改密码</el-button>
+          </el-form>
+        </section>
       </div>
     </div>
   </div>
@@ -133,25 +148,97 @@ async function savePassword() {
 </script>
 
 <style scoped>
-.profile-grid {
+.profile-layout {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
-  gap: 18px;
+  grid-template-columns: minmax(280px, 0.72fr) minmax(0, 1.28fr);
+  gap: 24px;
+  align-items: start;
 }
-
-.card-title {
-  margin: 0 0 16px;
-}
-
-.avatar-row {
+.profile-card {
+  position: sticky;
+  top: 112px;
   display: flex;
+  flex-direction: column;
   align-items: center;
-  gap: 18px;
+  padding: 38px 28px 30px;
+  overflow: hidden;
+  background: var(--color-primary-deep);
+  border-radius: var(--radius-lg);
+  color: var(--color-on-dark);
+  text-align: center;
 }
-
-.hint {
-  margin-top: 8px;
-  color: #94a3b8;
+.profile-card::after {
+  content: "";
+  position: absolute;
+  right: -70px;
+  bottom: -70px;
+  width: 190px;
+  height: 190px;
+  border: 1px solid rgba(247, 244, 233, 0.08);
+  border-radius: 50%;
+  box-shadow: 0 0 0 28px rgba(247, 244, 233, 0.025), 0 0 0 56px rgba(247, 244, 233, 0.02);
+  pointer-events: none;
+}
+.profile-card .section-kicker {
+  margin-bottom: 28px;
+  color: var(--color-accent);
+}
+.profile-card h3 {
+  margin: 20px 0 4px;
+  font-family: var(--font-serif);
+  font-size: 28px;
+  font-weight: 600;
+  letter-spacing: -0.04em;
+}
+.profile-card p {
+  margin: 0;
+  color: var(--color-on-dark-muted);
+  font-family: var(--font-display);
   font-size: 12px;
+}
+.profile-role {
+  margin: 14px 0 26px;
+  padding: 3px 10px;
+  border: 1px solid rgba(247, 244, 233, 0.24);
+  border-radius: 99px;
+  color: var(--color-on-dark-muted);
+  font-size: 10px;
+}
+.profile-card .el-button {
+  position: relative;
+  z-index: 1;
+}
+.hint {
+  position: relative;
+  z-index: 1;
+  max-width: 270px;
+  margin-top: 12px;
+  color: var(--color-on-dark-muted);
+  font-size: 11px;
+  line-height: 1.7;
+}
+.profile-settings {
+  display: grid;
+  gap: 24px;
+}
+.password-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 16px;
+}
+@media (max-width: 900px) {
+  .profile-layout {
+    grid-template-columns: 1fr;
+  }
+  .profile-card {
+    position: relative;
+    top: 0;
+  }
+}
+@media (max-width: 560px) {
+  .password-grid {
+    grid-template-columns: 1fr;
+    gap: 0;
+  }
 }
 </style>

@@ -9,40 +9,69 @@
     <div class="toolbar">
       <div>
         <h2 class="page-title">运动商城</h2>
-        <div style="color: #64748b">用优惠券购买运动装备，订单支持模拟支付</div>
+        <p class="page-subtitle">为下一次出发，挑一件真正用得上的装备。</p>
       </div>
-      <el-select v-model="categoryId" clearable placeholder="全部分类" style="width: 160px" @change="loadProducts">
-        <el-option v-for="c in categories" :key="c.id" :label="c.name" :value="c.id" />
-      </el-select>
     </div>
 
-    <div class="page-card" style="margin-bottom: 18px">
-      <div class="toolbar">
-        <h3 style="margin: 0">可领取优惠券</h3>
-        <el-button text type="success" @click="$router.push('/coupons')">我的优惠券</el-button>
+    <section v-if="!coupons.length" class="coupon-desk is-empty">
+      <div class="coupon-desk-mark" aria-hidden="true">
+        <svg viewBox="0 0 48 48" fill="none">
+          <path d="M8 15.5h32v6a3.5 3.5 0 0 0 0 7v6H8v-6a3.5 3.5 0 0 0 0-7v-6Z" />
+          <path d="M18 15.5v19" />
+        </svg>
       </div>
-      <el-empty v-if="!coupons.length" description="暂无发放中的优惠券" :image-size="70" />
-      <div v-else class="coupon-grid">
-        <div v-for="c in coupons" :key="c.id" class="coupon-card">
-          <div class="coupon-name">{{ c.name }}</div>
-          <div class="coupon-rule">{{ couponText(c) }}</div>
-          <div class="coupon-term">有效期至 {{ c.issueEndTime || '长期' }}</div>
-          <el-button size="small" type="warning" :disabled="c.received || !c.available" @click="receive(c)">
-            {{ c.received ? '已领取' : c.available ? '领取' : '已领完' }}
-          </el-button>
+      <div class="coupon-desk-copy">
+        <span class="section-kicker">COUPON DESK</span>
+        <strong>本期没有可领取的优惠券</strong>
+        <p>已经领取的优惠券仍可在下单时使用。</p>
+      </div>
+      <button type="button" @click="$router.push('/coupons')">查看我的优惠券 <span>→</span></button>
+    </section>
+    <section v-else class="coupon-desk">
+      <header class="coupon-desk-head">
+        <div>
+          <span class="section-kicker">COUPON DESK</span>
+          <h3>可领取优惠券</h3>
         </div>
+        <button type="button" @click="$router.push('/coupons')">我的优惠券 <span>→</span></button>
+      </header>
+      <div class="coupon-grid">
+        <article
+          v-for="c in coupons"
+          :key="c.id"
+          class="coupon-ticket"
+          @pointermove="handleTicketPointer"
+          @pointerleave="resetTicketPointer"
+        >
+          <span class="coupon-sheen" aria-hidden="true"></span>
+          <div class="coupon-stub">
+            <span>优惠</span>
+            <strong>{{ couponValue(c) }}</strong>
+          </div>
+          <div class="coupon-info">
+            <h4>{{ c.name }}</h4>
+            <p>{{ couponText(c) }}</p>
+            <small>有效期至 {{ c.issueEndTime || '长期' }}</small>
+          </div>
+          <el-button type="primary" :disabled="c.received || !c.available" @click="receive(c)">
+            {{ couponBtnText(c) }}
+          </el-button>
+        </article>
       </div>
-    </div>
+    </section>
 
     <div v-if="seckillList.length" class="page-card seckill-section">
       <div class="toolbar">
-        <div style="display: flex; align-items: center; gap: 10px">
-          <h3 style="margin: 0; color: #dc2626">限时秒杀专区</h3>
-          <el-tag type="danger" effect="dark" size="small">Redis 预扣 · MQ 异步削峰 · 不叠加优惠券</el-tag>
+        <div>
+          <span class="section-kicker">LIMITED RELEASE</span>
+          <h3>限时秒杀</h3>
         </div>
-        <el-button text type="danger" @click="loadSeckill">刷新余量</el-button>
+        <div class="seckill-head-actions">
+          <span class="seckill-tech">Redis 预扣 · MQ 异步削峰 · 不叠加优惠券</span>
+          <el-button class="seckill-refresh" text @click="loadSeckill">刷新余量</el-button>
+        </div>
       </div>
-      <div class="seckill-grid">
+      <div class="seckill-grid" :class="{ 'is-single': seckillList.length === 1 }">
         <div v-for="s in seckillList" :key="s.id" class="seckill-card">
           <div class="seckill-head">
             <span class="seckill-name">{{ s.productName }}</span>
@@ -59,7 +88,7 @@
           <el-progress
             :percentage="stockPercent(s)"
             :stroke-width="7"
-            status="exception"
+            color="var(--color-accent)"
             :show-text="false"
             style="margin: 6px 0 10px"
           />
@@ -73,40 +102,96 @@
               style="width: 96px"
             />
             <el-button
-              type="danger"
+              type="success"
               style="flex: 1"
               :disabled="!canGrab(s)"
               :loading="grabbingId === s.id"
               @click="grabSeckill(s)"
             >
               {{ grabBtnText(s) }}
+              <i class="action-arrow" aria-hidden="true">↗</i>
             </el-button>
           </div>
         </div>
       </div>
     </div>
 
-    <div class="product-grid" v-loading="loading">
-      <div v-for="p in products" :key="p.id" class="product-card">
+    <div class="product-section-head">
+      <div>
+        <span class="section-kicker">GEAR EDIT</span>
+        <h3>精选装备</h3>
+      </div>
+      <div class="category-tabs" role="tablist" aria-label="商品分类">
+        <button
+          type="button"
+          role="tab"
+          :aria-selected="categoryId === null"
+          :class="['category-tab', { active: categoryId === null }]"
+          @click="selectCategory(null)"
+        >
+          全部
+        </button>
+        <button
+          v-for="category in categories"
+          :key="category.id"
+          type="button"
+          role="tab"
+          :aria-selected="categoryId === category.id"
+          :class="['category-tab', { active: categoryId === category.id }]"
+          @click="selectCategory(category.id)"
+        >
+          {{ category.name }}
+        </button>
+      </div>
+      <span class="product-count">共 {{ page.total }} 件</span>
+    </div>
+
+    <div
+      class="product-grid"
+      :class="{ 'is-single': products.length === 1, 'is-pair': products.length === 2 }"
+      v-loading="loading"
+    >
+      <article
+        v-for="(p, index) in products"
+        :key="p.id"
+        :class="['product-card', productClass(index)]"
+        @pointermove="handleProductTilt"
+        @pointerleave="resetProductTilt"
+      >
         <div class="product-cover">
           <el-image v-if="p.coverUrl" :src="p.coverUrl" fit="cover" class="cover-img">
             <template #error><div class="cover-placeholder">运动装备</div></template>
           </el-image>
           <div v-else class="cover-placeholder">运动装备</div>
+          <span class="product-index">{{ String(index + 1).padStart(2, '0') }}</span>
+          <span class="product-category">{{ p.categoryName || '精选装备' }}</span>
+          <span v-if="index === 0" class="product-badge">EDITOR'S PICK</span>
         </div>
         <div class="product-body">
-          <div class="product-name">{{ p.name }}</div>
-          <div class="product-price">¥{{ yuan(p.price) }}</div>
-          <div class="product-stock">库存 {{ p.stock }} · 已售 {{ p.sold }}</div>
-          <el-button type="success" style="width: 100%" :disabled="p.stock <= 0" @click="openBuy(p)">
+          <div class="product-meta">
+            <span>{{ p.categoryName || '精选装备' }}</span>
+            <span>库存 {{ p.stock }}</span>
+          </div>
+          <h4 class="product-name">{{ p.name }}</h4>
+          <div class="product-price-row">
+            <strong class="product-price">¥{{ yuan(p.price) }}</strong>
+            <span>已售 {{ p.sold }}</span>
+          </div>
+          <el-button
+            class="product-action"
+            :type="index === 0 ? 'success' : 'primary'"
+            :disabled="p.stock <= 0"
+            @click="openBuy(p)"
+          >
             {{ p.stock > 0 ? '立即购买' : '已售罄' }}
+            <i v-if="p.stock > 0" class="action-arrow" aria-hidden="true">↗</i>
           </el-button>
         </div>
-      </div>
+      </article>
       <el-empty v-if="!loading && !products.length" description="暂无商品" />
     </div>
 
-    <div style="display: flex; justify-content: flex-end; margin-top: 16px">
+    <div class="product-pagination">
       <el-pagination
         v-model:current-page="page.pageNo"
         v-model:page-size="page.pageSize"
@@ -130,8 +215,9 @@
             <el-option
               v-for="uc in myCoupons"
               :key="uc.id"
-              :label="uc.name + '（' + couponText(uc) + '）'"
+              :label="couponOptionLabel(uc)"
               :value="uc.id"
+              :disabled="!isSupportedCoupon(uc)"
             />
           </el-select>
         </el-form-item>
@@ -209,6 +295,7 @@ const grabbingId = ref(null)
 const nowMs = ref(Date.now())
 let clockTimer = null
 let pollTimer = null
+let pointerFrame = 0
 const seckillDialog = reactive({
   visible: false,
   state: 'QUEUING',
@@ -232,22 +319,16 @@ const selectedCoupon = computed(() =>
   myCoupons.value.find((c) => c.id === buyForm.userCouponId)
 )
 
-// 预估支付金额：先算商品总价，未达门槛不优惠；
-// discountType 1 每满减、2 折扣（discountValue 为折扣力度，如 80 表示 8 折）、3 无门槛立减、4 满减；
-// 若有 maxDiscountAmount 则优惠封顶，最终结果不小于 0。金额单位均为分。
+// 预估支付金额：先算商品总价，再按 discountType 1 无门槛立减 / 2 折扣（discountValue 为折扣力度，如 80 表示 8 折）计算优惠，
+// 最终结果不小于 0。金额单位均为分。
 const estimatedPay = computed(() => {
   if (!selected.value) return 0
   const total = selected.value.price * buyForm.quantity
   const c = selectedCoupon.value
   if (!c) return total
-  const threshold = c.thresholdAmount || 0
-  if (total < threshold) return total
   let discount = 0
-  if (c.discountType === 3) discount = c.discountValue || 0
-  if (c.discountType === 4) discount = c.discountValue || 0
+  if (c.discountType === 1) discount = c.discountValue || 0
   if (c.discountType === 2) discount = Math.floor((total * (100 - (c.discountValue || 0))) / 100)
-  if (c.discountType === 1) discount = Math.floor(total / Math.max(threshold, 1)) * (c.discountValue || 0)
-  if (c.maxDiscountAmount > 0) discount = Math.min(discount, c.maxDiscountAmount)
   return Math.max(total - Math.min(discount, total), 0)
 })
 
@@ -256,14 +337,93 @@ function yuan(fen) {
   return ((fen || 0) / 100).toFixed(2)
 }
 
-// 优惠券规则文案：按 discountType 生成「满减 / 无门槛 / 折扣 / 每满减」描述
+// 优惠券规则文案：按 discountType 生成「无门槛 / 折扣」描述
 function couponText(c) {
-  const value = yuan(c.discountValue)
-  if (c.discountType === 4) return `满${yuan(c.thresholdAmount)}减${value}`
-  if (c.discountType === 3) return `无门槛减${value}`
+  if (c.discountType === 1) return `无门槛减${yuan(c.discountValue)}`
   if (c.discountType === 2) return `${c.discountValue / 10}折`
-  if (c.discountType === 1) return `每满${yuan(c.thresholdAmount)}减${value}`
   return c.name
+}
+
+function couponValue(c) {
+  if (c.discountType === 1) return `¥${yuan(c.discountValue)}`
+  if (c.discountType === 2) return `${c.discountValue / 10}折`
+  return '历史券'
+}
+
+function couponOptionLabel(coupon) {
+  if (!isSupportedCoupon(coupon)) return `${coupon.name}（历史券，暂不可用）`
+  return `${coupon.name}（${couponText(coupon)}）`
+}
+
+function isSupportedCoupon(coupon) {
+  return coupon.discountType === 1 || coupon.discountType === 2
+}
+
+// 领券按钮文案：区分已领取、未到发放开始时间、已领完、可领取
+function couponBtnText(c) {
+  if (c.received) return '已领取'
+  if (c.issueBeginTime && nowMs.value < new Date(c.issueBeginTime).getTime()) return '未开始'
+  return c.available ? '领取' : '已领完'
+}
+
+// 优惠券光斑只写两个 CSS 变量，并通过 requestAnimationFrame 合并到下一帧。
+function handleTicketPointer(event) {
+  if (event.pointerType === 'touch') return
+  const target = event.currentTarget
+  const { clientX, clientY } = event
+  cancelAnimationFrame(pointerFrame)
+  pointerFrame = requestAnimationFrame(() => {
+    const rect = target.getBoundingClientRect()
+    const x = Math.min(1, Math.max(0, (clientX - rect.left) / rect.width))
+    const y = Math.min(1, Math.max(0, (clientY - rect.top) / rect.height))
+    target.style.setProperty('--pointer-x', `${x * 100}%`)
+    target.style.setProperty('--pointer-y', `${y * 100}%`)
+  })
+}
+
+function resetTicketPointer(event) {
+  cancelAnimationFrame(pointerFrame)
+  event.currentTarget.style.removeProperty('--pointer-x')
+  event.currentTarget.style.removeProperty('--pointer-y')
+}
+
+// 商品卡只保留 3D 倾斜：不写入光斑、镜头或图片位移变量。
+function handleProductTilt(event) {
+  if (event.pointerType === 'touch') return
+  const target = event.currentTarget
+  const { clientX, clientY } = event
+  cancelAnimationFrame(pointerFrame)
+  pointerFrame = requestAnimationFrame(() => {
+    const rect = target.getBoundingClientRect()
+    const x = Math.min(1, Math.max(0, (clientX - rect.left) / rect.width))
+    const y = Math.min(1, Math.max(0, (clientY - rect.top) / rect.height))
+    target.classList.add('is-tilting')
+    target.style.setProperty('--tilt-x', `${(0.5 - y) * 4}deg`)
+    target.style.setProperty('--tilt-y', `${(x - 0.5) * 5}deg`)
+  })
+}
+
+function resetProductTilt(event) {
+  cancelAnimationFrame(pointerFrame)
+  const target = event.currentTarget
+  target.classList.remove('is-tilting')
+  target.style.removeProperty('--tilt-x')
+  target.style.removeProperty('--tilt-y')
+}
+
+// 切换分类后回到第一页，避免沿用旧分类的分页位置
+function selectCategory(id) {
+  if (categoryId.value === id) return
+  categoryId.value = id
+  page.pageNo = 1
+  loadProducts()
+}
+
+// 商品陈列角色：首件为主推，第 2、3 件为紧凑横卡，其余进入标准网格
+function productClass(index) {
+  if (index === 0) return 'is-featured'
+  if (index <= 2) return 'is-compact'
+  return 'is-standard'
 }
 
 // 分页加载商品；未选分类时不传 categoryId
@@ -488,6 +648,7 @@ onMounted(async () => {
 
 onUnmounted(() => {
   stopPoll()
+  cancelAnimationFrame(pointerFrame)
   if (clockTimer) {
     clearInterval(clockTimer)
     clockTimer = null
@@ -496,175 +657,980 @@ onUnmounted(() => {
 </script>
 
 <style scoped>
-.seckill-section {
-  margin-bottom: 18px;
-  border: 1px solid #fecaca;
-  background: linear-gradient(135deg, #fff5f5 0%, #ffffff 100%);
+.section-kicker {
+  color: var(--color-accent-dark);
+  font-family: var(--font-display);
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.15em;
 }
-
+.page-subtitle {
+  margin: 0;
+  color: var(--color-muted);
+  font-size: 14px;
+}
+.coupon-desk {
+  position: relative;
+  margin-bottom: 28px;
+  padding: 22px 24px;
+  background: var(--color-surface);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+}
+.coupon-desk.is-empty {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 22px;
+}
+.coupon-desk-mark {
+  display: grid;
+  place-items: center;
+  width: 58px;
+  height: 58px;
+  border-right: 1px dashed var(--color-border-strong);
+}
+.coupon-desk-mark svg {
+  width: 34px;
+  height: 34px;
+}
+.coupon-desk-mark path {
+  stroke: var(--color-primary);
+  stroke-width: 1.5;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.coupon-desk-copy strong,
+.coupon-desk-head h3 {
+  display: block;
+  margin: 5px 0 0;
+  color: var(--color-primary-deep);
+  font-family: var(--font-serif);
+  font-size: 18px;
+  font-weight: 600;
+  letter-spacing: -0.03em;
+}
+.coupon-desk-copy p {
+  margin: 4px 0 0;
+  color: var(--color-muted);
+  font-size: 11px;
+}
+.coupon-desk button {
+  min-height: 44px;
+  padding: 0;
+  background: transparent;
+  border: 0;
+  color: var(--color-primary);
+  cursor: pointer;
+  font-size: 12px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+.coupon-desk button span {
+  margin-left: 8px;
+  color: var(--color-muted);
+  transition: transform var(--dur-fast) ease-out;
+}
+.coupon-desk button:hover span {
+  transform: translateX(4px);
+}
+.coupon-desk-head {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 16px;
+  margin-bottom: 18px;
+}
+.product-section-head {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: end;
+  gap: 24px;
+  margin: 8px 0 20px;
+}
+.product-section-head h3 {
+  margin: 6px 0 0;
+  color: var(--color-primary-deep);
+  font-family: var(--font-serif);
+  font-size: 25px;
+  font-weight: 600;
+  letter-spacing: -0.04em;
+}
+.product-count {
+  color: var(--color-muted);
+  font-size: 12px;
+}
+.category-tabs {
+  display: flex;
+  justify-content: flex-end;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.category-tab {
+  min-height: 44px;
+  padding: 0 16px;
+  background: transparent;
+  border: 1px solid var(--color-border);
+  border-radius: 99px;
+  color: var(--color-muted);
+  cursor: pointer;
+  font-size: 12px;
+  font-weight: 600;
+  transition: background var(--dur-fast) ease-out, color var(--dur-fast) ease-out,
+    border-color var(--dur-fast) ease-out;
+}
+.category-tab:hover {
+  border-color: var(--color-primary);
+  color: var(--color-primary);
+}
+.category-tab.active {
+  background: var(--color-primary-deep);
+  border-color: var(--color-primary-deep);
+  color: var(--color-on-dark);
+}
+.seckill-section {
+  position: relative;
+  isolation: isolate;
+  margin-bottom: 28px;
+  overflow: hidden;
+  background: var(--color-primary-deep);
+  border: 0;
+  border-radius: var(--radius-lg);
+  color: var(--color-on-dark);
+}
+.seckill-section::before {
+  content: "";
+  position: absolute;
+  z-index: -1;
+  inset: 0;
+  opacity: 0.1;
+  background-image: linear-gradient(rgba(247, 244, 233, 0.2) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(247, 244, 233, 0.2) 1px, transparent 1px);
+  background-size: 48px 48px;
+  mask-image: linear-gradient(110deg, black, transparent 75%);
+}
+.seckill-section .toolbar {
+  position: relative;
+  z-index: 1;
+  margin-bottom: 22px;
+}
+.seckill-section .toolbar h3 {
+  color: var(--color-on-dark);
+}
+.seckill-section .section-kicker {
+  color: var(--color-accent);
+}
+.seckill-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+}
+.seckill-tech {
+  padding: 5px 10px;
+  border: 1px solid rgba(247, 244, 233, 0.22);
+  border-radius: 4px;
+  color: var(--color-on-dark-muted);
+  font-size: 10px;
+  letter-spacing: 0.04em;
+}
+.seckill-refresh {
+  color: var(--color-on-dark) !important;
+}
+.seckill-refresh:hover {
+  color: var(--color-accent) !important;
+}
 .seckill-grid {
+  position: relative;
+  z-index: 1;
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(250px, 1fr));
   gap: 14px;
 }
-
-.seckill-card {
-  background: #ffffff;
-  border: 1px solid #fee2e2;
-  border-radius: 12px;
-  padding: 14px;
+.seckill-grid.is-single {
+  grid-template-columns: 1fr;
 }
-
+.seckill-grid.is-single .seckill-card {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(240px, 0.8fr);
+  grid-template-areas: "head actions" "price actions" "meta progress";
+  align-items: center;
+  gap: 8px 40px;
+}
+.seckill-grid.is-single .seckill-head {
+  grid-area: head;
+  margin-bottom: 4px;
+}
+.seckill-grid.is-single .seckill-price-row {
+  grid-area: price;
+  margin-bottom: 4px;
+}
+.seckill-grid.is-single .seckill-meta {
+  grid-area: meta;
+}
+.seckill-grid.is-single :deep(.el-progress) {
+  grid-area: progress;
+  align-self: end;
+  margin: 0 !important;
+}
+.seckill-grid.is-single .seckill-actions {
+  grid-area: actions;
+  align-self: center;
+}
+.seckill-card {
+  padding: 20px;
+  background: var(--color-surface-strong);
+  border: 1px solid var(--color-border);
+  border-top: 3px solid var(--color-accent);
+  border-radius: var(--radius-sm);
+}
 .seckill-head {
   display: flex;
-  justify-content: space-between;
   align-items: center;
+  justify-content: space-between;
   gap: 8px;
-  margin-bottom: 8px;
+  margin-bottom: 12px;
 }
-
 .seckill-name {
-  font-weight: 800;
-  font-size: 15px;
-  color: #0f172a;
+  color: var(--color-primary-deep);
+  font-family: var(--font-serif);
+  font-size: 16px;
+  font-weight: 600;
 }
-
 .seckill-price-row {
   display: flex;
   align-items: baseline;
-  gap: 8px;
-  margin-bottom: 6px;
+  gap: 9px;
+  margin-bottom: 10px;
 }
-
+.seckill-price,
+.product-price,
+.buy-price,
+.buy-total span {
+  color: var(--color-accent-dark);
+  font-family: var(--font-display);
+  font-variant-numeric: tabular-nums;
+  font-weight: 700;
+}
 .seckill-price {
-  color: #dc2626;
-  font-size: 22px;
-  font-weight: 800;
+  font-size: 28px;
+  letter-spacing: -0.04em;
 }
-
 .seckill-orig {
-  color: #94a3b8;
-  font-size: 13px;
+  color: var(--color-muted);
+  font-size: 12px;
   text-decoration: line-through;
 }
-
 .seckill-meta {
   display: flex;
   justify-content: space-between;
-  font-size: 12px;
-  color: #64748b;
+  gap: 8px;
+  color: var(--color-muted);
+  font-size: 11px;
 }
-
 .seckill-actions {
   display: flex;
   align-items: center;
   gap: 8px;
 }
-
+/* 秒杀卡留在深色专题区内：用同色深绿承接内容，不再出现突兀白卡。 */
+.seckill-card {
+  background: linear-gradient(135deg, rgba(247, 244, 233, 0.06), transparent 55%), var(--color-primary);
+  border: 1px solid rgba(247, 244, 233, 0.14);
+  border-top: 3px solid var(--color-accent);
+  color: var(--color-on-dark);
+}
+.seckill-card .seckill-name {
+  color: var(--color-on-dark);
+}
+.seckill-card .seckill-price {
+  color: var(--color-accent);
+}
+.seckill-card .seckill-orig,
+.seckill-card .seckill-meta {
+  color: var(--color-on-dark-muted);
+}
+.seckill-card :deep(.el-tag) {
+  background: rgba(247, 244, 233, 0.08);
+  border-color: rgba(247, 244, 233, 0.18);
+  color: var(--color-on-dark-muted);
+}
+.seckill-card :deep(.el-tag--danger),
+.seckill-card :deep(.el-tag--warning) {
+  background: rgba(255, 120, 73, 0.14);
+  border-color: rgba(255, 120, 73, 0.5);
+  color: var(--color-accent);
+}
+.seckill-card :deep(.el-progress-bar__outer) {
+  background: rgba(247, 244, 233, 0.14);
+}
+.seckill-card :deep(.el-input-number .el-input__wrapper) {
+  background: rgba(247, 244, 233, 0.08);
+  border-color: rgba(247, 244, 233, 0.18);
+}
+.seckill-card :deep(.el-input-number__decrease),
+.seckill-card :deep(.el-input-number__increase) {
+  background: rgba(247, 244, 233, 0.08);
+  color: var(--color-on-dark);
+}
 .coupon-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
-  gap: 14px;
+  grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+  gap: 12px;
 }
-
-.coupon-card {
-  border: 1px dashed #f59e0b;
-  background: #fffbeb;
-  border-radius: 12px;
-  padding: 14px;
+.coupon-ticket {
+  position: relative;
+  display: grid;
+  grid-template-columns: 112px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 18px;
+  min-width: 0;
+  padding: 16px 18px 16px 0;
+  background: var(--color-surface-strong);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-sm);
 }
-
-.coupon-name {
-  font-weight: 800;
-  margin-bottom: 6px;
+.coupon-ticket::before,
+.coupon-ticket::after {
+  content: "";
+  position: absolute;
+  left: 112px;
+  width: 12px;
+  height: 12px;
+  background: var(--color-surface);
+  border: 1px solid var(--color-border);
+  border-radius: 50%;
+  transform: translateX(-50%);
 }
-
-.coupon-rule {
-  color: #d97706;
-  font-weight: 700;
-  margin-bottom: 4px;
+.coupon-ticket::before {
+  top: -7px;
 }
-
-.coupon-term {
-  color: #94a3b8;
+.coupon-ticket::after {
+  bottom: -7px;
+}
+.coupon-stub {
+  align-self: stretch;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  padding: 0 18px;
+  border-right: 1px dashed var(--color-border-strong);
+}
+.coupon-stub span {
+  color: var(--color-muted);
+  font-size: 10px;
+  letter-spacing: 0.08em;
+}
+.coupon-stub strong {
+  margin-top: 4px;
+  color: var(--color-primary-deep);
+  font-family: var(--font-display);
+  font-size: 24px;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.04em;
+}
+.coupon-info {
+  min-width: 0;
+}
+.coupon-info h4 {
+  margin: 0;
+  overflow: hidden;
+  color: var(--color-primary-deep);
+  font-family: var(--font-serif);
+  font-size: 16px;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.coupon-info p {
+  margin: 4px 0 2px;
+  color: var(--color-muted);
   font-size: 12px;
-  margin-bottom: 10px;
 }
-
+.coupon-info small {
+  color: var(--color-muted);
+  font-size: 10px;
+}
+/* 商品区采用 12 列买手店网格：首件主推，2、3 件横向紧凑，其余进入标准卡片。 */
 .product-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
-  gap: 18px;
+  grid-template-columns: repeat(12, minmax(0, 1fr));
+  gap: 20px;
+  min-height: 180px;
 }
-
 .product-card {
-  background: #fff;
-  border-radius: 16px;
+  position: relative;
+  min-width: 0;
   overflow: hidden;
-  box-shadow: 0 4px 18px rgba(15, 23, 42, 0.06);
+  background: var(--color-surface);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-sm);
+  box-shadow: var(--shadow-1);
+  transition: transform var(--dur-base) var(--ease-out), box-shadow var(--dur-base) var(--ease-out);
 }
-
+.product-card:hover {
+  transform: translateY(-4px);
+  box-shadow: var(--shadow-2);
+}
 .product-cover {
-  height: 160px;
-  background: linear-gradient(135deg, #dcfce7, #ffedd5);
+  position: relative;
+  height: 240px;
+  overflow: hidden;
+  background: var(--color-primary-soft);
+  border-bottom: 1px solid var(--color-border);
 }
-
 .cover-img {
   width: 100%;
   height: 100%;
+  transition: transform var(--dur-slow) var(--ease-out);
 }
-
+.product-card:hover .cover-img {
+  transform: scale(1.04);
+}
 .cover-placeholder {
-  width: 100%;
-  height: 100%;
   display: flex;
   align-items: center;
   justify-content: center;
-  color: #16a34a;
+  width: 100%;
+  height: 100%;
+  color: var(--color-primary);
+  font-family: var(--font-serif);
+  font-size: 20px;
+  font-weight: 600;
+  letter-spacing: 0.12em;
+}
+.product-index,
+.product-category,
+.product-badge {
+  position: absolute;
+  z-index: 2;
+  top: 16px;
+  min-height: 28px;
+  padding: 5px 10px;
+  border-radius: 4px;
+  font-family: var(--font-display);
+  font-size: 9px;
   font-weight: 700;
+  letter-spacing: 0.12em;
+  line-height: 18px;
 }
-
+.product-index {
+  left: 16px;
+  background: rgba(14, 43, 34, 0.78);
+  color: var(--color-on-dark);
+}
+.product-category {
+  right: 16px;
+  background: rgba(251, 250, 245, 0.9);
+  color: var(--color-primary-deep);
+}
+.product-badge {
+  top: 54px;
+  left: 16px;
+  background: var(--color-accent);
+  color: var(--color-primary-deep);
+}
 .product-body {
-  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  padding: 20px;
 }
-
+.product-meta {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  color: var(--color-muted);
+  font-size: 10px;
+  letter-spacing: 0.04em;
+}
 .product-name {
-  font-weight: 800;
-  font-size: 16px;
+  margin: 10px 0 0;
+  color: var(--color-primary-deep);
+  font-family: var(--font-serif);
+  font-size: 20px;
+  font-weight: 600;
+  line-height: 1.45;
+  letter-spacing: -0.03em;
 }
-
+.product-price-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  margin: 14px 0 18px;
+}
+.product-price-row > span {
+  color: var(--color-muted);
+  font-size: 10px;
+}
 .product-price {
-  color: #dc2626;
-  font-size: 22px;
-  font-weight: 800;
-  margin-bottom: 4px;
+  color: var(--color-accent-dark);
+  font-family: var(--font-display);
+  font-size: 28px;
+  font-variant-numeric: tabular-nums;
+  font-weight: 700;
+  line-height: 1;
+  letter-spacing: -0.04em;
 }
-
-.product-stock {
-  color: #94a3b8;
-  font-size: 12px;
-  margin-bottom: 12px;
+.product-action {
+  width: 100%;
+  margin-top: auto;
 }
-
-.buy-name {
-  font-weight: 800;
+.product-card.is-featured {
+  grid-column: span 7;
+  grid-row: span 2;
+  min-height: 600px;
+  border: 0;
+}
+.product-card.is-featured .product-cover {
+  height: 100%;
+  min-height: 600px;
+  border: 0;
+}
+.product-card.is-featured .product-body {
+  position: absolute;
+  z-index: 2;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  padding: 72px 30px 28px;
+  background: linear-gradient(to bottom, transparent, rgba(14, 43, 34, 0.94) 72%);
+}
+.product-card.is-featured .product-meta,
+.product-card.is-featured .product-price-row > span {
+  color: var(--color-on-dark-muted);
+}
+.product-card.is-featured .product-name {
+  max-width: 520px;
+  color: var(--color-on-dark);
+  font-size: clamp(30px, 3.2vw, 44px);
+  line-height: 1.25;
+}
+.product-card.is-featured .product-price {
+  color: var(--color-accent);
+  font-size: clamp(34px, 3.4vw, 48px);
+}
+.product-card.is-featured .product-action {
+  width: min(100%, 240px);
+}
+.product-card.is-compact {
+  grid-column: span 5;
+  display: grid;
+  grid-template-columns: 42% minmax(0, 1fr);
+  min-height: 290px;
+}
+.product-card.is-compact .product-cover {
+  height: auto;
+  min-height: 290px;
+  border-right: 1px solid var(--color-border);
+  border-bottom: 0;
+}
+.product-card.is-compact .product-name {
   font-size: 18px;
 }
-
+.product-card.is-standard {
+  grid-column: span 4;
+  display: flex;
+  flex-direction: column;
+}
+.product-grid.is-single .product-card.is-featured {
+  grid-column: 1 / -1;
+  min-height: 520px;
+}
+.product-grid.is-single .product-card.is-featured .product-cover {
+  min-height: 520px;
+}
+.product-grid.is-pair .product-card.is-featured {
+  grid-row: auto;
+  min-height: 620px;
+}
+.product-grid.is-pair .product-card.is-featured .product-cover {
+  min-height: 620px;
+}
+.product-grid.is-pair .product-card.is-compact {
+  display: flex;
+  flex-direction: column;
+}
+.product-grid.is-pair .product-card.is-compact .product-cover {
+  height: 330px;
+  min-height: 330px;
+  border-right: 0;
+  border-bottom: 1px solid var(--color-border);
+}
+.product-grid > .el-empty {
+  grid-column: 1 / -1;
+}
+.product-pagination {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 24px;
+}
+/* 高级交互层：指针位置由脚本写入 CSS 变量，这里只负责合成与反馈。 */
+.coupon-ticket {
+  --pointer-x: 50%;
+  --pointer-y: 50%;
+  isolation: isolate;
+  transition: transform var(--dur-base) var(--ease-out), border-color var(--dur-fast) ease-out,
+    box-shadow var(--dur-base) var(--ease-out);
+}
+.coupon-sheen {
+  position: absolute;
+  z-index: 0;
+  inset: 0;
+  border-radius: inherit;
+  opacity: 0;
+  background: radial-gradient(280px circle at var(--pointer-x) var(--pointer-y), rgba(255, 120, 73, 0.13), transparent 62%);
+  pointer-events: none;
+  transition: opacity var(--dur-base) ease-out;
+}
+.coupon-ticket > *:not(.coupon-sheen) {
+  position: relative;
+  z-index: 1;
+}
+.coupon-stub {
+  transition: transform var(--dur-base) var(--ease-out);
+}
+.coupon-ticket:hover {
+  border-color: var(--color-border-strong);
+  box-shadow: var(--shadow-2);
+  transform: translateY(-3px);
+}
+.coupon-ticket:hover .coupon-sheen {
+  opacity: 1;
+}
+.coupon-ticket:hover .coupon-stub {
+  transform: translateX(-4px);
+}
+.category-tab {
+  position: relative;
+  overflow: hidden;
+  transition: background var(--dur-fast) ease-out, color var(--dur-fast) ease-out,
+    border-color var(--dur-fast) ease-out, transform var(--dur-fast) ease-out,
+    box-shadow var(--dur-fast) ease-out;
+}
+.category-tab:hover {
+  transform: translateY(-1px);
+}
+.category-tab.active {
+  box-shadow: 0 6px 16px rgba(14, 43, 34, 0.18);
+  transform: translateY(-2px);
+}
+.seckill-card {
+  transition: transform var(--dur-base) var(--ease-out), box-shadow var(--dur-base) var(--ease-out);
+}
+.seckill-card:hover {
+  box-shadow: 0 14px 34px rgba(0, 0, 0, 0.22);
+  transform: translateY(-3px);
+}
+.seckill-section :deep(.el-progress-bar__inner) {
+  position: relative;
+  overflow: hidden;
+}
+.seckill-section :deep(.el-progress-bar__inner)::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.55), transparent);
+  transform: translateX(-100%);
+  animation: progress-sheen 2.8s ease-in-out infinite;
+}
+.product-card {
+  --tilt-x: 0deg;
+  --tilt-y: 0deg;
+}
+.product-card.is-tilting {
+  transform: perspective(1200px) rotateX(var(--tilt-x)) rotateY(var(--tilt-y)) translateY(-4px);
+}
+.action-arrow {
+  display: inline-block;
+  margin-left: 10px;
+  font-style: normal;
+  transition: transform var(--dur-fast) ease-out;
+}
+.el-button:hover .action-arrow {
+  transform: translate(3px, -3px);
+}
+.seckill-actions .el-button:not(.is-disabled) {
+  position: relative;
+  overflow: hidden;
+}
+.seckill-actions .el-button:not(.is-disabled)::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: -90%;
+  width: 60%;
+  height: 100%;
+  background: linear-gradient(100deg, transparent, rgba(255, 255, 255, 0.42), transparent);
+  transform: skewX(-18deg);
+  animation: button-sheen 3.6s ease-in-out infinite;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .coupon-desk {
+    animation: mall-enter 640ms var(--ease-out) backwards;
+  }
+  .seckill-section {
+    animation: mall-enter 680ms var(--ease-out) 80ms backwards;
+  }
+  .product-section-head {
+    animation: mall-enter 680ms var(--ease-out) 160ms backwards;
+  }
+  .product-card {
+    animation: mall-enter 720ms var(--ease-out) 240ms backwards;
+  }
+  .product-card:nth-child(2) {
+    animation-delay: 310ms;
+  }
+  .product-card:nth-child(3) {
+    animation-delay: 380ms;
+  }
+  .product-card:nth-child(n + 4) {
+    animation-delay: 450ms;
+  }
+}
+@keyframes mall-enter {
+  from {
+    opacity: 0;
+    transform: translateY(26px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+@keyframes progress-sheen {
+  0%, 35% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(100%);
+  }
+}
+@keyframes button-sheen {
+  0%, 55% {
+    left: -90%;
+  }
+  100% {
+    left: 130%;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .coupon-desk,
+  .seckill-section,
+  .product-section-head,
+  .product-card,
+  .coupon-ticket,
+  .seckill-card,
+  .category-tab {
+    animation: none !important;
+    transition: none !important;
+    transform: none !important;
+  }
+  .coupon-sheen,
+  .seckill-section :deep(.el-progress-bar__inner)::after,
+  .seckill-actions .el-button::after {
+    display: none;
+  }
+}
+.buy-name {
+  color: var(--color-primary-deep);
+  font-family: var(--font-serif);
+  font-size: 20px;
+  font-weight: 600;
+}
 .buy-price {
-  color: #dc2626;
   margin-top: 6px;
+  font-size: 18px;
 }
-
 .buy-total {
+  margin-top: 16px;
+  padding-top: 16px;
+  border-top: 1px solid var(--color-border);
+  color: var(--color-muted);
   text-align: right;
-  margin-top: 12px;
-  color: #64748b;
 }
-
 .buy-total span {
-  color: #dc2626;
-  font-size: 22px;
-  font-weight: 800;
+  font-size: 26px;
+}
+@media (max-width: 1100px) {
+  .product-section-head {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+  .category-tabs {
+    grid-column: 1 / -1;
+    grid-row: 2;
+    justify-content: flex-start;
+  }
+  .product-count {
+    grid-column: 2;
+    grid-row: 1;
+  }
+  .product-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .product-card.is-featured,
+  .product-grid.is-single .product-card.is-featured,
+  .product-grid.is-pair .product-card.is-featured {
+    grid-column: 1 / -1;
+    grid-row: auto;
+    min-height: 520px;
+  }
+  .product-card.is-featured .product-cover,
+  .product-grid.is-single .product-card.is-featured .product-cover,
+  .product-grid.is-pair .product-card.is-featured .product-cover {
+    min-height: 520px;
+  }
+  .product-card.is-compact,
+  .product-grid.is-pair .product-card.is-compact {
+    grid-column: span 1;
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+  }
+  .product-card.is-compact .product-cover,
+  .product-grid.is-pair .product-card.is-compact .product-cover {
+    height: 260px;
+    min-height: 260px;
+    border-right: 0;
+    border-bottom: 1px solid var(--color-border);
+  }
+  .product-card.is-standard {
+    grid-column: span 1;
+  }
+}
+@media (max-width: 640px) {
+  .coupon-desk {
+    padding: 18px;
+  }
+  .coupon-desk.is-empty {
+    grid-template-columns: auto minmax(0, 1fr);
+    gap: 14px;
+  }
+  .coupon-desk.is-empty > button {
+    grid-column: 1 / -1;
+    justify-self: start;
+  }
+  .coupon-desk-head {
+    align-items: flex-start;
+    flex-direction: column;
+  }
+  .coupon-ticket {
+    grid-template-columns: 88px minmax(0, 1fr);
+    gap: 14px;
+    padding-right: 14px;
+  }
+  .coupon-ticket::before,
+  .coupon-ticket::after {
+    left: 88px;
+  }
+  .coupon-stub {
+    padding: 0 14px;
+  }
+  .coupon-ticket .el-button {
+    grid-column: 1 / -1;
+    width: 100%;
+  }
+  .seckill-head-actions {
+    align-items: flex-start;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .seckill-tech {
+    display: none;
+  }
+  .product-section-head {
+    grid-template-columns: 1fr;
+    gap: 14px;
+  }
+  .category-tabs,
+  .product-count {
+    grid-column: 1;
+    grid-row: auto;
+  }
+  .category-tabs {
+    justify-content: flex-start;
+  }
+  .category-tab {
+    padding: 0 13px;
+  }
+  .product-grid {
+    grid-template-columns: 1fr;
+    gap: 14px;
+  }
+  .product-card.is-featured,
+  .product-grid.is-single .product-card.is-featured,
+  .product-grid.is-pair .product-card.is-featured {
+    grid-column: 1;
+    min-height: 440px;
+  }
+  .product-card.is-featured .product-cover,
+  .product-grid.is-single .product-card.is-featured .product-cover,
+  .product-grid.is-pair .product-card.is-featured .product-cover {
+    min-height: 440px;
+  }
+  .product-card.is-featured .product-body {
+    padding: 56px 20px 20px;
+  }
+  .product-card.is-featured .product-name {
+    font-size: 28px;
+  }
+  .product-card.is-featured .product-action {
+    width: 100%;
+  }
+  .product-card.is-compact,
+  .product-grid.is-pair .product-card.is-compact {
+    grid-column: 1;
+    display: grid;
+    grid-template-columns: 40% minmax(0, 1fr);
+    min-height: 220px;
+  }
+  .product-card.is-compact .product-cover,
+  .product-grid.is-pair .product-card.is-compact .product-cover {
+    height: auto;
+    min-height: 220px;
+    border-right: 1px solid var(--color-border);
+    border-bottom: 0;
+  }
+  .product-card.is-compact .product-body,
+  .product-card.is-standard .product-body {
+    padding: 16px;
+  }
+  .product-card.is-compact .product-name,
+  .product-card.is-standard .product-name {
+    font-size: 17px;
+  }
+  .product-card.is-compact .product-price,
+  .product-card.is-standard .product-price {
+    font-size: 24px;
+  }
+  .product-card.is-standard {
+    grid-column: 1;
+  }
+  .product-index,
+  .product-category,
+  .product-badge {
+    top: 12px;
+  }
+  .product-index,
+  .product-category {
+    padding: 4px 8px;
+  }
+  .product-badge {
+    top: 46px;
+  }
+  .seckill-meta {
+    flex-direction: column;
+  }
+  .seckill-grid.is-single .seckill-card {
+    display: block;
+  }
+  .seckill-grid.is-single .seckill-head,
+  .seckill-grid.is-single .seckill-price-row,
+  .seckill-grid.is-single .seckill-meta {
+    margin-bottom: 10px;
+  }
+  .seckill-grid.is-single :deep(.el-progress) {
+    margin: 6px 0 10px !important;
+  }
 }
 </style>

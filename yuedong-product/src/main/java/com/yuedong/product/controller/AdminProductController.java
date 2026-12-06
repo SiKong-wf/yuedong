@@ -65,14 +65,24 @@ public class AdminProductController {
     }
 
     /**
-     * 编辑商品。
+     * 编辑商品基础信息（不覆盖实时库存与销量）。
      *
-     * <p>HTTP：PUT /admin/products/{id}，需管理员 token；商品不存在时抛 PRODUCT_NOT_FOUND。
-     * 注意：库存按表单值直接覆盖，不经过扣减 SQL，仅用于运营修正。</p>
+     * <p>HTTP：PUT /admin/products/{id}，需管理员 token；商品不存在时抛 PRODUCT_NOT_FOUND。</p>
      */
     @PutMapping("/{id}")
     public R<Void> update(@PathVariable("id") Long id, @Valid @RequestBody ProductFormDTO dto) {
         productService.updateProduct(id, dto);
+        return R.ok();
+    }
+
+    /**
+     * 按增量原子调整商品库存（delta > 0 补货，delta < 0 扣减）。
+     *
+     * <p>HTTP：PUT /admin/products/{id}/stock?delta=10，需管理员 token。</p>
+     */
+    @PutMapping("/{id}/stock")
+    public R<Void> adjustStock(@PathVariable("id") Long id, @RequestParam("delta") Integer delta) {
+        productService.adjustStock(id, delta);
         return R.ok();
     }
 

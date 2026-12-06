@@ -12,27 +12,55 @@
       </div>
     </div>
 
-    <div class="page-card">
-      <div class="toolbar">
-        <div class="filter-bar">
-          <el-input
-            v-model="filters.keyword"
-            clearable
-            placeholder="搜索用户名/昵称"
-            style="width: 220px"
-            @keyup.enter="search"
-          />
-          <el-select v-model="filters.role" clearable placeholder="全部角色" style="width: 140px" @change="search">
-            <el-option label="普通用户" value="USER" />
-            <el-option label="管理员" value="ADMIN" />
-          </el-select>
-          <el-select v-model="filters.status" clearable placeholder="全部状态" style="width: 140px" @change="search">
-            <el-option label="启用" :value="1" />
-            <el-option label="禁用" :value="0" />
-          </el-select>
-          <el-button type="success" @click="search">查询</el-button>
-          <el-button @click="reset">重置</el-button>
+    <div class="admin-kpi-grid">
+      <article class="admin-kpi is-dark">
+        <span class="admin-kpi-label">全部用户</span>
+        <strong class="admin-kpi-value">{{ page.total }}<small>人</small></strong>
+        <span class="admin-kpi-note">当前筛选条件下的总量</span>
+      </article>
+      <article class="admin-kpi">
+        <span class="admin-kpi-label">本页启用</span>
+        <strong class="admin-kpi-value">{{ userStats.enabled }}<small>人</small></strong>
+        <span class="admin-kpi-note">账号可正常登录</span>
+      </article>
+      <article class="admin-kpi">
+        <span class="admin-kpi-label">本页管理员</span>
+        <strong class="admin-kpi-value">{{ userStats.admins }}<small>人</small></strong>
+        <span class="admin-kpi-note">拥有管理端权限</span>
+      </article>
+      <article class="admin-kpi">
+        <span class="admin-kpi-label">本页禁用</span>
+        <strong class="admin-kpi-value">{{ userStats.disabled }}<small>人</small></strong>
+        <span class="admin-kpi-note">账号当前不可用</span>
+      </article>
+    </div>
+
+    <section class="page-card">
+      <div class="page-section-head">
+        <div>
+          <span class="section-kicker">MEMBER DIRECTORY</span>
+          <h3>用户列表</h3>
         </div>
+        <span>共 {{ page.total }} 人</span>
+      </div>
+      <div class="filter-panel">
+        <el-input
+          v-model="filters.keyword"
+          clearable
+          placeholder="搜索用户名/昵称"
+          style="width: 240px"
+          @keyup.enter="search"
+        />
+        <el-select v-model="filters.role" clearable placeholder="全部角色" style="width: 150px" @change="search">
+          <el-option label="普通用户" value="USER" />
+          <el-option label="管理员" value="ADMIN" />
+        </el-select>
+        <el-select v-model="filters.status" clearable placeholder="全部状态" style="width: 150px" @change="search">
+          <el-option label="启用" :value="1" />
+          <el-option label="禁用" :value="0" />
+        </el-select>
+        <el-button type="success" @click="search">查询</el-button>
+        <el-button @click="reset">重置</el-button>
       </div>
 
       <el-table :data="users" empty-text="没有符合条件的用户">
@@ -58,19 +86,21 @@
           </template>
         </el-table-column>
         <el-table-column prop="createTime" label="注册时间" min-width="170" />
-        <el-table-column label="操作" width="200" fixed="right">
+        <el-table-column label="操作" width="250" fixed="right">
           <template #default="{ row }">
-            <el-button text :type="row.status === 1 ? 'danger' : 'success'" @click="toggleStatus(row)">
-              {{ row.status === 1 ? '禁用' : '启用' }}
-            </el-button>
-            <el-button text type="primary" @click="toggleRole(row)">
-              {{ row.role === 'ADMIN' ? '设为普通用户' : '设为管理员' }}
-            </el-button>
+            <div class="action-group">
+              <el-button text :type="row.status === 1 ? 'danger' : 'success'" :disabled="isSelf(row)" @click="toggleStatus(row)">
+                {{ row.status === 1 ? '禁用' : '启用' }}
+              </el-button>
+              <el-button text type="primary" :disabled="isSelf(row)" @click="toggleRole(row)">
+                {{ row.role === 'ADMIN' ? '设为普通用户' : '设为管理员' }}
+              </el-button>
+            </div>
           </template>
         </el-table-column>
       </el-table>
 
-      <div style="display: flex; justify-content: flex-end; margin-top: 16px">
+      <div class="table-pagination">
         <el-pagination
           v-model:current-page="page.pageNo"
           v-model:page-size="page.pageSize"
@@ -79,14 +109,14 @@
           @current-change="load"
         />
       </div>
-    </div>
+    </section>
   </div>
 </template>
 
 <script setup>
 // 用户管理组件职责：按关键字、角色、状态分页查询用户，并支持启用/禁用与角色切换。
 // 关键状态：users（当前页用户）、filters（关键字/角色/状态）、page（分页参数）。
-import { onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref } from 'vue'
 import { ElMessage } from 'element-plus'
 import { getAdminUsers, updateUserRole, updateUserStatus } from '../api'
 import { useAuthStore } from '../store'
@@ -96,6 +126,11 @@ const auth = useAuthStore()
 const users = ref([])
 const page = reactive({ pageNo: 1, pageSize: 10, total: 0 })
 const filters = reactive({ keyword: '', role: null, status: null })
+const userStats = computed(() => ({
+  enabled: users.value.filter((user) => user.status === 1).length,
+  disabled: users.value.filter((user) => user.status !== 1).length,
+  admins: users.value.filter((user) => user.role === 'ADMIN').length
+}))
 
 // 判断目标行是否为当前登录用户：id 转字符串比较，避免大整数与类型差异
 function isSelf(row) {
@@ -156,10 +191,9 @@ onMounted(load)
 </script>
 
 <style scoped>
-.filter-bar {
+.table-pagination {
   display: flex;
-  align-items: center;
-  gap: 10px;
-  flex-wrap: wrap;
+  justify-content: flex-end;
+  margin-top: 18px;
 }
 </style>

@@ -212,7 +212,12 @@ class SeckillServiceTest {
                 msgCaptor.capture(),
                 corrCaptor.capture());
         assertEquals("order:" + result.getOrderId(), corrCaptor.getValue().getId());
-        verify(valueOperations).set(
+        SeckillCacheService.MqPendingContext pending = cacheService.consumeMqPending(result.getOrderId());
+        assertNotNull(pending);
+        assertEquals(10L, pending.getSeckillId());
+        assertEquals(1001L, pending.getUserId());
+        assertEquals(1, pending.getQuantity());
+        verify(valueOperations, never()).set(
                 eq("yuedong:seckill:mq:pending:" + result.getOrderId()), anyString(), any(Duration.class));
         assertEquals(10L, msgCaptor.getValue().getSeckillId());
         assertEquals(1001L, msgCaptor.getValue().getUserId());
@@ -259,8 +264,7 @@ class SeckillServiceTest {
     @Test
     @SuppressWarnings("unchecked")
     void mqConfirmNackShouldRollbackRedisAndMarkOrderFailed() throws Exception {
-        String pendingJson = objectMapper.writeValueAsString(new SeckillCacheService.MqPendingContext(10L, 1001L, 1));
-        when(valueOperations.getAndDelete("yuedong:seckill:mq:pending:8001")).thenReturn(pendingJson);
+        cacheService.recordMqPending(8001L, 10L, 1001L, 1);
 
         mqCallbackRegistrar.onConfirm(new CorrelationData("order:8001"), false, "broker reject");
 
@@ -273,10 +277,7 @@ class SeckillServiceTest {
     @Test
     @SuppressWarnings("unchecked")
     void mqReturnedMessageShouldRollbackOnceAndIgnoreFollowingAckTrue() throws Exception {
-        String pendingJson = objectMapper.writeValueAsString(new SeckillCacheService.MqPendingContext(10L, 1001L, 2));
-        when(valueOperations.getAndDelete("yuedong:seckill:mq:pending:8002"))
-                .thenReturn(pendingJson)
-                .thenReturn(null);
+        cacheService.recordMqPending(8002L, 10L, 1001L, 2);
 
         MessageProperties props = new MessageProperties();
         props.setHeader("spring_returned_message_correlation", "order:8002");

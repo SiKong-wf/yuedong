@@ -131,7 +131,7 @@ MySQL 共 **13 张表**（用户 1 + 运动 2 + 积分 4 + 商品 6），Postgre
 | 运动失效重复扣回 | `(user_id, biz_key)`，`biz_key=adjust:{recordId}` | 同上 | 先查后插 + 唯一索引 |
 | 签到重复 | `(user_id, sign_date)` | `sport_sign_record.uk_user_date` | Redis `SETBIT` 返回值 + 唯一索引 |
 | 下单重复提交 | `(user_id, request_id)` | `sport_order.uk_request_id` | 先查后插 + 唯一索引 |
-| 领券重复/MQ 重投 | `user_coupon.request_id` | `user_coupon.uk_request_id` | Redis 短锁 + 唯一索引 |
+| 领券重复/MQ 重投 | `user_coupon.id`（雪花主键） | `user_coupon` 主键 | Redis 短锁 + 预生成主键冲突兜底 |
 | 订单号重复 | `order_no` | `sport_order.uk_order_no` | 唯一索引 |
 | Agent 消息重复提交 | `(conversation_id, client_message_id)` | `agent_message.uk_conv_client` | 唯一索引 |
 | Agent 事件重复消费 | `event_id` | `agent_event_consumed` 主键 + PG advisory lock | 先查后写 + 事务级锁 |
@@ -591,10 +591,8 @@ erDiagram
 |---|---|---|---|---|---|
 | `id` | bigint | 否 | 无 | PK | 优惠券 id，雪花 ID |
 | `name` | varchar(50) | 否 | 无 | — | 优惠券名称 |
-| `discount_type` | tinyint | 否 | 无 | — | 折扣类型：1 每满减、2 折扣、3 无门槛、4 满减 |
-| `discount_value` | int | 否 | 无 | — | 折扣值：满减存金额（分），折扣存折扣率（如 80） |
-| `threshold_amount` | int | 否 | `0` | — | 使用门槛，分 |
-| `max_discount_amount` | int | 否 | `0` | — | 最高优惠金额，分，0 不限制 |
+| `discount_type` | tinyint | 否 | 无 | — | 折扣类型：1 无门槛、2 折扣 |
+| `discount_value` | int | 否 | 无 | — | 折扣值：无门槛存减免金额（分），折扣存折扣率（如 80） |
 | `total_num` | int | 否 | `0` | — | 总数量 |
 | `issue_num` | int | 否 | `0` | — | 已发放数量 |
 | `used_num` | int | 否 | `0` | — | 已使用数量 |
@@ -604,7 +602,7 @@ erDiagram
 | `term_days` | int | 否 | `0` | — | 有效期天数，0 表示使用固定有效期 |
 | `term_begin_time` | datetime | 是 | NULL | — | 有效期开始时间 |
 | `term_end_time` | datetime | 是 | NULL | — | 有效期结束时间 |
-| `status` | tinyint | 否 | `1` | IDX | 状态：1 待发放、2 未开始、3 发放中、4 已结束、5 暂停 |
+| `status` | tinyint | 否 | `1` | IDX | 状态：1 待发放、2 发放中、3 暂停、4 已结束 |
 | `create_time` | datetime | 否 | `CURRENT_TIMESTAMP` | — | 创建时间 |
 | `update_time` | datetime | 否 | `CURRENT_TIMESTAMP`（更新自动刷新） | — | 更新时间 |
 
@@ -617,14 +615,14 @@ erDiagram
 
 **业务约束与枚举**
 
-- 当前实现只使用 `status=3`（发放中）与 `status=5`（暂停）；1/2/4 为 DDL 预留。
+- 当前实现只使用 `status=2`（发放中）与 `status=3`（暂停）；1/4 为 DDL 预留。
 - `issue_num`、`used_num` 只能通过 Mapper 原子 SQL 增减，防超发、防负数。
-- `discount_type=1` 每满减：`(total / threshold) * discount_value`；=2 折扣：`total * (100 - discount_value) / 100`；=3/4 直减 `discount_value`；结果受 `max_discount_amount` 与订单总额双重上限约束。
+- `discount_type=1` 无门槛立减：直接减 `discount_value`；`=2` 折扣：`total * (100 - discount_value) / 100`；结果夹在 `[0, 订单总额]`。
 - 有效期：模板给定 `term_begin_time/term_end_time` 优先；否则领取时间 + `term_days`（<=0 时默认 30 天）。
 
 **典型查询与索引匹配**
 
-- 领券中心：`WHERE status = 3 AND (issue_begin_time IS NULL OR issue_begin_time <= NOW()) AND (issue_end_time IS NULL OR issue_end_time >= NOW())` → `idx_status_issue` 先按状态收窄，时间条件过滤。
+- 领券中心：`WHERE status = 2 AND (issue_begin_time IS NULL OR issue_begin_time <= NOW()) AND (issue_end_time IS NULL OR issue_end_time >= NOW())` → `idx_status_issue` 先按状态收窄，时间条件过滤。
 - 后台全量：`ORDER BY create_time DESC`，表较小，全表 + 排序可接受。
 
 #### 5.4.4 user_coupon · 用户优惠券
@@ -638,10 +636,9 @@ erDiagram
 
 | 字段 | 类型 | NULL | 默认值 | 键 | 说明 |
 |---|---|---|---|---|---|
-| `id` | bigint | 否 | 无 | PK | 用户券 id，雪花 ID |
+| `id` | bigint | 否 | 无 | PK | 用户券 id，雪花 ID（兼作异步领券幂等主键） |
 | `user_id` | bigint | 否 | 无 | IDX | 用户 id |
 | `coupon_id` | bigint | 否 | 无 | IDX | 优惠券模板 id（逻辑） |
-| `request_id` | varchar(64) | 是 | NULL | UK | 领券请求 id，MQ 消费幂等 |
 | `term_begin_time` | datetime | 是 | NULL | — | 有效期开始时间 |
 | `term_end_time` | datetime | 是 | NULL | — | 有效期结束时间 |
 | `used_time` | datetime | 是 | NULL | — | 使用时间 |
@@ -653,22 +650,20 @@ erDiagram
 
 | 索引名 | 类型 | 字段 | 设计目的 |
 |---|---|---|---|
-| `PRIMARY` | 主键 | `id` | 核销、退还、详情 |
-| `uk_request_id` | 唯一 | `request_id` | 领券（含 MQ 重复消费）只发一次 |
+| `PRIMARY` | 主键 | `id` | 核销、退还、详情；未来切 MQ 异步领券时预生成 id 兼作幂等唯一约束 |
 | `idx_user_status` | 普通 | `user_id`, `status` | 查「我的可用/已用/过期券」 |
 | `idx_coupon_id` | 普通 | `coupon_id` | 统计单张券的领取与核销 |
 
 **业务约束与枚举**
 
 - 状态流转：1 → 2（下单核销）、2 → 1（取消订单退还）；3 由过期任务写入。
-- `request_id` 允许 NULL；MySQL 唯一索引允许多个 NULL，因此历史/手工数据不受影响。
-- 领券三层并发控制：Redis `SET NX`（券 + 用户，5 秒）→ `issue_num` 条件更新占名额 → `uk_request_id` 兜底。
+- 幂等设计：使用雪花主键 `id` 自身承担唯一约束，省去单独 `request_id` 列；若未来切为 MQ 异步领券，发消息前先生成雪花 `id`，消费者指定该 `id` 插入，重复消息触发主键冲突即幂等。
+- 领券三层并发控制：Redis `SET NX`（券 + 用户，5 秒）→ `issue_num` 条件更新占名额 → 雪花主键 `id` 落库。
 
 **典型查询与索引匹配**
 
 - 我的券：`WHERE user_id = ? AND status = ? ORDER BY create_time DESC` → `idx_user_status`。
 - 领券限领校验：`WHERE user_id = ? AND coupon_id = ?` → `idx_coupon_id` 回表后按用户过滤（也可由 `idx_user_status` 辅助）。
-- 重复领券：插入 `request_id` → `uk_request_id`。
 
 #### 5.4.5 sport_order · 运动产品订单
 
@@ -1305,7 +1300,7 @@ stateDiagram-v2
 | `uk_user_date` | `sport_sign_record` | `user_id`, `sign_date` | 同一天重复签到 | 签到落库 |
 | `uk_request_id` | `sport_order` | `request_id` | 下单接口重复提交 | 前端重试、网关重放 |
 | `uk_order_no` | `sport_order` | `order_no` | 订单号碰撞 | 同毫秒随机数冲突 |
-| `uk_request_id` | `user_coupon` | `request_id` | 领券重复落库 | MQ 重投、用户连点 |
+| `PRIMARY` | `user_coupon` | `id`（雪花 ID） | 领券重复落库 | 异步领券预生成主键、重复消息重投 |
 | `uk_conv_client` | `agent_message` | `conversation_id`, `client_message_id` | Agent 消息重复提交 | 前端重试、断线重连 |
 | `uk_conv_seq` | `agent_message` | `conversation_id`, `seq` | 并发写入 seq 冲突 | 同会话并发请求 |
 | `uk_memory_user_key` | `agent_memory` | `user_id`, `memory_key` | 同一原始 key 重复 | 旧逻辑/脚本写入 |
@@ -1431,7 +1426,7 @@ stateDiagram-v2
 
 - 下单幂等：先按 `(user_id, request_id)` 查重，命中直接返回原订单；并发由 `uk_request_id` 兜底。
 - 库存：`decrStock` / `incrStock` 原子 SQL；禁止 `updateById` 覆盖库存。
-- 券核销：只有本人、`status=1`、在有效期内、金额达门槛才可用；`calculateDiscount` 结果再受 `max_discount_amount` 与订单总额限制。
+- 券核销：只有本人、`status=1`、在有效期内才可用；`calculateDiscount` 结果受订单总额约束。
 - 状态更新必须带原状态条件，避免支付与取消并发互相覆盖。
 - 超时关单：`status=0 AND create_time < NOW()-30min`，每 5 分钟执行，单批最多 100 条；单笔失败只记日志。
 - 已知并发缺口：`cancelInternal` 未校验更新行数，极端并发下可能重复回补库存（见第 11 章）。
@@ -1824,11 +1819,11 @@ WHERE table_schema = 'public';
 | 8 | 删除运动记录为物理删除 | 历史记录不可追溯，只留下负数调整流水 | 需要留痕时改为逻辑删除并保留记录快照 |
 | 9 | 管理端运动记录只读，已移除审核与积分规则页面 | 管理员不能修改/作废用户记录 | 如恢复审核能力，需重建审核表与状态字段 |
 | 10 | `sport_order.status` 3（已完成）、4（已退款）在 DDL 中定义，当前实现只写 0/1/2 | 查询/报表需容忍不存在的状态 | 接入真实支付/退款后再实现流转 |
-| 11 | `coupon.status` 1（待发放）、2（未开始）、4（已结束）在 DDL 中定义，当前实现只用 3（发放中）/5（暂停） | 后台状态筛选需按实际使用范围提示 | 保持现有两态；如需完整生命周期再补定时任务 |
+| 11 | `coupon.status` 1（待发放）、4（已结束）在 DDL 中定义，当前实现只用 2（发放中）/3（暂停） | 后台状态筛选需按实际使用范围提示 | 保持现有两态；如需完整生命周期再补定时任务 |
 | 12 | PostgreSQL 表的默认值大多在 SQLAlchemy 应用层，迁移未设置 `server_default`；仅 `agent_outbox.status/attempts` 有数据库默认值 | 绕过 ORM 的直接 SQL 插入必须显式赋值 | 运维脚本插入时补齐 `created_at`、`status`、`attempts` 等字段 |
 | 13 | `sport_sign_record` 已删除与 `uk_user_date` 重复的 `idx_user_date`，并新增 `idx_sign_date(sign_date)` | 按月清理按单列范围删除，缺该索引会退化为全表扫描 | 已通过 `patch-simplify-sign-record.sql` 处理 |
 | 14 | `sport_order.coupon_ids` 用逗号分隔字符串保存用户券 id，当前一次最多一张 | 多券场景无法做外键/索引关联，统计困难 | 多券上线前改为 `sport_order_coupon` 关联表 |
-| 15 | `user_coupon.request_id`、`sport_order.request_id`、`agent_message.client_message_id` 可为 NULL，唯一索引允许多个 NULL | 历史数据/手工数据可重复 NULL，不会报错 | 新写入路径应始终生成非空幂等号 |
+| 15 | `sport_order.request_id`、`agent_message.client_message_id` 可为 NULL，唯一索引允许多个 NULL（`user_coupon` 已改由主键 `id` 承担幂等） | 历史数据/手工数据可重复 NULL，不会报错 | 新写入路径应始终生成非空幂等号 |
 | 16 | `product_category.id` 无 `AUTO_INCREMENT`，由种子/手工指定；实体使用 `IdType.INPUT` | 新增分类必须显式给 id | 避免与已有种子 id 冲突 |
 | 17 | `OrderService.cancelInternal` 更新订单状态时未检查影响行数 | 极端并发取消同一订单时可能重复回补库存 | 建议判断 `update` 返回行数，只有 1 才回补库存/退券 |
 | 18 | `agent_memory.confidence` 为 `numeric(3,2)`，理论上限 9.99，业务约定 0.00~1.00 | 非法写入不会被数据库拒绝 | 应用层保持校验；必要时加 `CHECK (confidence >= 0 AND confidence <= 1)` |

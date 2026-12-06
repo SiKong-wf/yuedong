@@ -92,12 +92,15 @@ public class SeckillOrderConsumer {
      * 执行事务落库；业务校验失败写入失败标记并直接拒收进死信触发补偿，瞬时异常交由 Spring AMQP 重试。
      */
     public void handleOrderCreate(SeckillOrderMessage msg) {
-        boolean[] created = {false};
+        boolean[] shouldSendDelayClose = {false};
         transactionTemplate.executeWithoutResult(status -> {
             SportOrder existed = orderMapper.selectOne(new LambdaQueryWrapper<SportOrder>()
                     .eq(SportOrder::getUserId, msg.getUserId())
                     .eq(SportOrder::getRequestId, msg.getRequestId()));
             if (existed != null) {
+                if (Integer.valueOf(0).equals(existed.getStatus())) {
+                    shouldSendDelayClose[0] = true;
+                }
                 return;
             }
 
@@ -119,7 +122,7 @@ public class SeckillOrderConsumer {
             int total = msg.getSeckillPrice() * msg.getQuantity();
             SportOrder order = new SportOrder();
             order.setId(msg.getOrderId());
-            order.setOrderNo(orderNo());
+            order.setOrderNo(orderNo(msg.getOrderId()));
             order.setRequestId(msg.getRequestId());
             order.setUserId(msg.getUserId());
             order.setSeckillId(msg.getSeckillId());
@@ -130,8 +133,21 @@ public class SeckillOrderConsumer {
             try {
                 orderMapper.insert(order);
             } catch (DuplicateKeyException e) {
-                status.setRollbackOnly();
-                return;
+                // 仅当订单主键或幂等 requestId 已存在时视作重复投递幂等结束；其他唯一约束异常继续抛出触发重试/死信补偿
+                SportOrder dup = orderMapper.selectById(msg.getOrderId());
+                if (dup == null) {
+                    dup = orderMapper.selectOne(new LambdaQueryWrapper<SportOrder>()
+                            .eq(SportOrder::getUserId, msg.getUserId())
+                            .eq(SportOrder::getRequestId, msg.getRequestId()));
+                }
+                if (dup != null) {
+                    status.setRollbackOnly();
+                    if (Integer.valueOf(0).equals(dup.getStatus())) {
+                        shouldSendDelayClose[0] = true;
+                    }
+                    return;
+                }
+                throw e;
             }
 
             SportOrderItem item = new SportOrderItem();
@@ -144,10 +160,10 @@ public class SeckillOrderConsumer {
             item.setDiscountAmount(0);
             item.setRealAmount(total);
             orderItemMapper.insert(item);
-            created[0] = true;
+            shouldSendDelayClose[0] = true;
         });
 
-        if (created[0]) {
+        if (shouldSendDelayClose[0]) {
             sendDelayCloseMessage(msg.getOrderId());
         }
     }
@@ -161,8 +177,7 @@ public class SeckillOrderConsumer {
         }
     }
 
-    private String orderNo() {
-        return "YD" + System.currentTimeMillis()
-                + String.format("%04d", ThreadLocalRandom.current().nextInt(10000));
+    private String orderNo(Long orderId) {
+        return "YD" + orderId;
     }
 }

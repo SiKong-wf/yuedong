@@ -17,11 +17,11 @@ import java.time.LocalDateTime;
 /**
  * 优惠券表单入参。
  *
- * <p>字段含义：name 券名；discountType 优惠类型（1 每满减 / 2 折扣 / 3 无门槛 / 4 满减）；
- * discountValue 优惠值；thresholdAmount 使用门槛，默认 0；maxDiscountAmount 最高优惠，默认 0 不限制；
+ * <p>字段含义：name 券名；discountType 优惠类型（1 无门槛 / 2 折扣）；
+ * discountValue 优惠值（无门槛为金额分，折扣为折扣率，如 80 表示 8 折）；
  * totalNum 发放总量；userLimit 每人限领；issueBeginTime/issueEndTime 发放窗口；
  * termDays 领取后有效天数，默认 30；termBeginTime/termEndTime 固定有效期；
- * status 初始状态，默认 3（发放中）。</p>
+ * status 初始状态，默认 2（发放中）。</p>
  *
  * <p>关键约束：name、discountType、discountValue、totalNum、userLimit 必填；
  * 已发放数量与已核销数量不在入参内，创建时由 Service 置 0。</p>
@@ -34,8 +34,6 @@ public class CouponFormDTO {
     private Integer discountType;
     @NotNull(message = "优惠值不能为空")
     private Integer discountValue;
-    private Integer thresholdAmount = 0;
-    private Integer maxDiscountAmount = 0;
     @NotNull(message = "发放总量不能为空")
     private Integer totalNum;
     @NotNull(message = "每人限领不能为空")
@@ -49,5 +47,5 @@ public class CouponFormDTO {
     private LocalDateTime termBeginTime;
     @JsonFormat(pattern = "yyyy-MM-dd HH:mm:ss")
     private LocalDateTime termEndTime;
-    private Integer status = 3;
+    private Integer status = 2;
 }

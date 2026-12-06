@@ -17,8 +17,8 @@ import java.time.LocalDateTime;
 /**
  * 优惠券展示对象。
  *
- * <p>字段含义：name 券名；discountType 优惠类型（1 每满减 / 2 折扣 / 3 无门槛 / 4 满减）；
- * discountValue 优惠值；thresholdAmount 使用门槛；maxDiscountAmount 最高优惠；termDays 有效天数；
+ * <p>字段含义：name 券名；discountType 优惠类型（1 无门槛 / 2 折扣）；
+ * discountValue 优惠值；termDays 有效天数；
  * issueBeginTime/issueEndTime 发放窗口；totalNum 总量；issueNum 已发放；userLimit 每人限领；
  * status 券状态；received 当前用户是否已领过（后台列表中为空）；available 是否还有余量可领。</p>
  */
@@ -29,8 +29,6 @@ public class CouponVO {
     private String name;
     private Integer discountType;
     private Integer discountValue;
-    private Integer thresholdAmount;
-    private Integer maxDiscountAmount;
     private Integer termDays;
     @JsonFormat(pattern = "yyyy-MM-dd HH:mm:ss")
     private LocalDateTime issueBeginTime;

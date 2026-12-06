@@ -223,6 +223,35 @@ class OrderServiceCacheInvalidationTest {
         verify(seckillCacheService).rollback(88L, 1L, 1);
     }
 
+    @Test
+    void createWithAlreadyUsedCouponShouldRejectAndRollback() {
+        when(orderMapper.selectOne(any())).thenReturn(null);
+        when(productMapper.selectById(1001L)).thenReturn(product(1001L, 1L));
+        com.yuedong.product.domain.entity.UserCoupon uc = new com.yuedong.product.domain.entity.UserCoupon();
+        uc.setId(8001L);
+        uc.setUserId(1L);
+        uc.setCouponId(2001L);
+        uc.setStatus(1);
+        when(userCouponMapper.selectById(8001L)).thenReturn(uc);
+        com.yuedong.product.domain.entity.Coupon coupon = new com.yuedong.product.domain.entity.Coupon();
+        coupon.setId(2001L);
+        coupon.setDiscountType(1);
+        coupon.setDiscountValue(20);
+        when(couponMapper.selectById(2001L)).thenReturn(coupon);
+        when(couponService.calculateDiscount(coupon, 100)).thenReturn(20);
+        when(productMapper.decrStock(1001L, 1)).thenReturn(1);
+        when(userCouponMapper.update(isNull(), any())).thenReturn(0);
+
+        OrderCreateDTO dto = new OrderCreateDTO();
+        dto.setProductId(1001L);
+        dto.setQuantity(1);
+        dto.setUserCouponId(8001L);
+        dto.setRequestId("req-concurrent-coupon");
+
+        org.junit.jupiter.api.Assertions.assertThrows(
+                com.yuedong.common.exception.BizException.class, () -> orderService.create(dto));
+    }
+
     private void commit() {
         for (TransactionSynchronization synchronization : TransactionSynchronizationManager.getSynchronizations()) {
             synchronization.afterCommit();

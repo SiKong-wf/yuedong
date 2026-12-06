@@ -39,7 +39,7 @@ public class UserCouponController {
     /**
      * 查询领券中心可领取的优惠券。
      *
-     * <p>HTTP：GET /user-coupons/available，需登录；只返回发放中（status = 3）
+     * <p>HTTP：GET /user-coupons/available，需登录；只返回发放中（status = 2）
      * 且处于发放时间窗口内的券，并标记当前用户是否已领、是否还有余量。</p>
      */
     @GetMapping("/available")

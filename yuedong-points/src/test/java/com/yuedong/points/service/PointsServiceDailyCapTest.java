@@ -10,6 +10,7 @@ package com.yuedong.points.service;
 import com.baomidou.mybatisplus.core.MybatisConfiguration;
 import com.baomidou.mybatisplus.core.metadata.TableInfoHelper;
 import com.yuedong.api.dto.SportRecordCreatedEvent;
+import com.yuedong.api.dto.SportRecordInvalidatedEvent;
 import com.yuedong.points.constants.RedisKeys;
 import com.yuedong.points.domain.entity.PointsRecord;
 import com.yuedong.points.domain.entity.Season;
@@ -149,6 +150,62 @@ class PointsServiceDailyCapTest {
         assertEquals(Map.of("_init", "0"), mapCaptor.getValue());
         verify(redisTemplate).expire(key, Duration.ofDays(2));
         verify(boardService).increment(103L, 2, 7);
+    }
+
+    @Test
+    void handleInvalidatedShouldReleaseDailyCapFieldAndSupportOutOfOrderTombstone() {
+        LocalDate bizDate = LocalDate.of(2026, 12, 2);
+        String key = RedisKeys.DAILY_TOTAL + bizDate + ":105";
+
+        // 1) 正常先入账后删除：写入负数调整流水，并释放 Redis 当日额度占位
+        PointsRecord original = new PointsRecord();
+        original.setId(9L);
+        original.setUserId(105L);
+        original.setSportRecordId(6001L);
+        original.setUserSportId(1L);
+        original.setPointsType(1);
+        original.setPoints(50);
+        original.setSeasonId(7);
+        original.setBizDate(bizDate);
+
+        when(pointsRecordMapper.selectCount(any())).thenReturn(0L);
+        when(pointsRecordMapper.selectOne(any())).thenReturn(original);
+        when(redisTemplate.hasKey(key)).thenReturn(true);
+        when(redisTemplate.opsForHash()).thenReturn(hashOperations);
+
+        pointsService.handleInvalidated(SportRecordInvalidatedEvent.builder()
+                .eventId("inv-6001")
+                .userId(105L)
+                .recordId(6001L)
+                .bizDate(bizDate)
+                .build());
+
+        verify(boardService).increment(105L, -50, 7);
+        verify(hashOperations).putIfAbsent(key, "_init", "0");
+        verify(hashOperations).delete(key, "6001");
+
+        // 2) 失效先于创建到达：写入 0 分墓碑，随后创建事件到达时直接跳过计分
+        when(pointsRecordMapper.selectOne(any())).thenReturn(null);
+        when(seasonService.currentSeason()).thenReturn(season(7));
+
+        pointsService.handleInvalidated(SportRecordInvalidatedEvent.builder()
+                .eventId("inv-6002")
+                .userId(105L)
+                .recordId(6002L)
+                .bizDate(bizDate)
+                .build());
+
+        ArgumentCaptor<PointsRecord> tombstoneCaptor = ArgumentCaptor.forClass(PointsRecord.class);
+        verify(pointsRecordMapper, org.mockito.Mockito.times(2)).insert(tombstoneCaptor.capture());
+        PointsRecord tombstone = tombstoneCaptor.getAllValues().get(1);
+        assertEquals("sport:6002", tombstone.getBizKey());
+        assertEquals(4, tombstone.getPointsType());
+        assertEquals(0, tombstone.getPoints());
+
+        when(pointsRecordMapper.selectOne(any())).thenReturn(tombstone);
+        pointsService.handleCreated(event(105L, 6002L, 3600, bizDate));
+        // 迟到的创建事件不应增加榜单分值
+        verify(boardService, org.mockito.Mockito.never()).increment(eq(105L), eq(6), any());
     }
 
     private Season season(int id) {

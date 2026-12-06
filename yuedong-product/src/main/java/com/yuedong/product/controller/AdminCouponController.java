@@ -26,8 +26,8 @@ import java.util.List;
 /**
  * 管理端优惠券接口。
  *
- * <p>券状态只通过本类的 issue（改为 3 发放中）与 pause（改为 5 暂停）两个动作流转，
- * 创建后若无显式传入状态即默认 3，可直接被用户领取。</p>
+ * <p>券状态只通过本类的 issue（改为 2 发放中）与 pause（改为 3 暂停）两个动作流转，
+ * 创建后若无显式传入状态即默认 2，可直接被用户领取。</p>
  *
  * <p>关键约束：管理端权限完全依赖网关对 /api/admin/** 的角色拦截，本类内没有额外的角色判断。</p>
  */
@@ -60,7 +60,16 @@ public class AdminCouponController {
     }
 
     /**
-     * 开始发放优惠券：状态置为 3，发放开始时间为空时补为当前时间。
+     * 独立预热：把券模板元信息、剩余名额与用户已领计数加载进 Redis，不改变数据库 status。
+     */
+    @PutMapping("/{id}/preheat")
+    public R<Void> preheat(@PathVariable("id") Long id) {
+        couponService.preheat(id);
+        return R.ok();
+    }
+
+    /**
+     * 启用发放：状态置为 2（已启用），发放开始时间为空时补为当前时间；未预热时自动预热。
      *
      * <p>HTTP：PUT /admin/coupons/{id}/issue，需管理员 token；券不存在时抛 COUPON_NOT_FOUND。</p>
      */
@@ -71,7 +80,16 @@ public class AdminCouponController {
     }
 
     /**
-     * 暂停发放优惠券：状态置为 5。
+     * 校准预热：以数据库真实余量与用户已领计数覆盖重建 Redis 缓存。
+     */
+    @PutMapping("/{id}/reheat")
+    public R<Void> reheat(@PathVariable("id") Long id) {
+        couponService.reheat(id);
+        return R.ok();
+    }
+
+    /**
+     * 暂停发放优惠券：状态置为 3。
      *
      * <p>HTTP：PUT /admin/coupons/{id}/pause，需管理员 token；暂停后用户无法再领取，
      * 已领取的券仍可正常使用。</p>

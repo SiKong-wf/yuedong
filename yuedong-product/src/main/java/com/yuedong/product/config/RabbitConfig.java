@@ -27,6 +27,9 @@ import org.springframework.context.annotation.Configuration;
  * 2) 超时关单延迟链路（15 分钟 TTL）：
  *    yuedong.seckill.topic --seckill.order.delay--> yuedong.seckill.order.delay.queue
  *      --(15min 到期)--> yuedong.seckill.close.topic --> yuedong.seckill.order.close.queue
+ * 3) 优惠券异步领取与死信补偿链路：
+ *    yuedong.coupon.topic --coupon.receive--> yuedong.coupon.receive.queue
+ *      --(重试耗尽/拒收)--> yuedong.coupon.dlx.topic --> yuedong.coupon.receive.dlq
  * </pre>
  */
 @Configuration
@@ -45,6 +48,14 @@ public class RabbitConfig {
     public static final String SECKILL_ORDER_DELAY_KEY = "seckill.order.delay";
     public static final String SECKILL_ORDER_CLOSE_QUEUE = "yuedong.seckill.order.close.queue";
     public static final String SECKILL_ORDER_CLOSE_KEY = "seckill.order.close";
+
+    public static final String COUPON_EXCHANGE = "yuedong.coupon.topic";
+    public static final String COUPON_RECEIVE_QUEUE = "yuedong.coupon.receive.queue";
+    public static final String COUPON_RECEIVE_KEY = "coupon.receive";
+
+    public static final String COUPON_DLX_EXCHANGE = "yuedong.coupon.dlx.topic";
+    public static final String COUPON_RECEIVE_DLQ = "yuedong.coupon.receive.dlq";
+    public static final String COUPON_RECEIVE_DLQ_KEY = "coupon.receive.dlq";
 
     @Value("${yuedong.seckill.pay-timeout-ms:900000}")
     private long payTimeoutMs = 900_000L;
@@ -109,6 +120,39 @@ public class RabbitConfig {
     @Bean
     public Binding seckillOrderCloseBinding(Queue seckillOrderCloseQueue, TopicExchange seckillCloseExchange) {
         return BindingBuilder.bind(seckillOrderCloseQueue).to(seckillCloseExchange).with(SECKILL_ORDER_CLOSE_KEY);
+    }
+
+    @Bean
+    public TopicExchange couponExchange() {
+        return new TopicExchange(COUPON_EXCHANGE, true, false);
+    }
+
+    @Bean
+    public TopicExchange couponDlxExchange() {
+        return new TopicExchange(COUPON_DLX_EXCHANGE, true, false);
+    }
+
+    @Bean
+    public Queue couponReceiveQueue() {
+        return QueueBuilder.durable(COUPON_RECEIVE_QUEUE)
+                .deadLetterExchange(COUPON_DLX_EXCHANGE)
+                .deadLetterRoutingKey(COUPON_RECEIVE_DLQ_KEY)
+                .build();
+    }
+
+    @Bean
+    public Queue couponReceiveDlq() {
+        return QueueBuilder.durable(COUPON_RECEIVE_DLQ).build();
+    }
+
+    @Bean
+    public Binding couponReceiveBinding(Queue couponReceiveQueue, TopicExchange couponExchange) {
+        return BindingBuilder.bind(couponReceiveQueue).to(couponExchange).with(COUPON_RECEIVE_KEY);
+    }
+
+    @Bean
+    public Binding couponReceiveDlqBinding(Queue couponReceiveDlq, TopicExchange couponDlxExchange) {
+        return BindingBuilder.bind(couponReceiveDlq).to(couponDlxExchange).with(COUPON_RECEIVE_DLQ_KEY);
     }
 
     @Bean

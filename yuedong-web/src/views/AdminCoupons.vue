@@ -13,28 +13,68 @@
       <el-button type="success" @click="openCreate">新增优惠券</el-button>
     </div>
 
-    <div class="page-card">
+    <div class="admin-kpi-grid">
+      <article class="admin-kpi is-dark">
+        <span class="admin-kpi-label">全部优惠券</span>
+        <strong class="admin-kpi-value">{{ coupons.length }}<small>种</small></strong>
+        <span class="admin-kpi-note">已创建的券模板</span>
+      </article>
+      <article class="admin-kpi">
+        <span class="admin-kpi-label">发放中</span>
+        <strong class="admin-kpi-value">{{ couponStats.issuing }}<small>种</small></strong>
+        <span class="admin-kpi-note">用户端可以领取</span>
+      </article>
+      <article class="admin-kpi">
+        <span class="admin-kpi-label">累计发放</span>
+        <strong class="admin-kpi-value">{{ couponStats.issued }}<small>张</small></strong>
+        <span class="admin-kpi-note">全部券模板已发放量</span>
+      </article>
+      <article class="admin-kpi">
+        <span class="admin-kpi-label">剩余额度</span>
+        <strong class="admin-kpi-value">{{ couponStats.remaining }}<small>张</small></strong>
+        <span class="admin-kpi-note">全部券模板剩余可发量</span>
+      </article>
+    </div>
+
+    <section class="page-card">
+      <div class="page-section-head">
+        <div>
+          <span class="section-kicker">COUPON CONTROL</span>
+          <h3>券模板</h3>
+        </div>
+        <span>共 {{ coupons.length }} 种</span>
+      </div>
       <el-table :data="coupons" empty-text="还没有优惠券">
         <el-table-column prop="name" label="名称" min-width="150" />
-        <el-table-column label="规则" min-width="160">
-          <template #default="{ row }">{{ couponText(row) }}</template>
+        <el-table-column label="规则" min-width="220">
+          <template #default="{ row }">
+            <span>{{ couponText(row) }}</span>
+            <span v-if="!isSupportedType(row.discountType)" class="legacy-note">历史类型</span>
+          </template>
         </el-table-column>
-        <el-table-column label="发放/总量" width="120">
-          <template #default="{ row }">{{ row.issueNum }} / {{ row.totalNum }}</template>
+        <el-table-column label="发放 / 总量" width="190">
+          <template #default="{ row }">
+            <div class="issue-copy">{{ row.issueNum }} / {{ row.totalNum }}</div>
+            <el-progress :percentage="issuePercent(row)" :stroke-width="5" color="var(--color-accent)" :show-text="false" />
+          </template>
         </el-table-column>
         <el-table-column label="状态" width="100">
           <template #default="{ row }">
             <el-tag :type="statusType(row.status)" size="small">{{ statusText(row.status) }}</el-tag>
           </template>
         </el-table-column>
-        <el-table-column label="操作" width="180">
+        <el-table-column label="操作" width="330">
           <template #default="{ row }">
-            <el-button v-if="row.status !== 3" text type="success" @click="issue(row)">开始发放</el-button>
-            <el-button v-if="row.status === 3" text type="danger" @click="pause(row)">暂停</el-button>
+            <div class="action-group">
+              <el-button text type="primary" @click="preheat(row)">预热</el-button>
+              <el-button v-if="row.status !== 2" text type="success" @click="issue(row)">启用发放</el-button>
+              <el-button v-if="row.status === 2" text type="warning" @click="reheat(row)">校准</el-button>
+              <el-button v-if="row.status === 2" text type="danger" @click="pause(row)">暂停</el-button>
+            </div>
           </template>
         </el-table-column>
       </el-table>
-    </div>
+    </section>
 
     <el-dialog v-model="dialogVisible" title="新增优惠券" width="560px">
       <el-form :model="form" label-width="110px">
@@ -43,20 +83,12 @@
         </el-form-item>
         <el-form-item label="优惠类型">
           <el-select v-model="form.discountType" style="width: 100%">
-            <el-option label="满减" :value="4" />
-            <el-option label="无门槛" :value="3" />
+            <el-option label="无门槛" :value="1" />
             <el-option label="折扣" :value="2" />
-            <el-option label="每满减" :value="1" />
           </el-select>
         </el-form-item>
-        <el-form-item :label="form.discountType === 2 ? '折扣(80=8折)' : '优惠值(元)'">
-          <el-input-number v-model="form.discountValue" :min="0" style="width: 100%" />
-        </el-form-item>
-        <el-form-item label="门槛(元)">
-          <el-input-number v-model="form.thresholdYuan" :min="0" style="width: 100%" />
-        </el-form-item>
-        <el-form-item label="最高优惠(元)">
-          <el-input-number v-model="form.maxDiscountYuan" :min="0" style="width: 100%" />
+        <el-form-item :label="form.discountType === 2 ? '折扣(80=8折)' : '优惠金额(元)'">
+          <el-input-number v-model="form.discountValue" :min="1" :max="form.discountType === 2 ? 99 : undefined" style="width: 100%" />
         </el-form-item>
         <el-form-item label="发放总量">
           <el-input-number v-model="form.totalNum" :min="1" style="width: 100%" />
@@ -84,21 +116,24 @@
 
 <script setup>
 // 优惠券管理组件职责：创建优惠券并控制发放状态（开始发放 / 暂停）。
-// 关键状态：coupons（券列表）、form（创建表单：优惠类型、优惠值、门槛、总量、限领、有效天数、发放时段）、
+// 关键状态：coupons（券列表）、form（创建表单：优惠类型、优惠值、总量、限领、有效天数、发放时段）、
 // dialogVisible/saving（弹窗与提交状态）。
-import { onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref } from 'vue'
 import { ElMessage } from 'element-plus'
-import { getAdminCoupons, issueCoupon, pauseCoupon, saveCoupon } from '../api'
+import { getAdminCoupons, issueCoupon, pauseCoupon, preheatCoupon, reheatCoupon, saveCoupon } from '../api'
 
 const coupons = ref([])
 const dialogVisible = ref(false)
 const saving = ref(false)
+const couponStats = computed(() => ({
+  issuing: coupons.value.filter((coupon) => coupon.status === 2).length,
+  issued: coupons.value.reduce((sum, coupon) => sum + (coupon.issueNum || 0), 0),
+  remaining: coupons.value.reduce((sum, coupon) => sum + Math.max((coupon.totalNum || 0) - (coupon.issueNum || 0), 0), 0)
+}))
 const form = reactive({
   name: '',
-  discountType: 4,
-  discountValue: 0,
-  thresholdYuan: 0,
-  maxDiscountYuan: 0,
+  discountType: 1,
+  discountValue: 10,
   totalNum: 100,
   userLimit: 1,
   termDays: 30,
@@ -111,31 +146,37 @@ function yuan(fen) {
   return ((fen || 0) / 100).toFixed(2)
 }
 
-// 优惠券规则文案：discountType 4 满减、3 无门槛、2 折扣、其余按每满减展示
+// 优惠券规则文案：discountType 1 无门槛、2 折扣
 function couponText(c) {
-  if (c.discountType === 4) return `满${yuan(c.thresholdAmount)}减${yuan(c.discountValue)}`
-  if (c.discountType === 3) return `无门槛减${yuan(c.discountValue)}`
-  if (c.discountType === 2) return `${c.discountValue / 10}折`
-  return `每满${yuan(c.thresholdAmount)}减${yuan(c.discountValue)}`
+  if (c.discountType === 1) return `无门槛减 ¥${yuan(c.discountValue)}`
+  if (c.discountType === 2) return `${c.discountValue / 10} 折`
+  return '历史优惠券，规则以券名为准'
 }
 
-// 券状态文案映射：1 待发放、2 未开始、3 发放中、4 已结束、5 暂停
+function isSupportedType(type) {
+  return type === 1 || type === 2
+}
+
+function issuePercent(coupon) {
+  if (!coupon.totalNum) return 0
+  return Math.min(100, Math.round(((coupon.issueNum || 0) / coupon.totalNum) * 100))
+}
+
+// 券状态文案映射：1 待发放、2 已启用、3 暂停、4 已结束
 function statusText(value) {
-  return { 1: '待发放', 2: '未开始', 3: '发放中', 4: '已结束', 5: '暂停' }[value] || '-'
+  return { 1: '待发放', 2: '已启用', 3: '暂停', 4: '已结束' }[value] || '-'
 }
 
-// 券状态标签颜色：发放中绿色、暂停红色、待发放橙色，其余灰色
+// 券状态标签颜色：已启用绿色、暂停红色、待发放橙色，其余灰色
 function statusType(value) {
-  return { 3: 'success', 5: 'danger', 1: 'warning' }[value] || 'info'
+  return { 2: 'success', 3: 'danger', 1: 'warning' }[value] || 'info'
 }
 
 // 重置创建表单为默认值
 function reset() {
   form.name = ''
-  form.discountType = 4
-  form.discountValue = 0
-  form.thresholdYuan = 0
-  form.maxDiscountYuan = 0
+  form.discountType = 1
+  form.discountValue = 10
   form.totalNum = 100
   form.userLimit = 1
   form.termDays = 30
@@ -155,7 +196,7 @@ async function load() {
 }
 
 // 创建优惠券：折扣类型（discountType = 2）的 discountValue 原样提交（如 80 表示 8 折），
-// 其余金额类字段由元换算为分；创建后状态置为 3（发放中），时间留空提交 null
+// 无门槛券（discountType = 1）由元换算为分；创建后状态置为 2（已启用），时间留空提交 null
 async function submit() {
   saving.value = true
   try {
@@ -164,14 +205,12 @@ async function submit() {
       name: form.name,
       discountType: form.discountType,
       discountValue: isRate ? form.discountValue : Math.round(form.discountValue * 100),
-      thresholdAmount: Math.round(form.thresholdYuan * 100),
-      maxDiscountAmount: Math.round(form.maxDiscountYuan * 100),
       totalNum: form.totalNum,
       userLimit: form.userLimit,
       termDays: form.termDays,
       issueBeginTime: form.issueBeginTime || null,
       issueEndTime: form.issueEndTime || null,
-      status: 3
+      status: 2
     })
     ElMessage.success('创建成功')
     dialogVisible.value = false
@@ -181,11 +220,23 @@ async function submit() {
   }
 }
 
-// 开始发放：把券置为发放中，用户端即可领取
+// 独立预热：把数据加载进 Redis，不改变数据库状态
+async function preheat(row) {
+  await preheatCoupon(row.id)
+  ElMessage.success('已预热到 Redis')
+}
+
+// 启用发放：把券置为已启用（是否可领由发放时间窗决定）
 async function issue(row) {
   await issueCoupon(row.id)
-  ElMessage.success('已开始发放')
+  ElMessage.success('已启用发放')
   await load()
+}
+
+// 校准预热：按数据库真实余量与已领记录重建 Redis 缓存
+async function reheat(row) {
+  await reheatCoupon(row.id)
+  ElMessage.success('已完成 Redis 校准')
 }
 
 // 暂停发放：停止用户领取，已领取的券不受影响
@@ -197,3 +248,12 @@ async function pause(row) {
 
 onMounted(load)
 </script>
+
+<style scoped>
+.issue-copy {
+  margin-bottom: 6px;
+  font-family: var(--font-display);
+  font-variant-numeric: tabular-nums;
+  font-size: 13px;
+}
+</style>

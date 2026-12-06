@@ -23,6 +23,7 @@ import org.springframework.stereotype.Component;
 
 import java.nio.charset.StandardCharsets;
 import java.time.LocalDateTime;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
@@ -62,7 +63,10 @@ public class OutboxTask {
     private final RabbitTemplate rabbitTemplate;
 
     /**
-     * 每 2 秒扫描一次待发消息。fixedDelay 保证上一次执行完再等 2 秒，不会堆叠。
+     * 每 2 秒扫描一次待发消息：先批量异步发出本批认领消息，再共享超时窗口统一收集 Confirm 并批量标记已发送。
+     *
+     * <p>相比逐条同步等待 Broker fsync 落盘确认，批量流水线投递大幅提高吞吐，且即使 Broker 异常超时，
+     * 整批最多等待 {@link #CONFIRM_TIMEOUT_SEC} 秒，不会出现 100 条消息串行卡死 500 秒的问题。</p>
      */
     @Scheduled(fixedDelay = 2000)
     public void relay() {
@@ -71,41 +75,61 @@ public class OutboxTask {
             log.warn("回收超时未确认的发件箱消息 {} 条", recovered);
         }
         List<MqOutbox> batch = outboxMapper.selectPending(BATCH_SIZE);
+        if (batch == null || batch.isEmpty()) {
+            return;
+        }
+        List<InFlightMessage> inFlight = new ArrayList<>(batch.size());
         for (MqOutbox row : batch) {
             // 认领失败说明已被其它实例抢到，直接跳过
             if (outboxMapper.claim(row.getId(), LEASE_SECONDS) == 0) {
                 continue;
             }
-            send(row);
+            CorrelationData correlation = new CorrelationData(String.valueOf(row.getId()));
+            try {
+                rabbitTemplate.send(row.getExchange(), row.getRoutingKey(), toMessage(row), correlation);
+                inFlight.add(new InFlightMessage(row, correlation));
+            } catch (Exception e) {
+                markRetry(row, "发送异常：" + e.getMessage());
+            }
+        }
+        if (inFlight.isEmpty()) {
+            return;
+        }
+
+        long deadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(CONFIRM_TIMEOUT_SEC);
+        List<Long> sentIds = new ArrayList<>(inFlight.size());
+        for (InFlightMessage item : inFlight) {
+            MqOutbox row = item.row();
+            CorrelationData correlation = item.correlation();
+            long remainingMs = Math.max(1L, TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime()));
+            try {
+                CorrelationData.Confirm confirm = correlation.getFuture().get(remainingMs, TimeUnit.MILLISECONDS);
+                if (confirm == null || !confirm.isAck()) {
+                    markRetry(row, "Broker 未确认：" + (confirm == null ? "null" : confirm.getReason()));
+                    continue;
+                }
+                if (correlation.getReturned() != null) {
+                    // 到了交换机但没有队列接收：重试也没用，直接转人工
+                    markFailed(row, "消息无法路由到队列，请检查 routingKey 与队列绑定");
+                    continue;
+                }
+                sentIds.add(row.getId());
+            } catch (TimeoutException e) {
+                markRetry(row, "等待 Broker 确认超时");
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                markRetry(row, "等待确认被中断");
+            } catch (Exception e) {
+                markRetry(row, "确认异常：" + e.getMessage());
+            }
+        }
+
+        if (!sentIds.isEmpty()) {
+            markSentBatch(sentIds);
         }
     }
 
-    /**
-     * 发送一条已认领的消息，并依据确认结果更新状态。
-     */
-    private void send(MqOutbox row) {
-        CorrelationData correlation = new CorrelationData(String.valueOf(row.getId()));
-        try {
-            rabbitTemplate.send(row.getExchange(), row.getRoutingKey(), toMessage(row), correlation);
-            CorrelationData.Confirm confirm = correlation.getFuture().get(CONFIRM_TIMEOUT_SEC, TimeUnit.SECONDS);
-            if (!confirm.isAck()) {
-                markRetry(row, "Broker 未确认：" + confirm.getReason());
-                return;
-            }
-            if (correlation.getReturned() != null) {
-                // 到了交换机但没有队列接收：重试也没用，直接转人工
-                markFailed(row, "消息无法路由到队列，请检查 routingKey 与队列绑定");
-                return;
-            }
-            markSent(row.getId());
-        } catch (TimeoutException e) {
-            markRetry(row, "等待 Broker 确认超时");
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            markRetry(row, "等待确认被中断");
-        } catch (Exception e) {
-            markRetry(row, "发送异常：" + e.getMessage());
-        }
+    private record InFlightMessage(MqOutbox row, CorrelationData correlation) {
     }
 
     /**
@@ -120,13 +144,13 @@ public class OutboxTask {
         return new Message(row.getPayload().getBytes(StandardCharsets.UTF_8), props);
     }
 
-    private void markSent(Long id) {
+    private void markSentBatch(List<Long> ids) {
         outboxMapper.update(null, new LambdaUpdateWrapper<MqOutbox>()
                 .set(MqOutbox::getStatus, MqOutbox.STATUS_SENT)
                 .set(MqOutbox::getSentAt, LocalDateTime.now())
                 .set(MqOutbox::getNextRetryAt, null)
                 .set(MqOutbox::getLastError, null)
-                .eq(MqOutbox::getId, id));
+                .in(MqOutbox::getId, ids));
     }
 
     /**

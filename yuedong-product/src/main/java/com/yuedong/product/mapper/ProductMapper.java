@@ -43,4 +43,10 @@ public interface ProductMapper extends BaseMapper<Product> {
     @Update("UPDATE product SET stock = stock + #{quantity}, sold = GREATEST(sold - #{quantity}, 0) " +
             "WHERE id = #{id}")
     int incrStock(@Param("id") Long id, @Param("quantity") int quantity);
+
+    /**
+     * 管理端按增量原子调整商品库存（正数补货、负数扣减），禁止把库存调成负数，避免全量覆盖造成丢失更新。
+     */
+    @Update("UPDATE product SET stock = stock + #{delta} WHERE id = #{id} AND stock + #{delta} >= 0")
+    int adjustStock(@Param("id") Long id, @Param("delta") int delta);
 }

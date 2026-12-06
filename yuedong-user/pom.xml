@@ -58,6 +58,11 @@
             <groupId>org.springframework.security</groupId>
             <artifactId>spring-security-crypto</artifactId>
         </dependency>
+        <!-- Redis：用于账号禁用、角色变更与改密时同步写入 JWT 吊销水位线 -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-data-redis</artifactId>
+        </dependency>
         <!-- 阿里云 OSS：头像上传，仅本服务使用 -->
         <dependency>
             <groupId>com.aliyun.oss</groupId>

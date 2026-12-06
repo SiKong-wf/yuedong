@@ -9,6 +9,8 @@ package com.yuedong.product.service;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.github.benmanes.caffeine.cache.Cache;
+import com.github.benmanes.caffeine.cache.Caffeine;
 import com.yuedong.product.domain.entity.Product;
 import com.yuedong.product.domain.entity.ProductCategory;
 import com.yuedong.product.domain.vo.ProductVO;
@@ -62,6 +64,11 @@ public class ProductListCacheService {
      * 本 JVM 内避免同一分类重复提交异步任务；跨 JVM 由 Redisson 锁保证只有一个重建任务执行。
      */
     private final Set<Long> rebuildingCategories = ConcurrentHashMap.newKeySet();
+    /** 分类商品列表本地缓存（TTL 5 秒，减少逻辑过期缓存的高频 JSON 反序列化开销）。 */
+    private final Cache<Long, List<ProductVO>> localListCache = Caffeine.newBuilder()
+            .maximumSize(200)
+            .expireAfterWrite(Duration.ofSeconds(5))
+            .build();
 
     public ProductListCacheService(
             StringRedisTemplate redisTemplate,
@@ -85,25 +92,36 @@ public class ProductListCacheService {
      * 避免冷启动时当前请求和异步任务重复查询数据库。</p>
      */
     public List<ProductVO> getCategoryProducts(Long categoryId) {
+        List<ProductVO> local = localListCache.getIfPresent(categoryId);
+        if (local != null) {
+            return local;
+        }
         String key = categoryKey(categoryId);
         CategoryProductCache cache = readCache(key);
         if (cache == null) {
             List<ProductVO> products = loadFromDatabase(categoryId);
             writeCache(categoryId, products);
-            return products;
+            List<ProductVO> snapshot = List.copyOf(products);
+            localListCache.put(categoryId, snapshot);
+            return snapshot;
         }
         if (cache.getExpireAt() > System.currentTimeMillis()) {
-            return cache.getData();
+            List<ProductVO> snapshot = cache.getData() == null ? List.of() : List.copyOf(cache.getData());
+            localListCache.put(categoryId, snapshot);
+            return snapshot;
         }
 
         triggerAsyncRebuild(categoryId);
-        return cache.getData();
+        List<ProductVO> stale = cache.getData() == null ? List.of() : List.copyOf(cache.getData());
+        localListCache.put(categoryId, stale);
+        return stale;
     }
 
     /**
      * 删除分类商品缓存；商品新增、编辑、上下架、换分类或订单库存变化后在事务提交后调用。
      */
     public void evictCategory(Long categoryId) {
+        localListCache.invalidate(categoryId);
         deleteQuietly(categoryKey(categoryId));
     }
 
@@ -137,6 +155,7 @@ public class ProductListCacheService {
             }
             List<ProductVO> products = loadFromDatabase(categoryId);
             writeCache(categoryId, products);
+            localListCache.put(categoryId, List.copyOf(products));
         } catch (Exception e) {
             log.warn("分类商品缓存异步重建失败，categoryId={}", categoryId, e);
         } finally {

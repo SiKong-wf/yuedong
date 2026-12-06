@@ -11,7 +11,9 @@
         <h2 class="page-title">积分与签到</h2>
         <div style="color: #64748b">每日运动积分上限 100 分，签到额外获得积分</div>
       </div>
-      <el-button type="warning" :loading="signing" @click="doSign">每日签到</el-button>
+      <el-button class="sign-button" type="warning" :loading="signing" :disabled="signedToday" @click="doSign">
+        {{ signedToday ? '今日已签到' : '每日签到' }}
+      </el-button>
     </div>
 
     <div class="stat-grid">
@@ -29,37 +31,59 @@
       </div>
     </div>
 
-    <div class="page-card" style="margin-bottom: 18px">
-      <div class="toolbar">
-        <h3 style="margin: 0">本月签到</h3>
-        <span style="color: #64748b">
-          {{ signInfo.month }} · 已签 {{ signInfo.signedDays?.length || 0 }} 天
-        </span>
-      </div>
-      <div class="sign-week">
-        <span v-for="w in weekLabels" :key="w">{{ w }}</span>
-      </div>
-      <div class="sign-grid">
-        <div
-          v-for="cell in calendarCells"
-          :key="cell.key"
-          class="sign-cell"
-          :class="{
-            'is-blank': cell.blank,
-            'is-signed': cell.signed,
-            'is-missed': !cell.signed && !cell.future && !cell.blank,
-            'is-today': cell.today
-          }"
-        >
-          <span v-if="!cell.blank">{{ cell.day }}</span>
+    <section class="page-card sign-panel">
+      <div class="sign-layout">
+        <div class="sign-calendar">
+          <div class="sign-head">
+            <div>
+              <span class="section-kicker">CHECK-IN CALENDAR</span>
+              <h3>本月签到</h3>
+            </div>
+            <span class="sign-month">{{ signInfo.month }} · 已签 {{ signedCount }} 天</span>
+          </div>
+          <div class="sign-week">
+            <span v-for="w in weekLabels" :key="w">{{ w }}</span>
+          </div>
+          <div class="sign-grid">
+            <div
+              v-for="cell in calendarCells"
+              :key="cell.key"
+              class="sign-cell"
+              :class="{
+                'is-blank': cell.blank,
+                'is-signed': cell.signed,
+                'is-missed': !cell.signed && !cell.future && !cell.blank,
+                'is-today': cell.today
+              }"
+            >
+              <span v-if="!cell.blank">{{ cell.day }}</span>
+            </div>
+          </div>
+          <div class="sign-legend">
+            <span><i class="legend-dot signed"></i>已签到</span>
+            <span><i class="legend-dot missed"></i>未签到</span>
+            <span><i class="legend-dot today"></i>今天</span>
+          </div>
         </div>
+
+        <aside class="sign-insight">
+          <span class="section-kicker">MONTHLY RHYTHM</span>
+          <div class="sign-ring" :style="{ '--sign-progress': signRate + '%' }">
+            <strong>{{ signRate }}<small>%</small></strong>
+            <span>本月完成率</span>
+          </div>
+          <div class="sign-progress-copy">
+            <strong>{{ signedCount }} / {{ elapsedDays }} 天</strong>
+            <span>截至今天，本月已签到</span>
+          </div>
+          <div class="sign-streak">
+            <span>连续签到</span>
+            <strong>{{ signInfo.continuousDays || 0 }}<small>天</small></strong>
+          </div>
+          <p>稳定比偶尔爆发更重要。每天来签个到，再去完成一次运动。</p>
+        </aside>
       </div>
-      <div class="sign-legend">
-        <span><i class="legend-dot signed"></i>已签到</span>
-        <span><i class="legend-dot missed"></i>未签到</span>
-        <span><i class="legend-dot today"></i>今天</span>
-      </div>
-    </div>
+    </section>
 
     <div class="page-card">
       <div class="toolbar">
@@ -74,8 +98,8 @@
         <el-table-column prop="pointsTypeName" label="类型" width="120" />
         <el-table-column prop="points" label="积分" width="100">
           <template #default="{ row }">
-            <span :style="{ color: row.points < 0 ? '#dc2626' : '#16a34a', fontWeight: 700 }">
-              {{ row.points }}
+            <span :class="['points-delta', { negative: row.points < 0 }]">
+              {{ row.points > 0 ? '+' : '' }}{{ row.points }}
             </span>
           </template>
         </el-table-column>
@@ -148,6 +172,22 @@ const calendarCells = computed(() => {
   return cells
 })
 
+// 当前月份已过去的自然日数量，用于计算「截至今天」的签到完成率
+const elapsedDays = computed(() => {
+  const [year, month] = (signInfo.value.month || currentMonth()).split('-').map(Number)
+  const now = new Date()
+  const isCurrentMonth = now.getFullYear() === year && now.getMonth() + 1 === month
+  return isCurrentMonth ? now.getDate() : new Date(year, month, 0).getDate()
+})
+
+const signedCount = computed(() => signInfo.value.signedDays?.length || 0)
+const signRate = computed(() => (elapsedDays.value ? Math.round((signedCount.value / elapsedDays.value) * 100) : 0))
+const signedToday = computed(() => {
+  const [year, month] = (signInfo.value.month || currentMonth()).split('-').map(Number)
+  const now = new Date()
+  return now.getFullYear() === year && now.getMonth() + 1 === month && (signInfo.value.signedDays || []).includes(now.getDate())
+})
+
 // 加载今日积分与本月签到概况：两个接口互不依赖，并行发出
 async function loadToday() {
   const [todayData, signData] = await Promise.all([
@@ -171,6 +211,7 @@ async function loadRecords() {
 
 // 每日签到：成功后回到第 1 页并同时刷新签到概况与积分流水
 async function doSign() {
+  if (signedToday.value) return
   signing.value = true
   try {
     const res = await sign()
@@ -190,81 +231,300 @@ onMounted(async () => {
 </script>
 
 <style scoped>
-/* 本月签到网格：7 列对齐星期，宽度收敛到 460px 让格子接近正方形 */
+.sign-button.is-disabled {
+  background: var(--color-primary-soft) !important;
+  border-color: var(--color-border-strong) !important;
+  color: var(--color-primary) !important;
+  opacity: 1;
+}
+/* 签到面板采用「日历 + 节奏洞察」双栏，右侧用真实签到数据承接留白。 */
+.sign-panel {
+  margin-bottom: 24px;
+}
+.sign-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1.7fr) minmax(260px, 0.7fr);
+  gap: clamp(24px, 3vw, 44px);
+  align-items: stretch;
+}
+.sign-calendar {
+  min-width: 0;
+}
+.sign-head {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 16px;
+  margin-bottom: 24px;
+}
+.section-kicker {
+  color: var(--color-accent-dark);
+  font-family: var(--font-display);
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.15em;
+}
+.sign-head h3 {
+  margin: 6px 0 0;
+  color: var(--color-primary-deep);
+  font-family: var(--font-serif);
+  font-size: 25px;
+  font-weight: 600;
+  letter-spacing: -0.04em;
+}
+.sign-month {
+  color: var(--color-muted);
+  font-size: 12px;
+}
+.sign-insight {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding: 28px 24px;
+  background: var(--color-primary-deep);
+  border-radius: var(--radius-md);
+  color: var(--color-on-dark);
+  text-align: center;
+}
+.sign-insight .section-kicker {
+  color: var(--color-accent);
+}
+.sign-ring {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  width: 168px;
+  height: 168px;
+  margin: 22px 0 18px;
+  border-radius: 50%;
+  background: conic-gradient(var(--color-accent) var(--sign-progress), rgba(247, 244, 233, 0.1) 0);
+}
+.sign-ring::before {
+  content: "";
+  position: absolute;
+  width: 136px;
+  height: 136px;
+  background: var(--color-primary-deep);
+  border-radius: 50%;
+}
+.sign-ring strong,
+.sign-ring span {
+  position: relative;
+  z-index: 1;
+}
+.sign-ring strong {
+  font-family: var(--font-display);
+  font-size: 50px;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+  letter-spacing: -0.05em;
+}
+.sign-ring strong small,
+.sign-streak strong small {
+  margin-left: 3px;
+  font-size: 14px;
+  letter-spacing: 0;
+}
+.sign-ring span {
+  margin-top: 6px;
+  color: var(--color-on-dark-muted);
+  font-size: 10px;
+  letter-spacing: 0.08em;
+}
+.sign-progress-copy strong,
+.sign-progress-copy span {
+  display: block;
+}
+.sign-progress-copy strong {
+  font-family: var(--font-display);
+  font-size: 20px;
+  font-variant-numeric: tabular-nums;
+}
+.sign-progress-copy span {
+  color: var(--color-on-dark-muted);
+  font-size: 11px;
+}
+.sign-streak {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  width: 100%;
+  margin-top: 20px;
+  padding: 14px 0;
+  border-top: 1px solid rgba(247, 244, 233, 0.14);
+  border-bottom: 1px solid rgba(247, 244, 233, 0.14);
+}
+.sign-streak span {
+  color: var(--color-on-dark-muted);
+  font-size: 11px;
+}
+.sign-streak strong {
+  color: var(--color-accent);
+  font-family: var(--font-display);
+  font-size: 26px;
+  font-variant-numeric: tabular-nums;
+}
+.sign-insight p {
+  margin: 16px 0 0;
+  color: var(--color-on-dark-muted);
+  font-size: 11px;
+  line-height: 1.8;
+}
+.points-delta {
+  color: var(--color-primary);
+  font-family: var(--font-display);
+  font-size: 17px;
+  font-variant-numeric: tabular-nums;
+  font-weight: 700;
+}
+.points-delta.negative {
+  color: var(--color-danger);
+}
 .sign-week,
 .sign-grid {
   display: grid;
   grid-template-columns: repeat(7, 1fr);
-  gap: 6px;
-  max-width: 460px;
+  gap: 8px;
+  max-width: none;
 }
 .sign-week {
-  margin-bottom: 6px;
+  margin-bottom: 8px;
 }
 .sign-week span {
+  color: var(--color-muted);
+  font-family: var(--font-display);
+  font-size: 11px;
   text-align: center;
-  font-size: 12px;
-  color: #94a3b8;
 }
 .sign-cell {
-  height: 52px;
   display: flex;
   align-items: center;
   justify-content: center;
-  border: 1px solid transparent;
-  border-radius: 8px;
+  height: 56px;
+  background: var(--color-surface-strong);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-sm);
+  color: var(--color-muted);
+  font-family: var(--font-display);
   font-size: 14px;
-  font-weight: 500;
-  background: #f8fafc;
-  color: #cbd5e1;
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
 }
 .sign-cell.is-blank {
   background: transparent;
+  border-color: transparent;
 }
 .sign-cell.is-missed {
-  background: #fff;
-  border-color: #e2e8f0;
-  color: #94a3b8;
+  background: transparent;
+  border-style: dashed;
+  color: var(--color-muted);
 }
 .sign-cell.is-signed {
-  background: #e1f5ee;
-  border-color: #a7e0cb;
-  color: #0f6e56;
+  background: var(--color-primary);
+  border-color: var(--color-primary);
+  color: var(--color-on-dark);
+  box-shadow: inset 0 -3px var(--color-accent);
+}
+.sign-cell.is-signed span::after {
+  content: "✓";
+  margin-left: 4px;
+  color: var(--color-accent);
+  font-size: 10px;
 }
 .sign-cell.is-today {
-  box-shadow: inset 0 0 0 1px #f59e0b;
-}
-.sign-cell.is-signed.is-today {
-  box-shadow: inset 0 0 0 1px #0f6e56;
+  outline: 2px solid var(--color-accent);
+  outline-offset: 2px;
 }
 .sign-legend {
   display: flex;
-  gap: 16px;
-  margin-top: 14px;
+  flex-wrap: wrap;
+  gap: 18px;
+  margin-top: 20px;
+  color: var(--color-muted);
   font-size: 12px;
-  color: #64748b;
 }
 .sign-legend span {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 7px;
 }
 .legend-dot {
   display: inline-block;
-  width: 10px;
-  height: 10px;
+  width: 12px;
+  height: 12px;
   border-radius: 3px;
 }
 .legend-dot.signed {
-  background: #e1f5ee;
-  border: 1px solid #a7e0cb;
+  background: var(--color-primary);
+  border: 1px solid var(--color-primary);
+  box-shadow: inset 0 -2px var(--color-accent);
 }
 .legend-dot.missed {
-  background: #fff;
-  border: 1px solid #e2e8f0;
+  background: transparent;
+  border: 1px dashed var(--color-border-strong);
 }
 .legend-dot.today {
-  background: #fff;
-  border: 1px solid #f59e0b;
+  background: var(--color-surface-strong);
+  border: 2px solid var(--color-accent);
+}
+@media (max-width: 900px) {
+  .sign-layout {
+    grid-template-columns: 1fr;
+  }
+  .sign-insight {
+    display: grid;
+    grid-template-columns: auto 1fr;
+    gap: 0 24px;
+    text-align: left;
+  }
+  .sign-insight .section-kicker,
+  .sign-ring,
+  .sign-insight p {
+    grid-column: 1;
+  }
+  .sign-ring {
+    margin: 18px 0 0;
+  }
+  .sign-progress-copy,
+  .sign-streak {
+    grid-column: 2;
+  }
+  .sign-progress-copy {
+    align-self: end;
+  }
+  .sign-streak {
+    align-self: start;
+    margin-top: 14px;
+  }
+  .sign-insight p {
+    margin-top: 16px;
+  }
+}
+@media (max-width: 640px) {
+  .sign-head {
+    align-items: flex-start;
+    flex-direction: column;
+  }
+  .sign-insight {
+    display: flex;
+    text-align: center;
+  }
+  .sign-ring {
+    margin: 18px 0;
+  }
+  .sign-week,
+  .sign-grid {
+    gap: 5px;
+  }
+  .sign-cell {
+    height: 44px;
+    font-size: 12px;
+  }
+  .sign-cell.is-signed span::after {
+    display: none;
+  }
 }
 </style>

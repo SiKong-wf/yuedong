@@ -10,30 +10,64 @@
         <h2 class="page-title">秒杀管理</h2>
         <div style="color: #64748b">配置独立秒杀库存池，发布时自动预热到 Redis</div>
       </div>
-      <el-button type="danger" @click="openCreate">新增秒杀活动</el-button>
+      <el-button type="success" @click="openCreate">新增秒杀活动</el-button>
     </div>
 
-    <div class="page-card">
+    <div class="admin-kpi-grid">
+      <article class="admin-kpi is-dark">
+        <span class="admin-kpi-label">全部活动</span>
+        <strong class="admin-kpi-value">{{ list.length }}<small>场</small></strong>
+        <span class="admin-kpi-note">已创建的秒杀活动</span>
+      </article>
+      <article class="admin-kpi">
+        <span class="admin-kpi-label">进行中</span>
+        <strong class="admin-kpi-value">{{ seckillStats.active }}<small>场</small></strong>
+        <span class="admin-kpi-note">Redis 库存已预热</span>
+      </article>
+      <article class="admin-kpi">
+        <span class="admin-kpi-label">剩余库存</span>
+        <strong class="admin-kpi-value">{{ seckillStats.stock }}<small>件</small></strong>
+        <span class="admin-kpi-note">全部活动剩余库存</span>
+      </article>
+      <article class="admin-kpi">
+        <span class="admin-kpi-label">已结束</span>
+        <strong class="admin-kpi-value">{{ seckillStats.ended }}<small>场</small></strong>
+        <span class="admin-kpi-note">活动库存池已关闭</span>
+      </article>
+    </div>
+
+    <section class="page-card">
+      <div class="page-section-head">
+        <div>
+          <span class="section-kicker">FLASH SALE CONTROL</span>
+          <h3>活动列表</h3>
+        </div>
+        <span>共 {{ list.length }} 场</span>
+      </div>
       <el-table :data="list" empty-text="还没有秒杀活动">
         <el-table-column prop="productName" label="商品" min-width="180" />
-        <el-table-column label="秒杀价 / 原价" width="160">
+        <el-table-column label="秒杀价 / 原价" width="170">
           <template #default="{ row }">
-            <span style="color: #dc2626; font-weight: 700">¥{{ yuan(row.seckillPrice) }}</span>
-            <span style="color: #94a3b8; text-decoration: line-through; margin-left: 6px; font-size: 12px">
-              ¥{{ yuan(row.originalPrice) }}
-            </span>
+            <span class="money">¥{{ yuan(row.seckillPrice) }}</span>
+            <span class="origin-price">¥{{ yuan(row.originalPrice) }}</span>
           </template>
         </el-table-column>
-        <el-table-column label="剩余 / 总库存" width="130">
-          <template #default="{ row }">{{ row.availableStock }} / {{ row.totalStock }}</template>
+        <el-table-column label="剩余 / 总库存" width="170">
+          <template #default="{ row }">
+            <div class="stock-copy">{{ row.availableStock }} / {{ row.totalStock }}</div>
+            <el-progress :percentage="stockPercent(row)" :stroke-width="5" color="var(--color-accent)" :show-text="false" />
+          </template>
         </el-table-column>
         <el-table-column label="限购" width="90">
           <template #default="{ row }">{{ row.perUserLimit }} 件/人</template>
         </el-table-column>
-        <el-table-column label="活动时间" min-width="260">
+        <el-table-column label="活动时间" min-width="250">
           <template #default="{ row }">
-            <div>{{ formatTime(row.startTime) }} ~</div>
-            <div>{{ formatTime(row.endTime) }}</div>
+            <div class="time-range">
+              <span class="time-part"><strong>{{ formatDate(row.startTime) }}</strong><small>{{ formatClock(row.startTime) }}</small></span>
+              <i>至</i>
+              <span class="time-part"><strong>{{ formatDate(row.endTime) }}</strong><small>{{ formatClock(row.endTime) }}</small></span>
+            </div>
           </template>
         </el-table-column>
         <el-table-column label="状态" width="95">
@@ -41,18 +75,20 @@
             <el-tag :type="statusType(row.status)" size="small">{{ statusText(row.status) }}</el-tag>
           </template>
         </el-table-column>
-        <el-table-column label="操作" width="190">
+        <el-table-column label="操作" width="210">
           <template #default="{ row }">
-            <el-button v-if="row.status === 0" text type="success" @click="publish(row)">发布预热</el-button>
-            <template v-if="row.status === 1">
-              <el-button text type="warning" @click="reheat(row)">校准预热</el-button>
-              <el-button text type="danger" @click="offline(row)">下线</el-button>
-            </template>
-            <span v-if="row.status === 2" style="color: #94a3b8">-</span>
+            <div class="action-group">
+              <el-button v-if="row.status === 0" text type="success" @click="publish(row)">发布预热</el-button>
+              <template v-if="row.status === 1">
+                <el-button text type="warning" @click="reheat(row)">校准预热</el-button>
+                <el-button text type="danger" @click="offline(row)">下线</el-button>
+              </template>
+              <span v-if="row.status === 2" class="action-placeholder">—</span>
+            </div>
           </template>
         </el-table-column>
       </el-table>
-    </div>
+    </section>
 
     <el-dialog v-model="dialogVisible" title="新增秒杀活动" width="540px">
       <el-form :model="form" label-width="110px">
@@ -89,14 +125,14 @@
       </el-form>
       <template #footer>
         <el-button @click="dialogVisible = false">取消</el-button>
-        <el-button type="danger" :loading="saving" @click="submit">创建活动</el-button>
+        <el-button type="success" :loading="saving" @click="submit">创建活动</el-button>
       </template>
     </el-dialog>
   </div>
 </template>
 
 <script setup>
-import { onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref } from 'vue'
 import { ElMessage } from 'element-plus'
 import {
   createSeckill,
@@ -111,6 +147,11 @@ const list = ref([])
 const products = ref([])
 const dialogVisible = ref(false)
 const saving = ref(false)
+const seckillStats = computed(() => ({
+  active: list.value.filter((item) => item.status === 1).length,
+  ended: list.value.filter((item) => item.status === 2).length,
+  stock: list.value.reduce((sum, item) => sum + (item.availableStock || 0), 0)
+}))
 
 const form = reactive({
   productId: null,
@@ -128,12 +169,25 @@ function formatTime(val) {
   return (val || '').replace('T', ' ')
 }
 
+function formatDate(val) {
+  return formatTime(val).slice(0, 10)
+}
+
+function formatClock(val) {
+  return formatTime(val).slice(11)
+}
+
 function statusText(status) {
   return { 0: '未上线', 1: '进行中', 2: '已结束' }[status] || '-'
 }
 
 function statusType(status) {
-  return { 0: 'info', 1: 'danger', 2: 'info' }[status] || 'info'
+  return { 0: 'info', 1: 'warning', 2: 'info' }[status] || 'info'
+}
+
+function stockPercent(row) {
+  if (!row.totalStock) return 0
+  return Math.min(100, Math.round(((row.availableStock || 0) / row.totalStock) * 100))
 }
 
 function pad(n) {
@@ -206,3 +260,48 @@ onMounted(async () => {
   await load()
 })
 </script>
+
+<style scoped>
+.origin-price {
+  margin-left: 7px;
+  color: var(--color-muted);
+  font-size: 11px;
+  text-decoration: line-through;
+}
+.stock-copy {
+  margin-bottom: 6px;
+  font-family: var(--font-display);
+  font-variant-numeric: tabular-nums;
+  font-size: 13px;
+}
+.time-range {
+  display: grid;
+  grid-template-columns: 1fr auto 1fr;
+  align-items: center;
+  gap: 8px;
+  color: var(--color-text);
+  font-family: var(--font-display);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+.time-part strong,
+.time-part small {
+  display: block;
+  white-space: nowrap;
+}
+.time-part strong {
+  font-size: 11px;
+}
+.time-part small {
+  color: var(--color-muted);
+  font-size: 10px;
+}
+.time-range i {
+  color: var(--color-muted);
+  font-family: var(--font-body);
+  font-style: normal;
+}
+.action-placeholder {
+  color: var(--color-muted);
+}
+</style>

@@ -11,6 +11,8 @@ import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.baomidou.mybatisplus.extension.service.impl.ServiceImpl;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.github.benmanes.caffeine.cache.Cache;
+import com.github.benmanes.caffeine.cache.Caffeine;
 import com.yuedong.common.domain.PageDTO;
 import com.yuedong.common.exception.BizException;
 import com.yuedong.common.exception.ErrorCode;
@@ -58,19 +60,31 @@ public class ProductService extends ServiceImpl<ProductMapper, Product> {
     private final ProductListCacheService productListCacheService;
     private final ProductCacheService productCacheService;
     private final CacheEvictionSupport cacheEvictionSupport;
+    /** 启用商品分类本地缓存（TTL 30 秒，减少高频查 Redis 与 JSON 反序列化）。 */
+    private final Cache<String, List<ProductCategory>> categoryLocalCache = Caffeine.newBuilder()
+            .maximumSize(4)
+            .expireAfterWrite(Duration.ofSeconds(30))
+            .build();
 
     /**
      * 查询前台可见的商品分类，按 sort 升序，仅含 status = 1 的分类。
      *
-     * <p>分类列表使用 String JSON 缓存 30 分钟；Redis 不可用或缓存内容损坏时回源 MySQL，
+     * <p>分类列表使用 Caffeine（30 秒）+ Redis（30 分钟）两级缓存；Redis 不可用或缓存内容损坏时回源 MySQL，
      * 缓存故障不能影响分类接口可用性。</p>
      */
     public List<ProductCategory> categories() {
+        List<ProductCategory> local = categoryLocalCache.getIfPresent(ENABLED_CATEGORY_CACHE_KEY);
+        if (local != null) {
+            return local;
+        }
         String cachedJson = readCategoryCache();
         if (cachedJson != null) {
             try {
-                return objectMapper.readValue(cachedJson, new TypeReference<List<ProductCategory>>() {
+                List<ProductCategory> parsed = objectMapper.readValue(cachedJson, new TypeReference<List<ProductCategory>>() {
                 });
+                List<ProductCategory> snapshot = List.copyOf(parsed);
+                categoryLocalCache.put(ENABLED_CATEGORY_CACHE_KEY, snapshot);
+                return snapshot;
             } catch (Exception e) {
                 log.warn("商品分类缓存内容损坏，删除后回源 MySQL，key={}", ENABLED_CATEGORY_CACHE_KEY, e);
                 deleteCategoryCacheQuietly();
@@ -82,7 +96,9 @@ public class ProductService extends ServiceImpl<ProductMapper, Product> {
                         .eq(ProductCategory::getStatus, 1)
                         .orderByAsc(ProductCategory::getSort));
         writeCategoryCache(result);
-        return result;
+        List<ProductCategory> snapshot = List.copyOf(result);
+        categoryLocalCache.put(ENABLED_CATEGORY_CACHE_KEY, snapshot);
+        return snapshot;
     }
 
     /**
@@ -122,6 +138,7 @@ public class ProductService extends ServiceImpl<ProductMapper, Product> {
     }
 
     private void deleteCategoryCacheQuietly() {
+        categoryLocalCache.invalidate(ENABLED_CATEGORY_CACHE_KEY);
         try {
             redisTemplate.delete(ENABLED_CATEGORY_CACHE_KEY);
         } catch (Exception e) {
@@ -171,21 +188,26 @@ public class ProductService extends ServiceImpl<ProductMapper, Product> {
     }
 
     /**
-     * 新增商品：销量强制置 0。
+     * 新增商品：销量强制置 0，未传库存时默认置 0。
      */
     @Transactional
     public void saveProduct(ProductFormDTO dto) {
+        if (dto.getStock() != null && dto.getStock() < 0) {
+            throw new BizException(ErrorCode.BAD_REQUEST, "库存不能小于 0");
+        }
         Product product = new Product();
         BeanUtils.copyProperties(dto, product);
+        if (product.getStock() == null) {
+            product.setStock(0);
+        }
         product.setSold(0);
         save(product);
         cacheEvictionSupport.afterCommit(() -> productListCacheService.evictCategory(dto.getCategoryId()));
     }
 
     /**
-     * 编辑商品：以路径 id 为准更新表单字段，商品不存在时抛 PRODUCT_NOT_FOUND。
-     *
-     * <p>注意：库存按表单值直接覆盖，与下单扣减 SQL 不同源，仅用于运营修正。</p>
+     * 编辑商品基础信息：屏蔽 stock 与 sold 字段更新，防止覆盖并发下单产生的真实库存扣减。
+     * 运营增减库存请调用 {@link #adjustStock(Long, Integer)}。
      */
     @Transactional
     public void updateProduct(Long id, ProductFormDTO dto) {
@@ -196,6 +218,8 @@ public class ProductService extends ServiceImpl<ProductMapper, Product> {
         Product product = new Product();
         BeanUtils.copyProperties(dto, product);
         product.setId(id);
+        product.setStock(null);
+        product.setSold(null);
         updateById(product);
         cacheEvictionSupport.afterCommit(() -> {
             productCacheService.evictAll(id);
@@ -203,6 +227,31 @@ public class ProductService extends ServiceImpl<ProductMapper, Product> {
             if (!Objects.equals(old.getCategoryId(), dto.getCategoryId())) {
                 productListCacheService.evictCategory(dto.getCategoryId());
             }
+        });
+    }
+
+    /**
+     * 按增量原子调整商品库存（正数补货、负数扣减），杜绝读改写覆盖并发订单库存。
+     */
+    @Transactional
+    public void adjustStock(Long id, Integer delta) {
+        if (delta == null) {
+            throw new BizException(ErrorCode.BAD_REQUEST, "库存调整量不能为空");
+        }
+        Product product = getById(id);
+        if (product == null) {
+            throw new BizException(ErrorCode.PRODUCT_NOT_FOUND, "商品不存在");
+        }
+        if (delta == 0) {
+            return;
+        }
+        int updated = getBaseMapper().adjustStock(id, delta);
+        if (updated == 0) {
+            throw new BizException(ErrorCode.CONFLICT, "库存不足，调整后库存不能小于 0");
+        }
+        cacheEvictionSupport.afterCommit(() -> {
+            productCacheService.evictStock(id);
+            productListCacheService.evictCategory(product.getCategoryId());
         });
     }
 

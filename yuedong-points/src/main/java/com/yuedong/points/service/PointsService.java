@@ -31,6 +31,8 @@ import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.script.RedisScript;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 import java.time.Duration;
 import java.time.LocalDate;
@@ -104,6 +106,11 @@ public class PointsService extends ServiceImpl<PointsRecordMapper, PointsRecord>
                 .eq(PointsRecord::getBizKey, bizKey)
                 .one();
         if (existing != null) {
+            if (Integer.valueOf(4).equals(existing.getPointsType())) {
+                log.info("运动记录已先行失效，忽略迟到的计分事件：userId={}, recordId={}",
+                        event.getUserId(), event.getRecordId());
+                return;
+            }
             if (!Integer.valueOf(rawPoints).equals(existing.getPoints())) {
                 // 注意误报来源：当初若被日上限裁剪，入账分 < 本次算出分，属正常情况。
                 // 反之（入账分 > 本次算出分）只能是规则下调或参数变更，值得人工看一眼。
@@ -139,7 +146,14 @@ public class PointsService extends ServiceImpl<PointsRecordMapper, PointsRecord>
         try {
             save(record);
         } catch (DuplicateKeyException e) {
-            // 并发/重复消费时唯一索引兜底：另一条消息已写入流水，本次直接放弃（Redis 额度已扣减，属可接受的少发）。
+            // 并发撞上唯一索引：若赢得插入的是先行失效墓碑（pointsType=4），主动退还刚占用的 Redis 当日额度
+            PointsRecord winner = lambdaQuery()
+                    .eq(PointsRecord::getUserId, event.getUserId())
+                    .eq(PointsRecord::getBizKey, bizKey)
+                    .one();
+            if (winner != null && Integer.valueOf(4).equals(winner.getPointsType())) {
+                releaseDailyCapQuietly(event.getUserId(), event.getRecordId(), bizDate);
+            }
             return;
         }
         // 流水提交后再更新榜单 ZSet，保证榜单分值可由流水完全重建。
@@ -147,24 +161,48 @@ public class PointsService extends ServiceImpl<PointsRecordMapper, PointsRecord>
     }
 
     /**
-     * 处理运动记录失效事件：按原流水反向生成一条负数调整流水，并回退赛季榜分值。
+     * 处理运动记录失效事件：按原流水反向生成一条负数调整流水、回退赛季榜分值，并在事务提交后释放 Redis 当日积分额度。
      *
-     * <p>扣回金额取原流水实际得分而非重新计算，避免与日上限裁剪后的值不一致；
-     * 调整流水使用独立业务键 {@code adjust:{recordId}}，保证失效事件重复投递也只扣一次。
+     * <p>乱序与并发防护：创建与失效分属两个队列，若失效事件先于创建事件到达，先以 {@code sport:{recordId}}
+     * 写入 0 分墓碑占位，使迟到的创建事件直接幂等跳过；若与创建事件同时撞上 {@code uk_user_biz}，抛出异常触发 MQ
+     * 在新事务中重试，即可读到已提交的原流水并完成冲正。</p>
      */
     @Transactional
     public void handleInvalidated(SportRecordInvalidatedEvent event) {
-        String bizKey = "sport:" + event.getRecordId();
-        PointsRecord original = lambdaQuery()
-                .eq(PointsRecord::getUserId, event.getUserId())
-                .eq(PointsRecord::getBizKey, bizKey)
-                .one();
-        if (original == null || original.getPoints() == null || original.getPoints() <= 0) {
+        if (event.getUserId() == null || event.getRecordId() == null) {
             return;
         }
         String adjustKey = "adjust:" + event.getRecordId();
         if (lambdaQuery().eq(PointsRecord::getUserId, event.getUserId())
                 .eq(PointsRecord::getBizKey, adjustKey).count() > 0) {
+            return;
+        }
+        String bizKey = "sport:" + event.getRecordId();
+        PointsRecord original = lambdaQuery()
+                .eq(PointsRecord::getUserId, event.getUserId())
+                .eq(PointsRecord::getBizKey, bizKey)
+                .one();
+        if (original == null) {
+            LocalDate bizDate = event.getBizDate() == null ? LocalDate.now() : event.getBizDate();
+            Season season = seasonService.currentSeason();
+            PointsRecord tombstone = new PointsRecord();
+            tombstone.setUserId(event.getUserId());
+            tombstone.setSportRecordId(event.getRecordId());
+            tombstone.setBizKey(bizKey);
+            tombstone.setPointsType(4);
+            tombstone.setPoints(0);
+            tombstone.setSeasonId(season == null ? null : season.getId());
+            tombstone.setBizDate(bizDate);
+            try {
+                save(tombstone);
+                log.info("运动失效事件早于创建事件到达，已写入墓碑拦截后续加分：userId={}, recordId={}",
+                        event.getUserId(), event.getRecordId());
+                return;
+            } catch (DuplicateKeyException e) {
+                throw new IllegalStateException("运动计分流水并发入账中，稍后重试冲正：recordId=" + event.getRecordId(), e);
+            }
+        }
+        if (original.getPoints() == null || original.getPoints() <= 0) {
             return;
         }
         PointsRecord adjust = new PointsRecord();
@@ -177,8 +215,13 @@ public class PointsService extends ServiceImpl<PointsRecordMapper, PointsRecord>
         adjust.setSeasonId(original.getSeasonId());
         // 沿用原流水的业务日期，使「今日积分」按发生日汇总时正负相抵。
         adjust.setBizDate(original.getBizDate());
-        save(adjust);
+        try {
+            save(adjust);
+        } catch (DuplicateKeyException e) {
+            return;
+        }
         boardService.increment(original.getUserId(), -original.getPoints(), original.getSeasonId());
+        releaseDailyCapAfterCommit(original.getUserId(), original.getSportRecordId(), original.getBizDate());
     }
 
     /**
@@ -298,34 +341,68 @@ public class PointsService extends ServiceImpl<PointsRecordMapper, PointsRecord>
     }
 
     /**
-     * 用当日已落库的运动积分流水回填计数 Hash。
-     *
-     * <p>调用前提：Lua 已返回 -1 表示 key 不存在，故此处不再做存在性预检。
-     * 必要性：Redis 计数带 2 天 TTL，若当天发生 key 过期/实例切换，直接从 0 开始会让上限被重复使用。
-     * 按 {@code sportRecordId -> points} 写入 Hash（无流水时写哨兵 {@code _init=0} 占位），
-     * 保证既有记录不重复占位、并发回填时新写入的 field 也不会被覆盖。
+     * 用当日已落库的运动积分及冲正调整流水回填计数 Hash（已删除冲正的记录正负相抵不占用日上限额度）。
      */
     private void ensureDailyCounter(String key, Long userId, LocalDate date) {
         List<PointsRecord> records = lambdaQuery()
                 .eq(PointsRecord::getUserId, userId)
                 .eq(PointsRecord::getBizDate, date)
-                .eq(PointsRecord::getPointsType, 1)
+                .in(PointsRecord::getPointsType, List.of(1, 4))
                 .list();
-        Map<String, String> entries = new HashMap<>();
+        Map<String, Integer> netByField = new HashMap<>();
         for (PointsRecord record : records) {
-            if (record.getPoints() == null || record.getPoints() <= 0) {
+            if (record.getPoints() == null || record.getPoints() == 0) {
                 continue;
             }
             String field = record.getSportRecordId() != null
                     ? String.valueOf(record.getSportRecordId())
                     : "legacy:" + record.getId();
-            entries.put(field, String.valueOf(record.getPoints()));
+            netByField.merge(field, record.getPoints(), Integer::sum);
         }
+        Map<String, String> entries = new HashMap<>();
+        netByField.forEach((field, net) -> {
+            if (net != null && net > 0) {
+                entries.put(field, String.valueOf(net));
+            }
+        });
         if (entries.isEmpty()) {
             entries.put("_init", "0");
         }
         redisTemplate.opsForHash().putAll(key, entries);
         redisTemplate.expire(key, Duration.ofDays(2));
+    }
+
+    /**
+     * 冲正事务提交后从 Redis 当日上限 Hash 移除对应运动记录占位，使误删重提可正常重新计分。
+     */
+    private void releaseDailyCapAfterCommit(Long userId, Long recordId, LocalDate bizDate) {
+        if (userId == null || recordId == null || bizDate == null) {
+            return;
+        }
+        Runnable action = () -> releaseDailyCapQuietly(userId, recordId, bizDate);
+        if (TransactionSynchronizationManager.isSynchronizationActive()) {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCommit() {
+                    action.run();
+                }
+            });
+        } else {
+            action.run();
+        }
+    }
+
+    private void releaseDailyCapQuietly(Long userId, Long recordId, LocalDate bizDate) {
+        String totalKey = RedisKeys.DAILY_TOTAL + bizDate + ":" + userId;
+        try {
+            if (Boolean.TRUE.equals(redisTemplate.hasKey(totalKey))) {
+                // 先写入 _init=0 哨兵再删 field，避免删空最后一个字段导致整键消失触发下次无谓回填
+                redisTemplate.opsForHash().putIfAbsent(totalKey, "_init", "0");
+                redisTemplate.opsForHash().delete(totalKey, String.valueOf(recordId));
+            }
+        } catch (Exception e) {
+            log.warn("释放当日运动积分上限缓存额度失败，userId={}, recordId={}", userId, recordId, e);
+        }
     }
 
     /**

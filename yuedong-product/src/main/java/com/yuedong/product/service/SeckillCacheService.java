@@ -7,11 +7,15 @@
 package com.yuedong.product.service;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.github.benmanes.caffeine.cache.Cache;
+import com.github.benmanes.caffeine.cache.Caffeine;
 import lombok.AllArgsConstructor;
 import lombok.Data;
 import lombok.NoArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.core.io.ClassPathResource;
+import org.springframework.data.redis.connection.StringRedisConnection;
+import org.springframework.data.redis.core.RedisCallback;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.ZSetOperations;
 import org.springframework.data.redis.core.script.RedisScript;
@@ -26,7 +30,6 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * 秒杀缓存与原子库存服务。
@@ -56,7 +59,21 @@ public class SeckillCacheService {
 
     private final StringRedisTemplate redisTemplate;
     private final ObjectMapper objectMapper;
-    private final ConcurrentHashMap<Long, Boolean> soldOutMap = new ConcurrentHashMap<>();
+    /** 本机售罄挡板（Caffeine 限容并带兜底过期，防止残留永久脏标记）。 */
+    private final Cache<Long, Boolean> soldOutCache = Caffeine.newBuilder()
+            .maximumSize(1_000)
+            .expireAfterWrite(Duration.ofMinutes(10))
+            .build();
+    /** 活动只读元信息本地缓存（TTL 5 秒，前置在 Redis 之前，省去高频 JSON 反序列化）。 */
+    private final Cache<Long, SeckillInfoCache> localInfoCache = Caffeine.newBuilder()
+            .maximumSize(500)
+            .expireAfterWrite(Duration.ofSeconds(5))
+            .build();
+    /** MQ 发送确认上下文（Confirm/Return 仅回调当前发送实例，本机 Caffeine 暂存免去写 Redis）。 */
+    private final Cache<Long, MqPendingContext> mqPendingCache = Caffeine.newBuilder()
+            .maximumSize(10_000)
+            .expireAfterWrite(MQ_PENDING_TTL)
+            .build();
 
     public SeckillCacheService(StringRedisTemplate redisTemplate, ObjectMapper objectMapper) {
         this.redisTemplate = redisTemplate;
@@ -76,6 +93,7 @@ public class SeckillCacheService {
                     stockKey(info.getId()), String.valueOf(Math.max(availableStock, 0)), effectiveTtl);
             redisTemplate.expire(boughtKey(info.getId()), effectiveTtl);
             addActiveId(info.getId(), info.getStartTime());
+            localInfoCache.put(info.getId(), info);
         } catch (Exception e) {
             throw new IllegalStateException("秒杀活动预热 Redis 失败", e);
         }
@@ -112,7 +130,8 @@ public class SeckillCacheService {
      * 下线或删除活动缓存并移出活跃列表。
      */
     public void evictActivity(Long seckillId) {
-        soldOutMap.remove(seckillId);
+        soldOutCache.invalidate(seckillId);
+        localInfoCache.invalidate(seckillId);
         removeFromActiveIds(seckillId);
         try {
             redisTemplate.delete(List.of(infoKey(seckillId), stockKey(seckillId), nullInfoKey(seckillId)));
@@ -128,6 +147,7 @@ public class SeckillCacheService {
         if (info == null || info.getId() == null) {
             return;
         }
+        localInfoCache.put(info.getId(), info);
         try {
             redisTemplate.delete(nullInfoKey(info.getId()));
             redisTemplate.opsForValue().set(
@@ -146,6 +166,7 @@ public class SeckillCacheService {
     }
 
     public void cacheNullInfo(Long seckillId) {
+        localInfoCache.invalidate(seckillId);
         try {
             redisTemplate.opsForValue().set(nullInfoKey(seckillId), "1", NULL_INFO_TTL);
         } catch (Exception e) {
@@ -225,26 +246,44 @@ public class SeckillCacheService {
     }
 
     /**
-     * 批量读取活动元信息缓存。
+     * 批量读取活动元信息缓存（先查本地 Caffeine，未命中再批量读 Redis）。
      */
     public Map<Long, SeckillInfoCache> readInfosBatch(List<Long> ids) {
         Map<Long, SeckillInfoCache> map = new HashMap<>();
         if (ids == null || ids.isEmpty()) {
             return map;
         }
+        List<Long> missingIds = new ArrayList<>();
+        for (Long id : ids) {
+            if (id == null) {
+                continue;
+            }
+            SeckillInfoCache local = localInfoCache.getIfPresent(id);
+            if (local != null) {
+                map.put(id, local);
+            } else if (!missingIds.contains(id)) {
+                missingIds.add(id);
+            }
+        }
+        if (missingIds.isEmpty()) {
+            return map;
+        }
         try {
-            List<String> keys = ids.stream().map(this::infoKey).toList();
+            List<String> keys = missingIds.stream().map(this::infoKey).toList();
             List<String> values = redisTemplate.opsForValue().multiGet(keys);
             if (values == null) {
                 return map;
             }
-            for (int i = 0; i < ids.size() && i < values.size(); i++) {
+            for (int i = 0; i < missingIds.size() && i < values.size(); i++) {
                 String json = values.get(i);
                 if (StringUtils.hasText(json)) {
                     try {
-                        map.put(ids.get(i), objectMapper.readValue(json, SeckillInfoCache.class));
+                        SeckillInfoCache info = objectMapper.readValue(json, SeckillInfoCache.class);
+                        Long id = missingIds.get(i);
+                        localInfoCache.put(id, info);
+                        map.put(id, info);
                     } catch (Exception parseEx) {
-                        log.warn("解析秒杀信息缓存失败，seckillId={}", ids.get(i), parseEx);
+                        log.warn("解析秒杀信息缓存失败，seckillId={}", missingIds.get(i), parseEx);
                     }
                 }
             }
@@ -281,15 +320,24 @@ public class SeckillCacheService {
     }
 
     /**
-     * 读取活动元信息缓存；不存在或损坏时返回 null 由调用方回源 DB。
+     * 读取活动元信息缓存（先查本地 Caffeine，未命中再查 Redis）；不存在或损坏时返回 null 由调用方回源 DB。
      */
     public SeckillInfoCache readInfo(Long seckillId) {
+        if (seckillId == null) {
+            return null;
+        }
+        SeckillInfoCache local = localInfoCache.getIfPresent(seckillId);
+        if (local != null) {
+            return local;
+        }
         try {
             String json = redisTemplate.opsForValue().get(infoKey(seckillId));
             if (json == null) {
                 return null;
             }
-            return objectMapper.readValue(json, SeckillInfoCache.class);
+            SeckillInfoCache info = objectMapper.readValue(json, SeckillInfoCache.class);
+            localInfoCache.put(seckillId, info);
+            return info;
         } catch (Exception e) {
             log.warn("读取秒杀活动信息缓存失败，seckillId={}", seckillId, e);
             return null;
@@ -325,12 +373,60 @@ public class SeckillCacheService {
         }
     }
 
+    /**
+     * 批量读取某用户在多场秒杀活动中的已购件数（多活动走单次 Pipeline 消除 N+1 往返）。
+     */
+    public Map<Long, Integer> readUserBoughtBatch(List<Long> seckillIds, Long userId) {
+        Map<Long, Integer> map = new HashMap<>();
+        if (userId == null || seckillIds == null || seckillIds.isEmpty()) {
+            return map;
+        }
+        if (seckillIds.size() == 1) {
+            Long id = seckillIds.get(0);
+            if (id != null) {
+                map.put(id, readUserBought(id, userId));
+            }
+            return map;
+        }
+        String uid = String.valueOf(userId);
+        try {
+            List<Object> results = redisTemplate.executePipelined((RedisCallback<Object>) connection -> {
+                StringRedisConnection strConn = (StringRedisConnection) connection;
+                for (Long id : seckillIds) {
+                    if (id != null) {
+                        strConn.hGet(boughtKey(id), uid);
+                    }
+                }
+                return null;
+            });
+            List<Long> nonNullIds = seckillIds.stream().filter(id -> id != null).toList();
+            if (results != null && results.size() == nonNullIds.size()) {
+                for (int i = 0; i < nonNullIds.size(); i++) {
+                    Object val = results.get(i);
+                    int qty = val == null ? 0 : Integer.parseInt(String.valueOf(val));
+                    map.put(nonNullIds.get(i), qty);
+                }
+                return map;
+            }
+        } catch (Exception e) {
+            log.warn("Pipeline 批量读取秒杀用户已购数量失败，降级逐条查询，userId={}", userId, e);
+        }
+        for (Long id : seckillIds) {
+            if (id != null) {
+                map.put(id, readUserBought(id, userId));
+            }
+        }
+        return map;
+    }
+
     public boolean isLocalSoldOut(Long seckillId) {
-        return Boolean.TRUE.equals(soldOutMap.get(seckillId));
+        return seckillId != null && Boolean.TRUE.equals(soldOutCache.getIfPresent(seckillId));
     }
 
     public void clearLocalSoldOut(Long seckillId) {
-        soldOutMap.remove(seckillId);
+        if (seckillId != null) {
+            soldOutCache.invalidate(seckillId);
+        }
     }
 
     /**
@@ -347,7 +443,7 @@ public class SeckillCacheService {
                 String.valueOf(perUserLimit));
         long code = res == null ? -1L : res;
         if (code == -1L) {
-            soldOutMap.put(seckillId, Boolean.TRUE);
+            soldOutCache.put(seckillId, Boolean.TRUE);
         }
         return code;
     }
@@ -359,7 +455,7 @@ public class SeckillCacheService {
         if (seckillId == null || userId == null || quantity <= 0) {
             return;
         }
-        soldOutMap.remove(seckillId);
+        soldOutCache.invalidate(seckillId);
         try {
             redisTemplate.execute(
                     ROLLBACK_SCRIPT,
@@ -373,37 +469,23 @@ public class SeckillCacheService {
     }
 
     /**
-     * 暂存 MQ 发送确认上下文，用于在 Confirm ack=false 或 Return 时单次原子取出并回滚。
+     * 暂存 MQ 发送确认上下文到本机 Caffeine，用于在 Confirm ack=false 或 Return 时单次原子取出并回滚。
      */
     public void recordMqPending(Long orderId, Long seckillId, Long userId, int quantity) {
         if (orderId == null) {
             return;
         }
-        try {
-            String json = objectMapper.writeValueAsString(new MqPendingContext(seckillId, userId, quantity));
-            redisTemplate.opsForValue().set(mqPendingKey(orderId), json, MQ_PENDING_TTL);
-        } catch (Exception e) {
-            log.warn("写入 MQ 确认上下文失败，orderId={}", orderId, e);
-        }
+        mqPendingCache.put(orderId, new MqPendingContext(seckillId, userId, quantity));
     }
 
     /**
-     * 原子消费 MQ 发送确认上下文，避免 Confirm 与 Return 同时触发重复回滚。
+     * 原子消费本机 MQ 发送确认上下文，避免 Confirm 与 Return 同时触发重复回滚。
      */
     public MqPendingContext consumeMqPending(Long orderId) {
         if (orderId == null) {
             return null;
         }
-        try {
-            String json = redisTemplate.opsForValue().getAndDelete(mqPendingKey(orderId));
-            if (!StringUtils.hasText(json)) {
-                return null;
-            }
-            return objectMapper.readValue(json, MqPendingContext.class);
-        } catch (Exception e) {
-            log.warn("消费 MQ 确认上下文失败，orderId={}", orderId, e);
-            return null;
-        }
+        return mqPendingCache.asMap().remove(orderId);
     }
 
     /**
@@ -446,9 +528,9 @@ public class SeckillCacheService {
 
     private void updateLocalSoldOut(Long seckillId, int availableStock) {
         if (availableStock <= 0) {
-            soldOutMap.put(seckillId, Boolean.TRUE);
+            soldOutCache.put(seckillId, Boolean.TRUE);
         } else {
-            soldOutMap.remove(seckillId);
+            soldOutCache.invalidate(seckillId);
         }
     }
 

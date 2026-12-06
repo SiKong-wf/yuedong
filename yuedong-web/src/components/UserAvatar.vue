@@ -28,7 +28,7 @@ const initial = computed(() => {
 })
 
 // 固定色板，按名称字符哈希取色，保证同名同色
-const palette = ['#22c55e', '#f97316', '#2563eb', '#8b5cf6', '#ec4899', '#0ea5e9', '#14b8a6', '#eab308']
+const palette = ['#173c30', '#c6532f', '#526e5b', '#9a6a3b', '#3f6670', '#715846', '#64744b', '#a3473c']
 
 const color = computed(() => {
   const text = props.name || ''

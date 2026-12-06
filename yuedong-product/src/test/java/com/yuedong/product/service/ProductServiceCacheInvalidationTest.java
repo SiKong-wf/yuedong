@@ -83,7 +83,7 @@ class ProductServiceCacheInvalidationTest {
     }
 
     @Test
-    void updateShouldEvictOldAndNewCategoryOnlyAfterCommit() {
+    void updateShouldEvictOldAndNewCategoryOnlyAfterCommitAndNotOverwriteStock() {
         Product old = product(1001L, 1L);
         when(productMapper.selectById(1001L)).thenReturn(old);
         when(productMapper.updateById(any(Product.class))).thenReturn(1);
@@ -91,12 +91,31 @@ class ProductServiceCacheInvalidationTest {
 
         productService.updateProduct(1001L, dto);
 
+        org.mockito.ArgumentCaptor<Product> captor = org.mockito.ArgumentCaptor.forClass(Product.class);
+        verify(productMapper).updateById(captor.capture());
+        org.junit.jupiter.api.Assertions.assertNull(captor.getValue().getStock());
+        org.junit.jupiter.api.Assertions.assertNull(captor.getValue().getSold());
+
         verify(productListCacheService, never()).evictCategory(any());
         verify(productCacheService, never()).evictAll(any());
         commit();
         verify(productCacheService).evictAll(1001L);
         verify(productListCacheService).evictCategory(1L);
         verify(productListCacheService).evictCategory(2L);
+    }
+
+    @Test
+    void adjustStockShouldUpdateAtomicallyAndEvictAfterCommit() {
+        when(productMapper.selectById(1001L)).thenReturn(product(1001L, 1L));
+        when(productMapper.adjustStock(1001L, -3)).thenReturn(1);
+
+        productService.adjustStock(1001L, -3);
+
+        verify(productMapper).adjustStock(1001L, -3);
+        verify(productCacheService, never()).evictStock(any());
+        commit();
+        verify(productCacheService).evictStock(1001L);
+        verify(productListCacheService).evictCategory(1L);
     }
 
     @Test

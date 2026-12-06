@@ -70,10 +70,11 @@ export const cancelOrder = (orderId) => request.post(`/orders/${orderId}/cancel`
 export const getOrders = (params) => request.get('/orders/page', { params })
 export const getOrder = (orderId) => request.get(`/orders/${orderId}`)
 
-// 管理端：商品维护与上下架（status 通过 query 传递，请求体为空）
+// 管理端：商品维护、增量调库存与上下架（status/delta 通过 query 传递，请求体为空）
 export const getAdminProducts = (params) => request.get('/admin/products/page', { params })
 export const saveProduct = (data) => request.post('/admin/products', data)
 export const updateProduct = (id, data) => request.put(`/admin/products/${id}`, data)
+export const adjustProductStock = (id, delta) => request.put(`/admin/products/${id}/stock`, null, { params: { delta } })
 export const changeProductStatus = (id, status) => request.put(`/admin/products/${id}/status`, null, { params: { status } })
 
 // 管理端：秒杀活动维护与预热发布
@@ -83,10 +84,12 @@ export const publishSeckill = (id) => request.put(`/admin/seckill/${id}/publish`
 export const reheatSeckill = (id) => request.put(`/admin/seckill/${id}/reheat`)
 export const offlineSeckill = (id) => request.put(`/admin/seckill/${id}/offline`)
 
-// 管理端：优惠券创建、开始发放、暂停发放
+// 管理端：优惠券创建、独立预热、启用发放、校准预热、暂停发放
 export const getAdminCoupons = () => request.get('/admin/coupons/list')
 export const saveCoupon = (data) => request.post('/admin/coupons', data)
+export const preheatCoupon = (id) => request.put(`/admin/coupons/${id}/preheat`)
 export const issueCoupon = (id) => request.put(`/admin/coupons/${id}/issue`)
+export const reheatCoupon = (id) => request.put(`/admin/coupons/${id}/reheat`)
 export const pauseCoupon = (id) => request.put(`/admin/coupons/${id}/pause`)
 
 // 管理端：赛季创建与结束

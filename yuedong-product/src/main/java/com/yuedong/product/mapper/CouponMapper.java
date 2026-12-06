@@ -23,13 +23,13 @@ public interface CouponMapper extends BaseMapper<Coupon> {
     /**
      * 占用一个发放名额（领券时调用）。
      *
-     * <p>WHERE 要求 status = 3（发放中）且 issue_num &lt; total_num，返回 0 表示已领完或未在发放中，
+     * <p>WHERE 要求 status = 2（发放中）且 issue_num &lt; total_num，返回 0 表示已领完或未在发放中，
      * 调用方据此抛“优惠券已领完”。</p>
      *
      * @return 影响行数，1 成功，0 名额不足
      */
     @Update("UPDATE coupon SET issue_num = issue_num + 1 " +
-            "WHERE id = #{id} AND status = 3 AND issue_num < total_num")
+            "WHERE id = #{id} AND status = 2 AND issue_num < total_num")
     int incrIssueNum(@Param("id") Long id);
 
     /**

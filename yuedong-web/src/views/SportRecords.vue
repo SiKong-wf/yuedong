@@ -15,33 +15,73 @@
       <el-button type="success" @click="openCreate">记录运动</el-button>
     </div>
 
-    <div class="page-card">
-      <el-table :data="records" empty-text="还没有运动记录">
-        <el-table-column prop="sportName" label="运动" min-width="140" />
-        <el-table-column label="时长" width="120">
-          <template #default="{ row }">{{ formatMinutes(row.duration) }} 分钟</template>
-        </el-table-column>
-        <el-table-column label="积分" width="140">
-          <template #default="{ row }">
-            <span :style="{ color: rowPoints(row).color, fontWeight: 700 }">{{ rowPoints(row).text }}</span>
-          </template>
-        </el-table-column>
-        <el-table-column prop="submitTime" label="提交时间" min-width="170" />
-        <el-table-column label="操作" width="90">
-          <template #default="{ row }">
-            <el-button text type="danger" @click="remove(row)">删除</el-button>
-          </template>
-        </el-table-column>
-      </el-table>
-      <div style="display: flex; justify-content: flex-end; margin-top: 16px">
-        <el-pagination
-          v-model:current-page="page.pageNo"
-          v-model:page-size="page.pageSize"
-          layout="total, prev, pager, next"
-          :total="page.total"
-          @current-change="load"
-        />
-      </div>
+    <div class="summary-grid three">
+      <article class="summary-card is-dark">
+        <span class="summary-label">今日运动积分</span>
+        <strong class="summary-value">{{ sportToday }}<small>/ {{ sportCap || 100 }}</small></strong>
+        <div class="summary-progress" aria-hidden="true"><i :style="{ width: sportProgress + '%' }"></i></div>
+        <span class="summary-note">每日运动积分额度</span>
+      </article>
+      <article class="summary-card">
+        <span class="summary-label">本页记录</span>
+        <strong class="summary-value">{{ records.length }}<small>次</small></strong>
+        <span class="summary-note">当前分页中的运动记录</span>
+      </article>
+      <article class="summary-card">
+        <span class="summary-label">本页运动时长</span>
+        <strong class="summary-value">{{ totalMinutes }}<small>分钟</small></strong>
+        <span class="summary-note">按当前分页记录累计</span>
+      </article>
+    </div>
+
+    <div class="sport-content">
+      <section class="page-card">
+        <div class="page-section-head">
+          <div>
+            <span class="section-kicker">ACTIVITY LOG</span>
+            <h3>记录明细</h3>
+          </div>
+          <span>共 {{ page.total }} 条</span>
+        </div>
+        <el-table :data="records" empty-text="还没有运动记录">
+          <el-table-column prop="sportName" label="运动" min-width="140" />
+          <el-table-column label="时长" width="120">
+            <template #default="{ row }">{{ formatMinutes(row.duration) }} 分钟</template>
+          </el-table-column>
+          <el-table-column label="积分" width="140">
+            <template #default="{ row }">
+              <span :class="['record-points', rowPoints(row).tone]">{{ rowPoints(row).text }}</span>
+            </template>
+          </el-table-column>
+          <el-table-column prop="submitTime" label="提交时间" min-width="170" />
+          <el-table-column label="操作" width="90">
+            <template #default="{ row }">
+              <el-button text type="danger" @click="remove(row)">删除</el-button>
+            </template>
+          </el-table-column>
+        </el-table>
+        <div class="table-pagination">
+          <el-pagination
+            v-model:current-page="page.pageNo"
+            v-model:page-size="page.pageSize"
+            layout="total, prev, pager, next"
+            :total="page.total"
+            @current-change="load"
+          />
+        </div>
+      </section>
+
+      <aside class="sport-guide">
+        <span class="section-kicker">POINTS RULE</span>
+        <h3>把时间，<br />换成看得见的积分。</h3>
+        <div class="guide-equation"><strong>10</strong><span>分钟</span><i>=</i><strong>1</strong><span>积分</span></div>
+        <ul>
+          <li>每日运动积分上限 100 分</li>
+          <li>单次最长记录 6 小时</li>
+          <li>删除记录会同步扣回积分</li>
+        </ul>
+        <button type="button" @click="openCreate">记录一次运动 <span>↗</span></button>
+      </aside>
     </div>
 
     <el-dialog v-model="dialogVisible" title="记录运动" width="480px">
@@ -132,7 +172,7 @@
 <script setup>
 // 运动记录页组件职责：分页展示本人运动记录，提供「选择我的运动 + 时长」的提交入口与删除；
 // 同时维护“我的运动”（新增、重命名、停用、启用）。
-import { onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import {
   createMySport,
@@ -153,6 +193,11 @@ const records = ref([])
 const pointsMap = ref({})
 const sportToday = ref(0)
 const sportCap = ref(0)
+const totalMinutes = computed(() => records.value.reduce((sum, row) => sum + formatMinutes(row.duration), 0))
+const sportProgress = computed(() => {
+  const cap = sportCap.value || 100
+  return Math.min(100, Math.round((sportToday.value / cap) * 100))
+})
 const dialogVisible = ref(false)
 const saving = ref(false)
 const page = reactive({ pageNo: 1, pageSize: 10, total: 0 })
@@ -188,19 +233,19 @@ function isToday(submitTime) {
 function rowPoints(row) {
   const actual = pointsMap.value[row.id]
   if (actual !== undefined) {
-    return { text: actual > 0 ? `+${actual}` : '0', color: actual > 0 ? '#16a34a' : '#94a3b8' }
+    return { text: actual > 0 ? `+${actual}` : '0', tone: actual > 0 ? 'positive' : 'muted' }
   }
   if ((row.duration || 0) < 600) {
-    return { text: '0', color: '#94a3b8' }
+    return { text: '0', tone: 'muted' }
   }
   if (isToday(row.submitTime)) {
     if (sportCap.value > 0 && sportToday.value >= sportCap.value) {
-      return { text: '0（今日上限）', color: '#f59e0b' }
+      return { text: '0（今日上限）', tone: 'warning' }
     }
-    return { text: '计算中', color: '#94a3b8' }
+    return { text: '计算中', tone: 'muted' }
   }
   // 历史记录仍无流水，通常是当日触达上限后结算为 0 分
-  return { text: '0', color: '#94a3b8' }
+  return { text: '0', tone: 'muted' }
 }
 
 // 打开新增弹窗：默认选中第一个“我的运动”
@@ -395,15 +440,141 @@ onMounted(async () => {
 </script>
 
 <style scoped>
+.sport-content {
+  display: grid;
+  grid-template-columns: minmax(0, 1.7fr) minmax(250px, 0.7fr);
+  gap: 24px;
+  align-items: start;
+}
+.sport-content .page-card {
+  min-width: 0;
+}
+.table-pagination {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 18px;
+}
+.record-points {
+  font-family: var(--font-display);
+  font-size: 16px;
+  font-variant-numeric: tabular-nums;
+  font-weight: 700;
+}
+.record-points.positive {
+  color: var(--color-primary);
+}
+.record-points.muted {
+  color: var(--color-muted);
+}
+.record-points.warning {
+  color: var(--color-accent-dark);
+}
+.sport-guide {
+  position: relative;
+  padding: 30px;
+  overflow: hidden;
+  background: #efede5;
+  border: 1px solid var(--color-border-strong);
+  border-radius: var(--radius-md);
+}
+.sport-guide::after {
+  content: "10";
+  position: absolute;
+  right: -8px;
+  top: -30px;
+  color: rgba(23, 60, 48, 0.05);
+  font-family: var(--font-display);
+  font-size: 150px;
+  font-weight: 800;
+  line-height: 1;
+  pointer-events: none;
+}
+.sport-guide h3 {
+  position: relative;
+  z-index: 1;
+  margin: 8px 0 0;
+  color: var(--color-primary-deep);
+  font-family: var(--font-serif);
+  font-size: 24px;
+  font-weight: 600;
+  line-height: 1.5;
+  letter-spacing: -0.04em;
+}
+.guide-equation {
+  display: flex;
+  align-items: baseline;
+  gap: 7px;
+  margin: 24px 0 18px;
+  padding: 18px 0;
+  border-top: 1px solid var(--color-border-strong);
+  border-bottom: 1px solid var(--color-border-strong);
+}
+.guide-equation strong {
+  color: var(--color-primary);
+  font-family: var(--font-display);
+  font-size: 42px;
+  line-height: 1;
+}
+.guide-equation span {
+  color: var(--color-muted);
+  font-size: 11px;
+}
+.guide-equation i {
+  margin: 0 auto;
+  color: var(--color-accent-dark);
+  font-family: var(--font-display);
+  font-size: 22px;
+  font-style: normal;
+}
+.sport-guide ul {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.sport-guide li {
+  position: relative;
+  padding: 7px 0 7px 16px;
+  color: var(--color-muted);
+  font-size: 12px;
+}
+.sport-guide li::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 15px;
+  width: 6px;
+  height: 6px;
+  background: var(--color-accent);
+  border-radius: 50%;
+}
+.sport-guide button {
+  display: flex;
+  justify-content: space-between;
+  width: 100%;
+  min-height: 46px;
+  margin-top: 18px;
+  padding: 0;
+  background: transparent;
+  border: 0;
+  color: var(--color-primary);
+  cursor: pointer;
+  font-size: 12px;
+  font-weight: 700;
+}
+.sport-guide button span {
+  color: var(--color-accent-dark);
+  font-size: 18px;
+}
 .type-row {
   display: flex;
   gap: 8px;
   width: 100%;
 }
 .form-tip {
+  margin-top: 8px;
+  color: var(--color-muted);
   font-size: 12px;
-  line-height: 1.6;
-  color: #94a3b8;
+  line-height: 1.7;
 }
 .icon-list {
   display: flex;
@@ -411,17 +582,36 @@ onMounted(async () => {
   gap: 8px;
 }
 .icon-item {
-  width: 36px;
-  height: 36px;
+  width: 44px;
+  height: 44px;
+  background: var(--color-surface-strong);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-sm);
+  cursor: pointer;
   font-size: 20px;
   line-height: 1;
-  background: #fff;
-  border: 1px solid #e2e8f0;
-  border-radius: 8px;
-  cursor: pointer;
+  transition: transform var(--dur-fast) ease-out, border-color var(--dur-fast) ease-out;
+}
+.icon-item:hover {
+  border-color: var(--color-primary);
+  transform: translateY(-2px);
 }
 .icon-item.active {
-  border-color: #22c55e;
-  background: #f0fdf4;
+  background: var(--color-accent-soft);
+  border-color: var(--color-accent);
+  box-shadow: 0 0 0 2px rgba(255, 120, 73, 0.12);
+}
+@media (max-width: 1000px) {
+  .sport-content {
+    grid-template-columns: 1fr;
+  }
+}
+@media (max-width: 520px) {
+  .type-row {
+    flex-wrap: wrap;
+  }
+  .type-row .el-select {
+    flex-basis: 100%;
+  }
 }
 </style>

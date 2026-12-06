@@ -31,6 +31,8 @@ spring:
     nacos:
       discovery:
         server-addr: ${NACOS_ADDR:127.0.0.1:8848}
+        # 本机开发固定注册回环地址，避免虚拟网卡 IP 被写入 Nacos 后导致网关不可达
+        ip: ${NACOS_DISCOVERY_IP:127.0.0.1}
         register-enabled: true
 
 # 下划线转驼峰；运动记录主键使用雪花 id
@@ -49,7 +51,7 @@ management:
 
 logging:
   level:
-    com.yuedong: debug
+    com.yuedong: info
   # 落文件便于事后排查：定时巡检的告警日志不能只在控制台，否则重启即丢
   file:
     name: logs/yuedong-sport-${server.port}.log

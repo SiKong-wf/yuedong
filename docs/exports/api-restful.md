@@ -304,7 +304,7 @@
 | 提交运动记录 `POST /sport-records` | `Idempotency-Key` | `clientRecordNo` | 带 `Idempotency-Key` 重复提交返回首次资源与 `201`；仅带 `clientRecordNo`（无 Header）重复提交返回 `409 SPORT_RECORD_DUPLICATE`，保持旧行为 |
 | 创建订单 `POST /orders` | `Idempotency-Key` | `requestId` | 返回首次创建的订单（原实现即幂等） |
 | 模拟支付 `POST /orders/{id}/payments` | `Idempotency-Key` | 无 | 已支付重复调用返回首次支付结果 |
-| 领取优惠券 `POST /coupons/{couponId}/claims` | `Idempotency-Key`（可选） | 服务端生成 `user_coupon.request_id` | 5 秒内重复领取 `429 RATE_LIMITED`；超限 `409` |
+| 领取优惠券 `POST /coupons/{couponId}/claims` | `Idempotency-Key`（可选） | 雪花主键 `user_coupon.id` | 5 秒内重复领取 `429 RATE_LIMITED`；超限 `409` |
 | Agent 发消息 `POST /agent/conversations/{id}/messages` | `Idempotency-Key` | `client_message_id` | 会话内重复 `409 DUPLICATE_MESSAGE` |
 | 积分入账（内部） | 业务键 `bizKey` | `sport:{recordId}` / `sign:{date}` / `adjust:{recordId}` | 已存在则忽略 |
 
@@ -579,17 +579,15 @@ erDiagram
 | --- | --- | --- |
 | `id` | long | 券模板 id |
 | `name` | string | 券名 |
-| `discountType` | int | 1 每满减、2 折扣、3 无门槛立减、4 满减 |
-| `discountValue` | int | 优惠值；满减为金额（分），折扣为折扣率（80=8 折） |
-| `thresholdAmount` | int | 门槛（分） |
-| `maxDiscountAmount` | int | 最高优惠（分），0 不限 |
+| `discountType` | int | 1 无门槛、2 折扣 |
+| `discountValue` | int | 优惠值；无门槛为金额（分），折扣为折扣率（80=8 折） |
 | `termDays` | int | 领取后有效天数 |
 | `issueBeginTime` | string | 发放开始，可为 null |
 | `issueEndTime` | string | 发放结束，可为 null |
 | `totalNum` | int | 发放总量 |
 | `issueNum` | int | 已发放数量 |
 | `userLimit` | int | 每人限领 |
-| `status` | int | 1 待发放、2 未开始、3 发放中、4 已结束、5 暂停 |
+| `status` | int | 1 待发放、2 发放中、3 暂停、4 已结束 |
 | `received` | boolean | 当前用户是否已领；管理端为 null |
 | `available` | boolean | 是否还有余量；管理端为 null |
 
@@ -600,10 +598,8 @@ erDiagram
 | `id` | long | 用户券 id（旧称 `userCouponId`，下单时作为 `userCouponId` 入参） |
 | `couponId` | long | 券模板 id |
 | `name` | string | 券名 |
-| `discountType` | int | 优惠类型 |
+| `discountType` | int | 优惠类型（1 无门槛、2 折扣） |
 | `discountValue` | int | 优惠值 |
-| `thresholdAmount` | int | 门槛（分） |
-| `maxDiscountAmount` | int | 最高优惠（分） |
 | `termBeginTime` | string | 本张券生效时间 |
 | `termEndTime` | string | 本张券失效时间 |
 | `status` | int | 1 未使用、2 已使用、3 已过期 |
@@ -2282,24 +2278,22 @@ erDiagram
 
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
-| `[]` | array\<Coupon\> | 见 §3.3.13；`status=3`；`received`/`available` 按当前用户计算 |
+| 资源 | Coupon | 见 §3.3.13；`status=2`；`received`/`available` 按当前用户计算 |
 
 ```json
 [
   {
     "id": 7001,
-    "name": "满 100 减 10",
-    "discountType": 4,
+    "name": "无门槛 10 元券",
+    "discountType": 1,
     "discountValue": 1000,
-    "thresholdAmount": 10000,
-    "maxDiscountAmount": 0,
     "termDays": 30,
     "issueBeginTime": "2026-11-01 00:00:00",
     "issueEndTime": "2026-11-30 23:59:59",
     "totalNum": 1000,
     "issueNum": 236,
     "userLimit": 1,
-    "status": 3,
+    "status": 2,
     "received": false,
     "available": true
   }
@@ -2331,7 +2325,7 @@ erDiagram
 
 | 字段 | 必填 | 说明 |
 | --- | --- | --- |
-| `Idempotency-Key` | 否 | 可选；缺省由服务端生成 `user_coupon.request_id` 兜底 |
+| `Idempotency-Key` | 否 | 可选；内部以雪花主键 `user_coupon.id` 落库 |
 
 **Body**：无。
 
@@ -2345,11 +2339,9 @@ erDiagram
 {
   "id": 8001,
   "couponId": 7001,
-  "name": "满 100 减 10",
-  "discountType": 4,
+  "name": "无门槛 10 元券",
+  "discountType": 1,
   "discountValue": 1000,
-  "thresholdAmount": 10000,
-  "maxDiscountAmount": 0,
   "termBeginTime": "2026-11-24 10:00:00",
   "termEndTime": "2026-12-24 10:00:00",
   "status": 1
@@ -2361,7 +2353,7 @@ erDiagram
 | HTTP | code | 触发条件 |
 | --- | --- | --- |
 | 401 | `UNAUTHENTICATED` | 未登录 |
-| 404 | `COUPON_NOT_FOUND` | 券模板不存在或未发放（`status≠3`） |
+| 404 | `COUPON_NOT_FOUND` | 券模板不存在或未发放（`status≠2`） |
 | 409 | `COUPON_UNAVAILABLE` | 未开始发放或发放已结束 |
 | 409 | `COUPON_SOLD_OUT` | 已领完 |
 | 409 | `USER_LIMIT_EXCEEDED` | 超出每人限领 |
@@ -2398,11 +2390,9 @@ erDiagram
     {
       "id": 8001,
       "couponId": 7001,
-      "name": "满 100 减 10",
-      "discountType": 4,
+      "name": "无门槛 10 元券",
+      "discountType": 1,
       "discountValue": 1000,
-      "thresholdAmount": 10000,
-      "maxDiscountAmount": 0,
       "termBeginTime": "2026-11-24 10:00:00",
       "termEndTime": "2026-12-24 10:00:00",
       "status": 1
@@ -2451,18 +2441,16 @@ erDiagram
   "items": [
     {
       "id": 7001,
-      "name": "满 100 减 10",
-      "discountType": 4,
+      "name": "无门槛 10 元券",
+      "discountType": 1,
       "discountValue": 1000,
-      "thresholdAmount": 10000,
-      "maxDiscountAmount": 0,
       "termDays": 30,
       "issueBeginTime": "2026-11-01 00:00:00",
       "issueEndTime": "2026-11-30 23:59:59",
       "totalNum": 1000,
       "issueNum": 236,
       "userLimit": 1,
-      "status": 3,
+      "status": 2,
       "received": null,
       "available": null
     }
@@ -2494,10 +2482,8 @@ erDiagram
 | 字段 | 类型 | 必填 | 说明 | 校验/默认 |
 | --- | --- | --- | --- | --- |
 | `name` | string | 是 | 券名 | `@NotBlank` |
-| `discountType` | int | 是 | 1 每满减、2 折扣、3 无门槛立减、4 满减 | `@NotNull` |
+| `discountType` | int | 是 | 1 无门槛、2 折扣 | `@NotNull` |
 | `discountValue` | int | 是 | 优惠值（分；折扣为折扣率） | `@NotNull` |
-| `thresholdAmount` | int | 否 | 门槛（分），默认 0 | — |
-| `maxDiscountAmount` | int | 否 | 最高优惠（分），0 不限，默认 0 | — |
 | `totalNum` | int | 是 | 发放总量 | `@NotNull` |
 | `userLimit` | int | 是 | 每人限领 | `@NotNull` |
 | `issueBeginTime` | string | 否 | 发放开始 `yyyy-MM-dd HH:mm:ss` | — |
@@ -2505,7 +2491,7 @@ erDiagram
 | `termDays` | int | 否 | 领取后有效天数，默认 30 | — |
 | `termBeginTime` | string | 否 | 固定有效期开始 | — |
 | `termEndTime` | string | 否 | 固定有效期结束 | — |
-| `status` | int | 否 | 初始状态，默认 3（发放中） | — |
+| `status` | int | 否 | 初始状态，默认 2（发放中） | — |
 
 **成功响应 `201 Created`**（`Location: /api/v1/admin/coupons/{id}`）
 
@@ -2516,18 +2502,16 @@ erDiagram
 ```json
 {
   "id": 7002,
-  "name": "满 200 减 30",
-  "discountType": 4,
-  "discountValue": 3000,
-  "thresholdAmount": 20000,
-  "maxDiscountAmount": 0,
+  "name": "运动装备 8 折券",
+  "discountType": 2,
+  "discountValue": 80,
   "termDays": 30,
   "issueBeginTime": "2026-12-01 00:00:00",
   "issueEndTime": "2026-12-31 23:59:59",
   "totalNum": 500,
   "issueNum": 0,
   "userLimit": 1,
-  "status": 3,
+  "status": 2,
   "received": null,
   "available": null
 }
@@ -2547,7 +2531,7 @@ erDiagram
 | 方法 | `POST` |
 | 路径 | `/api/v1/admin/coupons/{id}/publication` |
 | 鉴权 | ADMIN |
-| 用途 | 状态置为 3（发放中）；`issueBeginTime` 为空时补当前时间 |
+| 用途 | 状态置为 2（发放中）；`issueBeginTime` 为空时补当前时间 |
 
 **Path 参数**
 
@@ -2561,23 +2545,21 @@ erDiagram
 
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
-| 资源 | Coupon | 见 §3.3.13，`status=3` |
+| 资源 | Coupon | 见 §3.3.13，`status=2` |
 
 ```json
 {
   "id": 7001,
-  "name": "满 100 减 10",
-  "discountType": 4,
+  "name": "无门槛 10 元券",
+  "discountType": 1,
   "discountValue": 1000,
-  "thresholdAmount": 10000,
-  "maxDiscountAmount": 0,
   "termDays": 30,
   "issueBeginTime": "2026-11-01 00:00:00",
   "issueEndTime": "2026-11-30 23:59:59",
   "totalNum": 1000,
   "issueNum": 236,
   "userLimit": 1,
-  "status": 3,
+  "status": 2,
   "received": null,
   "available": null
 }
@@ -2597,7 +2579,7 @@ erDiagram
 | 方法 | `POST` |
 | 路径 | `/api/v1/admin/coupons/{id}/suspension` |
 | 鉴权 | ADMIN |
-| 用途 | 状态置为 5（暂停）；已领取的券仍可使用 |
+| 用途 | 状态置为 3（暂停）；已领取的券仍可使用 |
 
 **Path 参数**
 
@@ -2611,23 +2593,21 @@ erDiagram
 
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
-| 资源 | Coupon | 见 §3.3.13，`status=5` |
+| 资源 | Coupon | 见 §3.3.13，`status=3` |
 
 ```json
 {
   "id": 7001,
-  "name": "满 100 减 10",
-  "discountType": 4,
+  "name": "无门槛 10 元券",
+  "discountType": 1,
   "discountValue": 1000,
-  "thresholdAmount": 10000,
-  "maxDiscountAmount": 0,
   "termDays": 30,
   "issueBeginTime": "2026-11-01 00:00:00",
   "issueEndTime": "2026-11-30 23:59:59",
   "totalNum": 1000,
   "issueNum": 236,
   "userLimit": 1,
-  "status": 5,
+  "status": 3,
   "received": null,
   "available": null
 }

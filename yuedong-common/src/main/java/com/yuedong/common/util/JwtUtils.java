@@ -43,6 +43,9 @@ public final class JwtUtils {
      * @param role          角色，用于网关的管理员权限判断
      * @return 紧凑格式的 JWT 字符串
      */
+    /** Redis 令牌吊销水位线 Key 前缀：存储某用户最早允许通行的签发毫秒时间戳。 */
+    public static final String INVALID_AFTER_KEY_PREFIX = "yuedong:auth:invalidAfter:";
+
     public static String createToken(String secret, long expireMinutes,
                                      Long userId, String username, String role) {
         Date now = new Date();
@@ -51,6 +54,7 @@ public final class JwtUtils {
                 .setSubject(String.valueOf(userId))
                 .claim("username", username)
                 .claim("role", role)
+                .claim("iatMs", now.getTime())
                 .setIssuedAt(now)
                 .setExpiration(expire)
                 .signWith(key(secret), SignatureAlgorithm.HS256)
