@@ -1,50 +1,90 @@
-"""AI 教练 HTTP 入口（FastAPI 应用，Coordinator 薄层）。
+"""悦动新一代 AI 运动教练 HTTP / SSE 入口（单进程 FastAPI，端口 8090）。
 
-在架构中的角色：唯一对外暴露的 Agent 服务，只做参数校验、身份校验、请求代理与 SSE 编码。
-会话、消息、长期记忆与归档全部由 Memory Service 独占读写，本模块通过
-memory_service_client 调用其内部接口，不再直接访问数据库、也不再托管记忆任务 worker；
-真正的 LLM 与工具编排在 chat_service。
-
-身份信任边界：登录 token 由调用方以 `Authorization: Bearer` 传入并透传给 MCP 工具；
-用户身份取自网关鉴权后注入的 `X-User-Id` 请求头，Agent 不自行解析 JWT，未经过网关的
-请求必须被 401 拒绝。
-
-被谁调用：前端经网关访问 /agent/**；模块级 app 由 uvicorn 加载。
-依赖：chat_service、memory_service_client、config.settings、httpx。
+对外接口统一以 /agent 为前缀，由网关 yuedong-gateway 验签后透传 X-User-Id / X-User-Role / Bearer Token：
+- GET  /agent/health                         健康检查
+- GET  /agent/pulse                          零 Token 开场脉搏
+- POST /agent/chat/stream                    真流式 SSE 对话
+- POST /agent/chat                           非流式对话
+- POST /agent/actions/{ticket_id}/confirm    确认/取消 L2 Action Ticket 卡片
+- GET/POST /agent/conversations              会话列表 / 新建会话（支持 incognito 无痕模式）
+- GET/PATCH/DELETE /agent/conversations/{id} 历史消息 / 重命名与切换无痕 / 删除会话
+- GET/PUT /agent/workspace/health            读取与编辑健康档案（HEALTH.md）
+- POST /agent/workspace/health/proposals/{id} 接受或忽略后台检出的健康提案
+- GET/PUT /agent/workspace/plan              读取（含本周对账进度）与编辑周课表（PLAN.md）
+- GET/PATCH/DELETE /agent/workspace/notes    管理教练手记（活跃 + 已淡出，置顶/恢复/删除）
 """
 
+import asyncio
 import json
 import logging
 from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from typing import Any
 
-import httpx
-from fastapi import FastAPI, Header, HTTPException, Query
+from fastapi import Depends, FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
-from services.common.observability import install_observability
-
-from .agent import AgentError
-from .chat_errors import (
-    ConversationBusy,
-    ConversationNotFound,
-    DuplicateRequest,
-    LeaseLost,
+from .actions.ticket_store import (
+    confirm_or_cancel_ticket,
+    hydrate_messages_action_cards,
+    list_pending_tickets,
 )
-from .chat_service import (
-    chat_events,
-    prepare_chat,
-    run_chat,
-)
+from .auth import UserIdentity, require_identity
 from .config import settings
-from .memory_service_client import memory_client
+from .engine.orchestrator import CoachError, run_coach_chat, stream_coach_chat
+from .engine.pulse import build_coach_pulse
+from .gateway_client import GatewayError, gateway_client
+from .workspace.conv_store import (
+    create_conversation,
+    delete_conversation,
+    get_conversation,
+    get_feedback_map,
+    list_conversations,
+    list_messages,
+    rename_conversation,
+    set_incognito,
+    set_message_feedback,
+)
+from .workspace.health_store import list_proposals, read_health, resolve_proposal, save_health
+from .workspace.lifecycle import lifecycle_worker_loop
+from .workspace.memory_store import (
+    delete_note_permanently,
+    list_notes,
+    read_index,
+    restore_note,
+    retire_note,
+    save_note,
+    toggle_pin,
+)
+from .workspace.plan_store import read_plan, reconcile_plan_with_records, save_plan
+from .workspace.sandbox import ConversationBusyError, SandboxViolation
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-app = FastAPI(title="悦动 AI 运动教练", version="0.2.0")
-# 仅放行本地前端开发端口；生产应通过网关同源代理，不依赖 CORS
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    settings.data_path.mkdir(parents=True, exist_ok=True)
+    worker_task: asyncio.Task | None = None
+    if settings.memory_worker_enabled:
+        worker_task = asyncio.create_task(lifecycle_worker_loop())
+    try:
+        yield
+    finally:
+        if worker_task is not None:
+            worker_task.cancel()
+            try:
+                await worker_task
+            except asyncio.CancelledError:
+                pass
+        await gateway_client.close()
+
+
+app = FastAPI(title="悦动 AI 运动教练 v2", version="2.0.0", lifespan=lifespan)
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["http://127.0.0.1:5173", "http://localhost:5173"],
@@ -54,317 +94,130 @@ app.add_middleware(
 )
 
 
-async def _deps_ready() -> None:
-    """Coordinator 就绪探针：Memory Service 的内部健康检查通过才算就绪。
-
-    用 2 秒短超时，避免依赖方卡住时 /ready 被全局超时拖住；失败时抛出异常，
-    由 /ready 返回 5xx，与只表示进程存活的 /health 区分开。
-    """
-    await memory_client.get("/internal/health", timeout=2.0)
-
-
-# 统一挂载 /health、/ready、/internal/metrics 与请求追踪、请求计数中间件
-install_observability(app, "coordinator", _deps_ready)
+# ---------------------------------------------------------------------------
+# 请求模型
+# ---------------------------------------------------------------------------
 
 
 class ChatRequest(BaseModel):
-    """对话请求体：message 必填，conversation_id 为空时新建会话。"""
-
-    message: str = Field(min_length=1, max_length=2000)
+    message: str = Field(min_length=1, max_length=2500)
     conversation_id: str | None = None
-    # 客户端生成的幂等键，同一会话内重复提交会返回 409
-    client_message_id: str | None = Field(default=None, max_length=36)
+    incognito: bool = False
+    client_message_id: str | None = Field(default=None, max_length=48)
 
 
-class RenameRequest(BaseModel):
-    """重命名会话的请求体。"""
-
-    title: str = Field(min_length=1, max_length=100)
-
-
-class ForgetPreviewRequest(BaseModel):
-    """自然语言 forget 预览请求体。"""
-
-    query: str = Field(min_length=1, max_length=500)
+class ConversationCreateRequest(BaseModel):
+    title: str | None = Field(default=None, max_length=60)
+    incognito: bool = False
 
 
-async def _proxy(call, *args, **kwargs):
-    """把一次 Memory Service 调用翻译成对外响应。
+class ConversationPatchRequest(BaseModel):
+    title: str | None = Field(default=None, min_length=1, max_length=60)
+    incognito: bool | None = None
 
-    Memory Service 的 4xx/5xx 不再由本进程解释：状态码原样透传，detail 优先取上游 JSON
-    里的 detail（会话不存在、记忆不存在等中文提示），解析失败或缺失时回退为通用文案，
-    避免代理层把业务错误统一压成 500。
 
-    传输层异常（连接拒绝、超时等）统一返回 503：这类失败说明依赖服务不可用，
-    与业务错误区分开，调用方可以重试；排查时应先看 Memory Service 是否在线。
-    """
-    try:
-        return await call(*args, **kwargs)
-    except httpx.HTTPStatusError as exc:
-        detail = None
-        try:
-            payload = exc.response.json()
-        except ValueError:
-            payload = None
-        if isinstance(payload, dict):
-            detail = payload.get("detail")
-        if detail is None:
-            detail = "Memory Service 请求失败"
-        raise HTTPException(status_code=exc.response.status_code, detail=detail) from exc
-    except httpx.RequestError as exc:
-        logger.warning("Memory Service 不可用：%s", exc)
-        raise HTTPException(status_code=503, detail="Memory Service 不可用") from exc
+class ActionConfirmRequest(BaseModel):
+    confirm: bool = True
+
+
+class MessageFeedbackRequest(BaseModel):
+    rating: str | None = Field(default=None, description="up | down，传 null 表示取消反馈")
+
+
+class HealthSaveRequest(BaseModel):
+    basicInfo: str = ""
+    equipment: list[str] = Field(default_factory=list)
+    conditions: list[dict[str, Any]] = Field(default_factory=list)
+    forbiddenActions: list[str] = Field(default_factory=list)
+    safeAlternatives: list[str] = Field(default_factory=list)
+
+
+class ProposalDecisionRequest(BaseModel):
+    accept: bool = True
+
+
+class PlanSaveRequest(BaseModel):
+    title: str = Field(min_length=1, max_length=60)
+    goal: str = ""
+    weekOf: str | None = None
+    items: list[dict[str, Any]] = Field(default_factory=list)
+    notes: str = ""
+
+
+class NotePatchRequest(BaseModel):
+    pinned: bool | None = None
+    action: str | None = Field(default=None, description="retire | restore")
+    title: str | None = None
+    body: str | None = None
+    hook: str | None = None
+    why: str | None = None
+    howToApply: str | None = None
+
+
+# ---------------------------------------------------------------------------
+# 基础健康检查与开场脉搏
+# ---------------------------------------------------------------------------
 
 
 @app.get("/agent/health")
-async def health() -> dict:
-    """健康检查：探测 Memory Service，返回模型、LLM 配置与记忆服务连通性。
-
-    Memory Service 不可用时自身仍算存活，但整体标记为 DEGRADED，便于网关/监控区分
-    “进程挂了”和“依赖挂了”。探测用 2 秒短超时，避免对端卡住时健康检查被全局超时拖住；
-    失败原因写 warning 日志，避免只剩一个 DOWN 无从排查。
-    """
-    memory = "DOWN"
-    try:
-        await memory_client.get("/internal/health", timeout=2.0)
-        memory = "UP"
-    except Exception as exc:
-        logger.warning("Memory Service 健康检查失败：%s", exc)
+async def health() -> dict[str, Any]:
+    gw_ok = await gateway_client.ping()
     return {
-        "status": "UP" if memory == "UP" else "DEGRADED",
+        "status": "UP",
+        "version": "2.0.0",
         "model": settings.deepseek_model,
         "llm_configured": bool(settings.deepseek_api_key),
-        "memory": memory,
+        "gateway": "UP" if gw_ok else "DEGRADED",
+        "storage": "markdown-workspace",
     }
 
 
-@app.get("/agent/conversations")
-async def list_conversations(
-        x_user_id: str | None = Header(default=None, alias="X-User-Id"),
-        limit: int = Query(default=50, ge=1, le=100),
-) -> dict:
-    """GET /agent/conversations：按最近活跃时间倒序列出当前用户未删除的会话。
-
-    鉴权：X-User-Id（由网关注入）。返回 {"conversations": [...]}，字段由 Memory Service
-    按前端驼峰结构序列化，本层不再二次加工。
-    """
-    user_id = _require_user(x_user_id)
-    return await _proxy(
-        memory_client.get,
-        "/internal/conversations",
-        params={"userId": user_id, "limit": limit},
-    )
+@app.get("/agent/pulse")
+async def pulse(identity: UserIdentity = Depends(require_identity)) -> dict[str, Any]:
+    return await build_coach_pulse(identity)
 
 
-@app.post("/agent/conversations")
-async def create_conversation(
-        x_user_id: str | None = Header(default=None, alias="X-User-Id"),
-) -> dict:
-    """POST /agent/conversations：新建空会话，返回会话对象。
-
-    鉴权：X-User-Id。创建即提交，前端可先拿 id 再发消息。
-    """
-    user_id = _require_user(x_user_id)
-    return await _proxy(
-        memory_client.post,
-        "/internal/conversations",
-        payload={"userId": user_id},
-    )
+# ---------------------------------------------------------------------------
+# 流式 / 非流式对话与 Action Ticket 确认
+# ---------------------------------------------------------------------------
 
 
-@app.get("/agent/conversations/{conversation_id}/messages")
-async def list_messages(
-        conversation_id: str,
-        x_user_id: str | None = Header(default=None, alias="X-User-Id"),
-        before_seq: int | None = Query(default=None, ge=1),
-        limit: int = Query(default=50, ge=1, le=200),
-) -> dict:
-    """GET /agent/conversations/{id}/messages：按 seq 向前翻页拉取历史消息。
-
-    鉴权：X-User-Id，且会话必须属于该用户，否则由 Memory Service 返回 404。返回会话信息
-    与消息列表。
-    """
-    user_id = _require_user(x_user_id)
-    return await _proxy(
-        memory_client.get,
-        f"/internal/conversations/{conversation_id}/messages",
-        params={"userId": user_id, "before_seq": before_seq, "limit": limit},
-    )
-
-
-@app.patch("/agent/conversations/{conversation_id}")
-async def rename_conversation(
-        conversation_id: str,
-        request: RenameRequest,
-        x_user_id: str | None = Header(default=None, alias="X-User-Id"),
-) -> dict:
-    """PATCH /agent/conversations/{id}：修改会话标题。
-
-    鉴权：X-User-Id；会话不存在或不属于该用户时，上游 404 原样透传。
-    """
-    user_id = _require_user(x_user_id)
-    return await _proxy(
-        memory_client.patch,
-        f"/internal/conversations/{conversation_id}",
-        payload={"title": request.title},
-        params={"userId": user_id},
-    )
-
-
-@app.get("/agent/memories")
-async def list_memories(
-        x_user_id: str | None = Header(default=None, alias="X-User-Id"),
-        limit: int = Query(default=100, ge=1, le=200),
-) -> dict:
-    """GET /agent/memories：列出当前用户的长期记忆（仅 active 状态）。
-
-    鉴权：X-User-Id。返回 {"memories": [...]}，按更新时间倒序。
-    """
-    user_id = _require_user(x_user_id)
-    return await _proxy(
-        memory_client.get,
-        "/internal/memories",
-        params={"userId": user_id, "limit": limit},
-    )
-
-
-@app.post("/agent/memories/forget-preview")
-async def forget_preview(
-        request: ForgetPreviewRequest,
-        x_user_id: str | None = Header(default=None, alias="X-User-Id"),
-) -> dict:
-    """POST /agent/memories/forget-preview：根据自然语言描述召回待忘记忆候选。
-
-    鉴权：X-User-Id。只返回候选和匹配策略，不执行删除；用户确认后再调用
-    DELETE /agent/memories/{id}。
-    """
-    user_id = _require_user(x_user_id)
-    return await _proxy(
-        memory_client.post,
-        "/internal/memory/forget-preview",
-        payload={"userId": user_id, "query": request.query},
-    )
-
-
-@app.delete("/agent/memories/{memory_id}")
-async def delete_memory(
-        memory_id: int,
-        x_user_id: str | None = Header(default=None, alias="X-User-Id"),
-) -> dict:
-    """DELETE /agent/memories/{id}：删除一条长期记忆（置为 deleted，保留历史版本）。
-
-    鉴权：X-User-Id；记忆不属于该用户或已删除时，上游 404 原样透传。
-    """
-    user_id = _require_user(x_user_id)
-    return await _proxy(
-        memory_client.delete,
-        f"/internal/memories/{memory_id}",
-        params={"userId": user_id},
-    )
-
-
-@app.post("/agent/conversations/{conversation_id}/archive")
-async def archive_conversation(
-        conversation_id: str,
-        x_user_id: str | None = Header(default=None, alias="X-User-Id"),
-) -> dict:
-    """POST /agent/conversations/{id}/archive：手动触发会话归档。
-
-    鉴权：X-User-Id；Memory Service 只投递 archive_conversation 任务，实际打包由它自己的
-    worker 异步完成，返回 jobId 供前端轮询。
-    """
-    user_id = _require_user(x_user_id)
-    return await _proxy(
-        memory_client.post,
-        f"/internal/conversations/{conversation_id}/archive",
-        payload={"userId": user_id},
-    )
-
-
-@app.get("/agent/conversations/{conversation_id}/archive")
-async def get_archive(
-        conversation_id: str,
-        x_user_id: str | None = Header(default=None, alias="X-User-Id"),
-) -> dict:
-    """GET /agent/conversations/{id}/archive：返回最新一次归档快照的元数据。
-
-    鉴权：X-User-Id；没有归档记录时上游返回 404。只返回清单信息，不返回归档文件内容。
-    """
-    user_id = _require_user(x_user_id)
-    return await _proxy(
-        memory_client.get,
-        f"/internal/conversations/{conversation_id}/archive",
-        params={"userId": user_id},
-    )
-
-
-@app.delete("/agent/conversations/{conversation_id}")
-async def delete_conversation(
-        conversation_id: str,
-        x_user_id: str | None = Header(default=None, alias="X-User-Id"),
-) -> dict:
-    """DELETE /agent/conversations/{id}：软删除会话，归档成功后清理正文。
-
-    鉴权：X-User-Id。Memory Service 先写 deleted_at 并释放生成锁，让会话立刻从列表消失；
-    随后投递带 `purge_after_archive=true` 的归档任务，worker 归档成功后才删除消息、摘要、
-    会话内任务、抽取审计和会话主记录；归档文件和长期记忆保留。
-    """
-    user_id = _require_user(x_user_id)
-    return await _proxy(
-        memory_client.delete,
-        f"/internal/conversations/{conversation_id}",
-        params={"userId": user_id},
-    )
-
-
-def _sse(event: dict) -> str:
-    """把内部事件字典编码为 SSE 帧（event + 单行 JSON data）。"""
+def _encode_sse(event: dict[str, Any]) -> str:
     payload = json.dumps(event["data"], ensure_ascii=False)
     return f"event: {event['event']}\ndata: {payload}\n\n"
 
 
 @app.post("/agent/chat/stream")
 async def chat_stream(
-        request: ChatRequest,
-        authorization: str | None = Header(default=None),
-        x_user_id: str | None = Header(default=None, alias="X-User-Id"),
+    request: ChatRequest,
+    identity: UserIdentity = Depends(require_identity),
 ) -> StreamingResponse:
-    """POST /agent/chat/stream：SSE 流式对话。
+    if request.conversation_id:
+        try:
+            conv = get_conversation(identity.user_id, request.conversation_id)
+        except SandboxViolation as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if conv is None:
+            raise HTTPException(status_code=404, detail="会话不存在")
 
-    鉴权：Bearer token（透传给 MCP 工具）+ 网关 X-User-Id（确定记忆归属）。
-    前置校验（会话归属、并发锁、幂等）在 prepare_chat 里同步完成，冲突直接返回
-    404/409；成功后才开始流式输出，事件顺序为 start -> delta/tool* -> done|error。
-    """
-    token = _require_token(authorization)
-    user_id = _require_user(x_user_id)
-    try:
-        prepared = await prepare_chat(
-            user_id,
-            request.message,
-            request.conversation_id,
-            request.client_message_id,
-        )
-    except ConversationNotFound as exc:
-        raise HTTPException(status_code=404, detail="会话不存在") from exc
-    except ConversationBusy as exc:
-        raise HTTPException(status_code=409, detail="该会话正在生成回复，请稍后再试") from exc
-    except DuplicateRequest as exc:
-        raise HTTPException(status_code=409, detail="重复的消息请求") from exc
-    except LeaseLost as exc:
-        raise HTTPException(status_code=409, detail="会话生成租约已失效，请重试") from exc
-    except httpx.RequestError as exc:
-        logger.warning("Memory Service 不可用：%s", exc)
-        raise HTTPException(status_code=503, detail="Memory Service 不可用") from exc
-
-    async def events() -> AsyncIterator[str]:
-        """把 chat_events 产生的事件逐个编码为 SSE 帧。"""
-        async for event in chat_events(prepared, token):
-            yield _sse(event)
+    async def event_stream() -> AsyncIterator[str]:
+        try:
+            async for event in stream_coach_chat(
+                identity,
+                request.message,
+                conversation_id=request.conversation_id,
+                incognito=request.incognito,
+                client_message_id=request.client_message_id,
+            ):
+                yield _encode_sse(event)
+        except ConversationBusyError as exc:
+            yield _encode_sse({"event": "error", "data": {"message": str(exc), "code": "CONVERSATION_BUSY"}})
+        except CoachError as exc:
+            yield _encode_sse({"event": "error", "data": {"message": str(exc)}})
 
     return StreamingResponse(
-        events(),
+        event_stream(),
         media_type="text/event-stream",
-        # 关掉反向代理缓冲，保证前端能立刻看到增量 token
         headers={
             "Cache-Control": "no-cache",
             "Connection": "keep-alive",
@@ -375,56 +228,297 @@ async def chat_stream(
 
 @app.post("/agent/chat")
 async def chat(
-        request: ChatRequest,
-        authorization: str | None = Header(default=None),
-        x_user_id: str | None = Header(default=None, alias="X-User-Id"),
-) -> dict:
-    """POST /agent/chat：非流式对话，内部等待流结束并返回完整回答与工具步骤。
-
-    鉴权同流式接口；并发/幂等/租约失效冲突返回 409，LLM 或 MCP 不可用返回 503。
-    """
-    token = _require_token(authorization)
-    user_id = _require_user(x_user_id)
+    request: ChatRequest,
+    identity: UserIdentity = Depends(require_identity),
+) -> dict[str, Any]:
     try:
-        return await run_chat(
-            user_id,
+        return await run_coach_chat(
+            identity,
             request.message,
-            token,
-            request.conversation_id,
-            request.client_message_id,
+            conversation_id=request.conversation_id,
+            incognito=request.incognito,
+            client_message_id=request.client_message_id,
         )
-    except ConversationNotFound as exc:
-        raise HTTPException(status_code=404, detail="会话不存在") from exc
-    except LeaseLost as exc:
-        raise HTTPException(status_code=409, detail="会话生成租约已失效，请重试") from exc
-    except (ConversationBusy, DuplicateRequest) as exc:
-        raise HTTPException(status_code=409, detail=str(exc) or "请求冲突") from exc
-    except AgentError as exc:
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ConversationBusyError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except SandboxViolation as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except CoachError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
-    except httpx.RequestError as exc:
-        logger.warning("Memory Service 不可用：%s", exc)
-        raise HTTPException(status_code=503, detail="Memory Service 不可用") from exc
-    except Exception as exc:
-        logger.exception("Agent 调用失败")
-        raise HTTPException(status_code=500, detail=f"Agent 调用失败：{exc}") from exc
 
 
-def _require_token(authorization: str | None) -> str:
-    """校验 Authorization 头并取出 Bearer token，缺失或格式错误时 401。"""
-    if not authorization or not authorization.startswith("Bearer "):
-        raise HTTPException(status_code=401, detail="缺少登录 token")
-    return authorization[7:]
-
-
-def _require_user(x_user_id: str | None) -> int:
-    """取出网关注入的用户 ID。
-
-    这里直接信任 X-User-Id 头：该头只能由网关在校验 JWT 后写入，Agent 服务不应被
-    公网直连；缺少该头说明请求绕过了网关，按未认证处理（401）。
-    """
-    if not x_user_id:
-        raise HTTPException(status_code=401, detail="缺少用户身份，请通过网关访问")
+@app.post("/agent/actions/{ticket_id}/confirm")
+async def confirm_action(
+    ticket_id: str,
+    request: ActionConfirmRequest,
+    identity: UserIdentity = Depends(require_identity),
+) -> dict[str, Any]:
     try:
-        return int(x_user_id)
+        card = await confirm_or_cancel_ticket(identity, ticket_id, confirm=request.confirm)
+        return {"ok": True, "card": card}
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except (GatewayError, RuntimeError) as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@app.get("/agent/actions/pending")
+async def pending_actions(identity: UserIdentity = Depends(require_identity)) -> dict[str, Any]:
+    return {"cards": list_pending_tickets(identity.user_id)}
+
+
+# ---------------------------------------------------------------------------
+# 会话管理
+# ---------------------------------------------------------------------------
+
+
+@app.get("/agent/conversations")
+async def api_list_conversations(
+    limit: int = Query(default=50, ge=1, le=100),
+    identity: UserIdentity = Depends(require_identity),
+) -> dict[str, Any]:
+    return {"conversations": list_conversations(identity.user_id, limit=limit)}
+
+
+@app.post("/agent/conversations")
+async def api_create_conversation(
+    request: ConversationCreateRequest | None = None,
+    identity: UserIdentity = Depends(require_identity),
+) -> dict[str, Any]:
+    req = request or ConversationCreateRequest()
+    return await create_conversation(
+        identity.user_id,
+        title=req.title or "新对话",
+        incognito=req.incognito,
+    )
+
+
+@app.get("/agent/conversations/{conversation_id}/messages")
+async def api_list_messages(
+    conversation_id: str,
+    limit: int = Query(default=100, ge=1, le=200),
+    identity: UserIdentity = Depends(require_identity),
+) -> dict[str, Any]:
+    try:
+        conv = get_conversation(identity.user_id, conversation_id)
+    except SandboxViolation as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if conv is None:
+        raise HTTPException(status_code=404, detail="会话不存在")
+    messages = hydrate_messages_action_cards(
+        identity.user_id,
+        list_messages(identity.user_id, conversation_id, limit=limit),
+    )
+    feedback = get_feedback_map(identity.user_id, conversation_id)
+    for item in messages:
+        item["feedback"] = feedback.get(str(item.get("seq")))
+    return {
+        "conversation": conv,
+        "messages": messages,
+    }
+
+
+@app.post("/agent/conversations/{conversation_id}/messages/{seq}/feedback")
+async def api_set_message_feedback(
+    conversation_id: str,
+    seq: int,
+    request: MessageFeedbackRequest,
+    identity: UserIdentity = Depends(require_identity),
+) -> dict[str, Any]:
+    """给某条 AI 回复点赞或踩；再次点击同一按钮即取消。"""
+    try:
+        feedback = await set_message_feedback(
+            identity.user_id,
+            conversation_id,
+            seq,
+            request.rating,
+        )
+    except SandboxViolation as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
     except ValueError as exc:
-        raise HTTPException(status_code=401, detail="用户身份无效") from exc
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"ok": True, "feedback": feedback}
+
+
+@app.patch("/agent/conversations/{conversation_id}")
+async def api_patch_conversation(
+    conversation_id: str,
+    request: ConversationPatchRequest,
+    identity: UserIdentity = Depends(require_identity),
+) -> dict[str, Any]:
+    try:
+        conv = get_conversation(identity.user_id, conversation_id)
+    except SandboxViolation as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if conv is None:
+        raise HTTPException(status_code=404, detail="会话不存在")
+    if request.title is not None:
+        conv = await rename_conversation(identity.user_id, conversation_id, request.title) or conv
+    if request.incognito is not None:
+        conv = await set_incognito(identity.user_id, conversation_id, request.incognito) or conv
+    return conv
+
+
+@app.delete("/agent/conversations/{conversation_id}")
+async def api_delete_conversation(
+    conversation_id: str,
+    identity: UserIdentity = Depends(require_identity),
+) -> dict[str, Any]:
+    try:
+        deleted = await delete_conversation(identity.user_id, conversation_id)
+    except SandboxViolation as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if not deleted:
+        raise HTTPException(status_code=404, detail="会话不存在")
+    return {"ok": True}
+
+
+# ---------------------------------------------------------------------------
+# 透明教练档案夹管理（健康红线 / 本周课表 / 教练手记）
+# ---------------------------------------------------------------------------
+
+
+@app.get("/agent/workspace/health")
+async def api_get_health(identity: UserIdentity = Depends(require_identity)) -> dict[str, Any]:
+    profile = read_health(identity.user_id)
+    proposals = list_proposals(identity.user_id, only_pending=True)
+    return {"health": profile.to_dict(), "proposals": proposals}
+
+
+@app.put("/agent/workspace/health")
+async def api_save_health(
+    request: HealthSaveRequest,
+    identity: UserIdentity = Depends(require_identity),
+) -> dict[str, Any]:
+    profile = await save_health(
+        identity.user_id,
+        basic_info=request.basicInfo,
+        equipment=request.equipment,
+        conditions=request.conditions,
+        forbidden_actions=request.forbiddenActions,
+        safe_alternatives=request.safeAlternatives,
+    )
+    return {"health": profile.to_dict()}
+
+
+@app.post("/agent/workspace/health/proposals/{proposal_id}")
+async def api_decide_health_proposal(
+    proposal_id: str,
+    request: ProposalDecisionRequest,
+    identity: UserIdentity = Depends(require_identity),
+) -> dict[str, Any]:
+    row = await resolve_proposal(identity.user_id, proposal_id, accept=request.accept)
+    if row is None:
+        raise HTTPException(status_code=404, detail="提案不存在或已处理")
+    return {"ok": True, "proposal": row, "health": read_health(identity.user_id).to_dict()}
+
+
+@app.get("/agent/workspace/plan")
+async def api_get_plan(identity: UserIdentity = Depends(require_identity)) -> dict[str, Any]:
+    plan = read_plan(identity.user_id)
+    records: list[dict[str, Any]] = []
+    try:
+        page = await gateway_client.get(
+            "/api/sport/records/page",
+            identity.token,
+            params={"pageNo": 1, "pageSize": 30},
+        )
+        if isinstance(page, dict) and isinstance(page.get("list"), list):
+            records = page["list"]
+    except GatewayError:
+        pass
+    progress = reconcile_plan_with_records(plan, records)
+    return {"plan": plan.to_dict(), "progress": progress}
+
+
+@app.put("/agent/workspace/plan")
+async def api_save_plan(
+    request: PlanSaveRequest,
+    identity: UserIdentity = Depends(require_identity),
+) -> dict[str, Any]:
+    plan = await save_plan(
+        identity.user_id,
+        title=request.title,
+        goal=request.goal,
+        week_of=request.weekOf,
+        items=request.items,
+        notes=request.notes,
+    )
+    return {"plan": plan.to_dict()}
+
+
+@app.get("/agent/workspace/notes")
+async def api_list_notes(
+    include_retired: bool = Query(default=True),
+    identity: UserIdentity = Depends(require_identity),
+) -> dict[str, Any]:
+    all_notes = list_notes(identity.user_id, include_retired=include_retired)
+    active = [n.to_dict() for n in all_notes if n.status == "active"]
+    retired = [n.to_dict() for n in all_notes if n.status == "retired"]
+    return {
+        "indexMarkdown": read_index(identity.user_id),
+        "active": active,
+        "retired": retired,
+    }
+
+
+@app.patch("/agent/workspace/notes/{slug}")
+async def api_patch_note(
+    slug: str,
+    request: NotePatchRequest,
+    identity: UserIdentity = Depends(require_identity),
+) -> dict[str, Any]:
+    try:
+        if request.action == "retire":
+            ok = await retire_note(identity.user_id, slug)
+            if not ok:
+                raise HTTPException(status_code=404, detail="活跃手记不存在")
+            return {"ok": True, "status": "retired"}
+        if request.action == "restore":
+            ok = await restore_note(identity.user_id, slug)
+            if not ok:
+                raise HTTPException(status_code=404, detail="已淡出手记不存在")
+            return {"ok": True, "status": "active"}
+        if request.pinned is not None:
+            updated = await toggle_pin(identity.user_id, slug, request.pinned)
+            if updated is None:
+                raise HTTPException(status_code=404, detail="手记不存在")
+            return {"ok": True, "note": updated.to_dict()}
+        if request.title or request.body:
+            existing = next((n for n in list_notes(identity.user_id, include_retired=False) if n.slug == slug), None)
+            if existing is None:
+                raise HTTPException(status_code=404, detail="手记不存在")
+            updated = await save_note(
+                identity.user_id,
+                note_type=existing.note_type,
+                title=request.title or existing.title,
+                hook=request.hook if request.hook is not None else existing.hook,
+                body=request.body or existing.body,
+                why=request.why if request.why is not None else existing.why,
+                how_to_apply=request.howToApply if request.howToApply is not None else existing.how_to_apply,
+                slug=existing.slug,
+                expires=existing.expires,
+                pinned=existing.pinned,
+            )
+            return {"ok": True, "note": updated.to_dict()}
+        raise HTTPException(status_code=400, detail="未提供有效更新字段")
+    except SandboxViolation as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.delete("/agent/workspace/notes/{slug}")
+async def api_delete_note(
+    slug: str,
+    identity: UserIdentity = Depends(require_identity),
+) -> dict[str, Any]:
+    try:
+        removed = await delete_note_permanently(identity.user_id, slug)
+    except SandboxViolation as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if not removed:
+        raise HTTPException(status_code=404, detail="手记不存在")
+    return {"ok": True}

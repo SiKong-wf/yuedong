@@ -1,51 +1,73 @@
 <!--
-  页面：AI 运动教练（Assistant）。
-  路由：/assistant（需要登录，见 router.js）。
-  依赖接口：Python Agent 服务的 /agent/* 接口（经网关转发，开发环境由 vite.config.js 代理）：
-  - GET  /agent/conversations?limit=50            会话列表
-  - GET  /agent/conversations/{id}/messages       历史消息
-  - PATCH/DELETE /agent/conversations/{id}        重命名 / 删除会话
-  - POST /agent/conversations/{id}/archive        归档会话（后台异步写入对象存储）
-  - POST /agent/chat/stream                       流式对话（SSE）
-  - GET/DELETE /agent/memories                    长期记忆查询与删除
-  说明：这些接口不使用 request.js（需要直读流），而是用 fetch + 手动携带 token。
+  页面：悦动新一代 AI 运动教练（Assistant v2）。
+  核心能力：
+  - 零 Token 开场脉搏（GET /agent/pulse）：动态展示今日运动积分、连签进度、课表待办与智能快捷胶囊
+  - 端到端真流式对话（POST /agent/chat/stream）：逐字流式输出 + 轻写回执胶囊（notice）+ L2 确认卡（action_card）
+  - 四层会话隔离：单会话无痕提问开关（incognito）
+  - 三栏透明教练档案夹抽屉：健康红线（HEALTH.md + 待确认提案）、本周课表（PLAN.md + 打卡进度条）、教练手记（notes/ + retired/ 一键捞回）
 -->
 <template>
-  <div>
+  <div class="coach-page">
     <div class="toolbar">
       <div>
         <h2 class="page-title">AI 运动教练</h2>
-        <div style="color: #64748b">可以查积分、排名、运动记录，也可以问训练和规则</div>
+        <div class="pulse-sub">
+          <template v-if="pulse">
+            <span>今日运动积分 <b>{{ pulse.todaySportPoints }}/{{ pulse.dailyCap }}</b></span>
+            <span>·</span>
+            <span>{{ pulse.signedToday ? `今日已签（连签 ${pulse.continuousSignDays} 天）` : `今日未签（连签 ${pulse.continuousSignDays} 天）` }}</span>
+            <template v-if="pulse.myRank">
+              <span>·</span>
+              <span>{{ pulse.seasonName || '本赛季' }} 第 <b>{{ pulse.myRank }}</b> 名（{{ pulse.mySeasonPoints }} 分）</span>
+            </template>
+          </template>
+          <template v-else>一句话打卡、课表追踪、赛季冲榜与装备省钱顾问</template>
+        </div>
       </div>
+
       <div class="toolbar-actions">
-        <el-button plain size="small" @click="openMemories">记忆</el-button>
-        <el-tag type="success" effect="plain">只读 Agent</el-tag>
+        <el-tooltip content="开启后本会话不读取也不写入你的个人健康档案、课表与手记，适合帮亲友咨询" placement="bottom">
+          <el-switch
+            v-model="incognitoMode"
+            size="small"
+            inline-prompt
+            active-text="无痕"
+            inactive-text="正常"
+            @change="onToggleIncognito"
+          />
+        </el-tooltip>
+
+        <el-badge :value="pulse?.pendingHealthProposals || 0" :hidden="!(pulse?.pendingHealthProposals > 0)">
+          <el-button plain size="small" @click="openWorkspace('health')">教练档案夹</el-button>
+        </el-badge>
       </div>
     </div>
 
     <div class="chat-layout">
       <aside class="conv-sidebar">
-        <el-button type="success" style="width: 100%" @click="newChat">+ 新对话</el-button>
+        <div class="sidebar-top">
+          <el-button type="success" style="flex: 1" @click="newChat(false)">+ 新对话</el-button>
+          <el-tooltip content="新建无痕对话" placement="top">
+            <el-button plain size="default" @click="newChat(true)">无痕</el-button>
+          </el-tooltip>
+        </div>
         <div v-loading="loadingList" class="conv-list">
           <div
             v-for="conv in conversations"
             :key="conv.id"
             :class="['conv-item', { active: conv.id === activeId }]"
-            role="button"
-            tabindex="0"
-            :aria-label="`打开会话：${conv.title}`"
             @click="openConversation(conv.id)"
-            @keyup.enter="openConversation(conv.id)"
-            @keyup.space.prevent="openConversation(conv.id)"
           >
-            <div class="conv-title">{{ conv.title }}</div>
+            <div class="conv-title">
+              <span v-if="conv.incognito" class="incognito-badge">无痕</span>
+              {{ conv.title }}
+            </div>
             <div class="conv-meta">
               {{ formatTime(conv.lastMessageAt) }}
               <span v-if="conv.messageCount">· {{ conv.messageCount }} 条</span>
             </div>
             <div class="conv-actions">
               <el-button link size="small" @click.stop="renameConversation(conv)">改名</el-button>
-              <el-button link size="small" @click.stop="archiveConversation(conv)">归档</el-button>
               <el-button link type="danger" size="small" @click.stop="removeConversation(conv)">删除</el-button>
             </div>
           </div>
@@ -54,35 +76,166 @@
       </aside>
 
       <div class="page-card chat-card">
-        <div ref="scrollRef" class="messages">
+        <div v-if="incognitoMode" class="incognito-banner">
+          当前处于「无痕提问」模式：本会话不加载个人档案，也不会写入长期记忆，适合帮家人或朋友咨询。
+        </div>
+
+        <div ref="scrollRef" v-loading="loadingMessages" class="messages">
           <div v-if="!messages.length" class="welcome">
-            <div class="welcome-title">你好，我是悦动 AI 教练</div>
-            <div class="welcome-sub">试试问我：</div>
+            <div class="welcome-title">{{ pulse?.greeting || '你好，我是悦动私人教练' }}</div>
+            <div class="welcome-sub">
+              {{ pulse?.planProgress?.hasPlan ? `本周课表完成度 ${pulse.planProgress.completionRate}%，可以直接点下面胶囊开始：` : '可以直接说“刚慢跑 40 分钟帮我打卡”，或点下面快捷建议：' }}
+            </div>
             <div class="suggestions">
-              <el-button
-                v-for="q in suggestions"
-                :key="q"
-                plain
-                size="small"
-                @click="ask(q)"
+              <button
+                v-for="(cap, idx) in welcomeCapsules"
+                :key="idx"
+                type="button"
+                class="pulse-capsule"
+                @click="ask(cap.prompt)"
               >
-                {{ q }}
-              </el-button>
+                <span class="capsule-tag">{{ cap.tag }}</span>
+                <span class="capsule-label">{{ cap.label }}</span>
+              </button>
             </div>
           </div>
 
           <div v-for="(msg, index) in messages" :key="index" :class="['message-row', msg.role]">
-            <div class="bubble">
-              <div v-if="msg.content" class="bubble-content" v-html="renderMarkdown(msg.content)"></div>
-              <div v-else-if="loading" class="think">正在查询数据并思考...</div>
-              <el-collapse v-if="msg.steps?.length" class="steps">
-                <el-collapse-item :title="`工具调用 ${msg.steps.length} 次`">
-                  <div v-for="(step, i) in msg.steps" :key="i" class="step">
-                    <div class="step-name">{{ step.tool }}</div>
-                    <pre>{{ pretty(step) }}</pre>
+            <!-- AI 头像：与登录页品牌标同一套脉搏折线 -->
+            <div v-if="msg.role === 'assistant'" class="ai-avatar" aria-hidden="true">
+              <svg viewBox="0 0 32 32" fill="none">
+                <path d="M7 22.5 13.5 9l4 8L23 7M6 26h20" stroke="currentColor" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round" />
+              </svg>
+            </div>
+
+            <div class="msg-body">
+              <template v-if="msg.role === 'assistant'">
+                <div class="ai-name">悦动</div>
+                <button
+                  type="button"
+                  class="ai-status"
+                  :class="{ 'is-open': msg.traceOpen, 'is-live': isStreaming(msg, index) }"
+                  :disabled="!msg.steps?.length"
+                  @click="toggleTrace(msg)"
+                >
+                  <span>{{ statusLabel(msg, index) }}</span>
+                  <svg v-if="msg.steps?.length" class="ai-status-chev" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                    <path d="M6 3.5 10.5 8 6 12.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
+                  </svg>
+                </button>
+              </template>
+
+              <div class="bubble">
+                <div v-if="msg.content" class="bubble-content" v-html="renderMarkdown(msg.content)"></div>
+
+                <!-- L1 轻写回执提示 -->
+                <div v-if="msg.notices?.length" class="notice-list">
+                  <div v-for="(n, ni) in msg.notices" :key="ni" class="notice-pill">
+                    <span>{{ n.text }}</span>
+                    <el-button
+                      v-if="n.undoable && n.slug && !n.undone"
+                      link
+                      size="small"
+                      type="warning"
+                      @click="undoSavedNote(n)"
+                    >
+                      撤销
+                    </el-button>
+                    <span v-else-if="n.undone" class="notice-undone">已撤销</span>
                   </div>
-                </el-collapse-item>
-              </el-collapse>
+                </div>
+
+                <!-- L2 敏感操作交互确认卡（Action Ticket） -->
+                <div v-if="msg.actionCards?.length" class="action-cards">
+                  <div
+                    v-for="card in msg.actionCards"
+                    :key="card.ticketId"
+                    :class="['action-card', `status-${card.status}`]"
+                  >
+                    <div class="action-card-head">
+                      <span class="action-card-title">{{ card.title }}</span>
+                      <span :class="['card-status', `is-${card.status}`]">{{ cardStatusLabel(card.status) }}</span>
+                    </div>
+                    <div class="action-card-summary">{{ card.summary }}</div>
+                    <div v-if="card.details?.length" class="action-card-details">
+                      <div v-for="(d, di) in card.details" :key="di" class="detail-row">
+                        <span class="detail-label">{{ d.label }}</span>
+                        <span class="detail-value">{{ d.value }}</span>
+                      </div>
+                    </div>
+                    <div v-if="card.warning" class="action-card-warn">{{ card.warning }}</div>
+                    <div v-if="card.result?.message" class="action-card-result">{{ card.result.message }}</div>
+                    <div v-if="card.result?.error" class="action-card-error">{{ card.result.error }}</div>
+                    <div v-if="card.status === 'pending'" class="action-card-btns">
+                      <el-button
+                        type="primary"
+                        size="small"
+                        :loading="confirmingTicketId === card.ticketId"
+                        @click="handleActionCard(card, true)"
+                      >
+                        确认执行
+                      </el-button>
+                      <el-button
+                        size="small"
+                        :disabled="confirmingTicketId === card.ticketId"
+                        @click="handleActionCard(card, false)"
+                      >
+                        取消
+                      </el-button>
+                      <span class="action-card-foot">点确认后才会真正执行</span>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <!-- 工具调用轨迹：点「已完成 …」展开 -->
+              <div v-if="msg.traceOpen && msg.steps?.length" class="trace">
+                <div class="trace-head">工具调用 {{ msg.steps.length }} 次</div>
+                <div v-for="(step, i) in msg.steps" :key="i" class="step">
+                  <div class="step-name">{{ step.tool }}</div>
+                  <pre>{{ pretty(step) }}</pre>
+                </div>
+              </div>
+
+              <!-- 回复操作栏：复制 / 点赞 / 踩 -->
+              <div v-if="msg.role === 'assistant' && msg.content && !isStreaming(msg, index)" class="ai-actions">
+                <button type="button" class="ai-action" title="复制" @click="copyMessage(msg)">
+                  <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                    <rect x="5.6" y="5.6" width="7.8" height="7.8" rx="1.8" stroke="currentColor" stroke-width="1.4" />
+                    <path d="M3.4 10.4V4.6c0-1 .8-1.8 1.8-1.8h5.6" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" />
+                  </svg>
+                </button>
+                <button
+                  type="button"
+                  class="ai-action"
+                  :class="{ 'is-active': msg.feedback === 'up' }"
+                  title="有帮助"
+                  @click="sendFeedback(msg, 'up')"
+                >
+                  <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                    <path d="M4.6 7.4h1.9v6.1H4.6z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" />
+                    <path d="M6.5 7.4 9 3.2c.85 0 1.5.65 1.5 1.5v2.2h2.6c.75 0 1.32.68 1.22 1.42l-.62 4.3c-.1.66-.66 1.15-1.32 1.15H6.5" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" />
+                  </svg>
+                </button>
+                <button
+                  type="button"
+                  class="ai-action"
+                  :class="{ 'is-active': msg.feedback === 'down' }"
+                  title="没帮助"
+                  @click="sendFeedback(msg, 'down')"
+                >
+                  <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                    <g transform="rotate(180 8 8)">
+                      <path d="M4.6 7.4h1.9v6.1H4.6z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" />
+                      <path d="M6.5 7.4 9 3.2c.85 0 1.5.65 1.5 1.5v2.2h2.6c.75 0 1.32.68 1.22 1.42l-.62 4.3c-.1.66-.66 1.15-1.32 1.15H6.5" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" />
+                    </g>
+                  </svg>
+                </button>
+                <span class="ai-actions-meta">
+                  <template v-if="msg.usage?.total_tokens">共消耗 {{ formatTokens(msg.usage.total_tokens) }} tokens · </template>
+                  {{ formatTime(msg.createdAt) }}
+                </span>
+              </div>
             </div>
           </div>
         </div>
@@ -93,75 +246,161 @@
             type="textarea"
             :rows="2"
             resize="none"
-            placeholder="问我：我今天的积分和排名？"
+            placeholder="试试说：刚夜跑了 40 分钟帮我打卡 / 这周怎么冲进前十 / 膝盖不舒服推荐款护膝"
             @keyup.ctrl.enter="send"
           />
           <el-button type="success" :loading="loading" @click="send">发送</el-button>
         </div>
         <div class="hint">
-          Ctrl + Enter 发送。对话会自动保存，可在左侧切换历史。Agent 只读查询，不会修改你的业务数据。
+          Ctrl + Enter 发送 · 打卡/删记录/下单/改伤病红线均会弹出确认卡，经你点击后才会生效。
         </div>
       </div>
     </div>
 
-    <el-drawer v-model="memoryDrawer" title="AI 记忆" size="380px">
-      <div v-loading="loadingMemories" class="memory-panel">
-        <div class="memory-hint">
-          这些是系统从历史对话中提炼的稳定信息，可能不完整；可以随时删除。
-        </div>
-        <!-- 自然语言查找待忘记忆：后端只返回候选，确认后才调用 DELETE -->
-        <div class="memory-forget">
-          <el-input
-            v-model="forgetQuery"
-            size="small"
-            clearable
-            placeholder="描述要忘掉的记忆，如：膝盖受伤"
-            @keyup.enter="previewForget"
-          />
-          <el-button size="small" :loading="previewingForget" @click="previewForget">查找</el-button>
-        </div>
-        <div v-if="forgetCandidates.length" class="memory-candidates">
-          <div class="memory-hint">找到以下候选，请确认要忘掉哪一条：</div>
-          <div v-for="item in forgetCandidates" :key="item.id" class="memory-item">
-            <div class="memory-head">
-              <el-tag size="small" effect="plain">{{ item.strategy }}</el-tag>
-              <el-button link type="danger" size="small" @click="removeCandidate(item)">删除</el-button>
+    <!-- 三栏透明教练档案夹抽屉 -->
+    <el-drawer v-model="workspaceDrawer" title="教练档案夹（本地 Markdown 真相）" size="460px">
+      <el-tabs v-model="workspaceTab" @tab-change="onWorkspaceTabChange">
+        <!-- Tab 1: 健康红线 HEALTH.md -->
+        <el-tab-pane name="health" label="健康红线">
+          <div v-loading="loadingHealth" class="ws-section">
+            <div v-if="healthProposals.length" class="proposal-box">
+              <div class="ws-subtitle">待你确认的健康变更（{{ healthProposals.length }}）</div>
+              <div v-for="p in healthProposals" :key="p.id" class="proposal-card">
+                <div class="proposal-text">
+                  <b>{{ p.payload?.part || '健康档案' }}</b>：{{ p.payload?.description || p.payload?.basicInfo }}
+                  <div v-if="p.payload?.forbidden_actions?.length || p.payload?.forbiddenActions?.length" class="proposal-sub">
+                    禁用动作：{{ (p.payload.forbidden_actions || p.payload.forbiddenActions).join('、') }}
+                  </div>
+                </div>
+                <div class="proposal-actions">
+                  <el-button type="success" size="small" @click="decideProposal(p.id, true)">确认写入</el-button>
+                  <el-button size="small" @click="decideProposal(p.id, false)">忽略</el-button>
+                </div>
+              </div>
             </div>
-            <div class="memory-value">{{ item.value }}</div>
-            <div class="memory-meta">
-              {{ memoryTypeLabel(item.memory_type) }} · 匹配 {{ Math.round(item.score * 100) }}%
+
+            <div class="ws-hint">
+              这里的伤病与禁用动作每轮 100% 注入教练上下文，并由安全 Hook 在代码层硬拦截。
+            </div>
+            <el-form label-position="top" size="small">
+              <el-form-item label="基础画像（身高/体重/体能基础）">
+                <el-input v-model="healthForm.basicInfo" placeholder="例：176cm，74kg，跑步半年基础" />
+              </el-form-item>
+              <el-form-item label="可用器械（逗号分隔）">
+                <el-input v-model="healthForm.equipmentText" placeholder="例：哑铃, 瑜伽垫, 弹力带" />
+              </el-form-item>
+              <el-form-item label="全局禁用动作（逗号分隔，排课代码硬拦截）">
+                <el-input v-model="healthForm.forbiddenText" placeholder="例：跳绳, 大重量深蹲, 下坡冲刺" />
+              </el-form-item>
+              <el-form-item label="推荐低冲击替代动作（逗号分隔）">
+                <el-input v-model="healthForm.alternativesText" placeholder="例：游泳, 椭圆机, 靠墙静蹲" />
+              </el-form-item>
+            </el-form>
+
+            <div class="ws-head-row">
+              <span class="ws-subtitle">伤病记录明细</span>
+              <el-button link type="success" size="small" @click="addHealthCondition">+ 新增伤病</el-button>
+            </div>
+            <div v-for="(cond, idx) in healthForm.conditions" :key="idx" class="cond-row">
+              <el-input v-model="cond.part" size="small" placeholder="部位（如左膝）" style="width: 110px" />
+              <el-input v-model="cond.description" size="small" placeholder="情况描述" style="flex: 1" />
+              <el-button link type="danger" size="small" @click="healthForm.conditions.splice(idx, 1)">删</el-button>
+            </div>
+
+            <el-button type="success" :loading="savingHealth" style="width: 100%; margin-top: 12px" @click="saveHealthProfile">
+              保存健康档案（HEALTH.md）
+            </el-button>
+          </div>
+        </el-tab-pane>
+
+        <!-- Tab 2: 本周课表 PLAN.md -->
+        <el-tab-pane name="plan" label="本周课表">
+          <div v-loading="loadingPlan" class="ws-section">
+            <template v-if="planData?.items?.length">
+              <div class="plan-summary-card">
+                <div class="plan-title">{{ planData.title || '本周训练课表' }}</div>
+                <div v-if="planData.goal" class="ws-hint" style="margin: 4px 0 8px">{{ planData.goal }}</div>
+                <el-progress :percentage="planProgress?.completionRate || 0" status="success" />
+                <div class="plan-meta">
+                  已完成 {{ planProgress?.completedItems || 0 }}/{{ planProgress?.totalItems || 0 }} 项 ·
+                  本周累计运动 {{ planProgress?.totalActualWeekMin || 0 }} 分钟（目标 {{ planProgress?.totalTargetMin || 0 }} 分钟）
+                </div>
+              </div>
+
+              <div v-for="(item, idx) in (planProgress?.items || [])" :key="idx" class="plan-item-card">
+                <div class="plan-item-head">
+                  <span>
+                    <b>{{ item.day }}</b> · {{ item.sport }}
+                    <el-tag v-if="item.isToday" size="small" type="warning" effect="plain" style="margin-left: 6px">今日</el-tag>
+                  </span>
+                  <el-tag size="small" :type="item.completed ? 'success' : 'info'" effect="plain">
+                    {{ item.doneMin }} / {{ item.targetMin }} 分钟
+                  </el-tag>
+                </div>
+                <div v-if="item.note" class="plan-item-note">{{ item.note }}</div>
+              </div>
+            </template>
+            <div v-else class="memory-empty">
+              还没有本周课表。可以直接在聊天里告诉教练你的目标，让它为你定制并保存。
             </div>
           </div>
-        </div>
-        <div v-if="!loadingMemories && !memories.length" class="memory-empty">
-          还没有记住任何长期信息
-        </div>
-        <div v-for="item in memories" :key="item.id" class="memory-item">
-          <div class="memory-head">
-            <el-tag size="small" effect="plain">{{ memoryTypeLabel(item.type) }}</el-tag>
-            <el-button link type="danger" size="small" @click="removeMemory(item)">删除</el-button>
+        </el-tab-pane>
+
+        <!-- Tab 3: 教练手记 notes/ & retired/ -->
+        <el-tab-pane name="notes" label="教练手记">
+          <div v-loading="loadingNotes" class="ws-section">
+            <div class="ws-hint">
+              目录页每轮常驻前 30 条，模型按需翻阅正文。置顶手记永远受保护不参与自动淡出。
+            </div>
+            <div v-if="!activeNotes.length" class="memory-empty">还没有记录长期手记</div>
+            <div v-for="note in activeNotes" :key="note.slug" class="memory-item">
+              <div class="memory-head">
+                <div class="memory-tags">
+                  <el-tag size="small" effect="plain">{{ noteTypeLabel(note.type) }}</el-tag>
+                  <el-tag v-if="note.pinned" size="small" type="warning" effect="plain">已置顶</el-tag>
+                </div>
+                <div class="memory-ops">
+                  <el-button link size="small" @click="toggleNotePin(note)">
+                    {{ note.pinned ? '取消置顶' : '置顶' }}
+                  </el-button>
+                  <el-button link size="small" @click="retireSingleNote(note)">淡出</el-button>
+                  <el-button link type="danger" size="small" @click="deleteSingleNote(note)">删除</el-button>
+                </div>
+              </div>
+              <div class="memory-title">{{ note.title }}</div>
+              <div class="memory-value">{{ note.body }}</div>
+              <div v-if="note.why" class="memory-extra"><b>Why：</b>{{ note.why }}</div>
+              <div v-if="note.howToApply" class="memory-extra"><b>适用：</b>{{ note.howToApply }}</div>
+              <div class="memory-meta">
+                翻阅 {{ note.usedCount }} 次 · 分数 {{ note.score }}
+                <span v-if="note.expires"> · 到期 {{ note.expires }}</span>
+              </div>
+            </div>
+
+            <el-collapse v-if="retiredNotes.length" style="margin-top: 14px">
+              <el-collapse-item :title="`已淡出手记（${retiredNotes.length} 条，可一键捞回）`">
+                <div v-for="note in retiredNotes" :key="note.slug" class="memory-item retired-item">
+                  <div class="memory-head">
+                    <el-tag size="small" type="info" effect="plain">{{ noteTypeLabel(note.type) }}</el-tag>
+                    <div class="memory-ops">
+                      <el-button link type="success" size="small" @click="restoreSingleNote(note)">一键恢复</el-button>
+                      <el-button link type="danger" size="small" @click="deleteSingleNote(note)">彻底删除</el-button>
+                    </div>
+                  </div>
+                  <div class="memory-title">{{ note.title }}</div>
+                  <div class="memory-value">{{ note.body }}</div>
+                </div>
+              </el-collapse-item>
+            </el-collapse>
           </div>
-          <div class="memory-value">{{ item.value }}</div>
-          <div class="memory-meta">
-            {{ formatTime(item.validFrom) }}
-            <span v-if="item.confidence"> · 置信度 {{ Math.round(item.confidence * 100) }}%</span>
-            <span v-if="item.expiresAt"> · 到期 {{ formatTime(item.expiresAt) }}</span>
-            <span v-if="item.key"> · {{ item.key }}</span>
-          </div>
-        </div>
-      </div>
+        </el-tab-pane>
+      </el-tabs>
     </el-drawer>
   </div>
 </template>
 
 <script setup>
-// AI 教练组件职责：左侧会话列表（切换/重命名/归档/删除），右侧流式对话，
-// 并可从抽屉查看、删除后端提炼的长期记忆。
-// 关键状态：messages（当前渲染的消息数组，assistant 消息的 content 随 SSE 增量追加）、
-// conversations/activeId（会话列表与当前会话）、loading（生成中）、
-// controller（当前流式请求的 AbortController，用于切换会话时中断）、
-// memories/memoryDrawer（记忆抽屉）、suggestions（欢迎页示例问题）。
-import { nextTick, onMounted, ref } from 'vue'
+import { computed, nextTick, onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { marked } from 'marked'
@@ -170,137 +409,182 @@ import { useAuthStore } from '../store'
 
 const auth = useAuthStore()
 const router = useRouter()
+
 const input = ref('')
 const loading = ref(false)
+const activeToolName = ref('')
 const loadingList = ref(false)
 const loadingMessages = ref(false)
 const messages = ref([])
 const conversations = ref([])
 const activeId = ref(null)
-const memoryDrawer = ref(false)
-const memories = ref([])
-const loadingMemories = ref(false)
-const forgetQuery = ref('')
-const forgetCandidates = ref([])
-const previewingForget = ref(false)
+const incognitoMode = ref(false)
+const confirmingTicketId = ref(null)
 const scrollRef = ref(null)
-// 当前流式请求的控制器；切换会话或新建对话时调用 abort 中断旧请求
+const pulse = ref(null)
+
+// 流式生成期间的实时计时（用于「思考中 12s」状态行）
+const liveElapsedMs = ref(0)
+let elapsedTimer = null
+
+function startElapsedTimer() {
+  stopElapsedTimer()
+  const startedAt = Date.now()
+  liveElapsedMs.value = 0
+  elapsedTimer = setInterval(() => {
+    liveElapsedMs.value = Date.now() - startedAt
+  }, 500)
+}
+
+function stopElapsedTimer() {
+  if (elapsedTimer) {
+    clearInterval(elapsedTimer)
+    elapsedTimer = null
+  }
+}
+
+// 三栏教练档案夹抽屉状态
+const workspaceDrawer = ref(false)
+const workspaceTab = ref('health')
+const loadingHealth = ref(false)
+const savingHealth = ref(false)
+const healthProposals = ref([])
+const healthForm = ref({
+  basicInfo: '',
+  equipmentText: '',
+  forbiddenText: '',
+  alternativesText: '',
+  conditions: []
+})
+const loadingPlan = ref(false)
+const planData = ref(null)
+const planProgress = ref(null)
+const loadingNotes = ref(false)
+const activeNotes = ref([])
+const retiredNotes = ref([])
+
 let controller = null
-const suggestions = [
-  '我今天的积分和排名是多少？',
-  '我这周跑了多少次、总距离多少？',
-  '积分规则是什么？',
-  '给我一个下周训练建议'
+
+const fallbackCapsules = [
+  { tag: '🏃 一句话打卡', label: '刚慢跑了 30 分钟，帮我打卡并签到', prompt: '我刚慢跑了 30 分钟，帮我完成打卡和今日签到' },
+  { tag: '📅 定制课表', label: '帮我制定一份本周训练课表并保存', prompt: '结合我的运动记录和条件，帮我制定一份本周训练课表并保存' },
+  { tag: '🏆 冲榜精算', label: '算算我距离赛季前十还差多少分', prompt: '看看我现在的积分、签到和赛季排名，算算进前十还要怎么练' },
+  { tag: '🛍️ 装备省钱', label: '推荐运动装备并算算秒杀和最优券', prompt: '结合我的运动习惯看看商城有什么推荐装备，帮我算下最划算的优惠券或秒杀价' }
 ]
 
-// 把 Markdown 渲染为 HTML 并用 DOMPurify 过滤，避免富文本注入（配合 v-html 使用）
+const welcomeCapsules = computed(() => (pulse.value?.capsules?.length ? pulse.value.capsules : fallbackCapsules))
+
 function renderMarkdown(text) {
   return DOMPurify.sanitize(marked.parse(text || ''))
 }
 
-// 工具调用详情格式化：只保留入参与结果，按 2 空格缩进展示
 function pretty(step) {
   return JSON.stringify({ arguments: step.arguments, result: step.result }, null, 2)
 }
 
-// 记忆类型中文映射（preference 偏好 / constraint 限制 / goal 目标 / profile 画像）
-function memoryTypeLabel(type) {
-  return {
-    preference: '偏好',
-    constraint: '限制',
-    goal: '目标',
-    profile: '画像'
-  }[type] || type || '记忆'
+function noteTypeLabel(type) {
+  return { profile: '条件画像', feedback: '排课纠正', goal: '阶段目标', episode: '近期体感' }[type] || type
 }
 
-// 加载长期记忆列表（最多 100 条），失败时提示错误
-async function loadMemories() {
-  loadingMemories.value = true
+function cardStatusLabel(status) {
+  return {
+    pending: '待确认',
+    executing: '执行中',
+    succeeded: '已完成',
+    cancelled: '已取消',
+    expired: '已过期',
+    failed: '失败'
+  }[status] || status
+}
+
+// 毫秒 -> 「5m47s」/「47s」，与 WorkBuddy 状态行同款写法
+function formatDuration(ms) {
+  const value = Number(ms)
+  if (!Number.isFinite(value) || value <= 0) return ''
+  const total = Math.round(value / 1000)
+  if (total < 60) return `${total}s`
+  const minutes = Math.floor(total / 60)
+  const seconds = total % 60
+  return seconds ? `${minutes}m${seconds}s` : `${minutes}m`
+}
+
+function formatTokens(tokens) {
+  const value = Number(tokens) || 0
+  return value >= 1000 ? `${(value / 1000).toFixed(1)}k` : String(value)
+}
+
+function isStreaming(msg, index) {
+  return loading.value && msg.role === 'assistant' && index === messages.value.length - 1
+}
+
+// 状态行文案：生成中实时计时，完成后展示端到端耗时
+function statusLabel(msg, index) {
+  if (isStreaming(msg, index)) {
+    const tool = activeToolName.value ? ` · ${activeToolName.value}` : ''
+    return `思考中 ${formatDuration(liveElapsedMs.value) || '0s'}${tool}`
+  }
+  if (msg.status === 'error') return '生成失败'
+  if (msg.status === 'aborted') return '已中断'
+  const duration = formatDuration(msg.elapsedMs)
+  return duration ? `已完成 ${duration}` : '已完成'
+}
+
+function toggleTrace(msg) {
+  if (!msg.steps?.length) return
+  msg.traceOpen = !msg.traceOpen
+}
+
+async function copyMessage(msg) {
+  const text = msg.content || ''
+  if (!text) return
   try {
-    const response = await agentFetch('/agent/memories?limit=100')
-    if (!response.ok) throw new Error('加载记忆失败')
-    const body = await response.json()
-    memories.value = body.memories || []
-  } catch (e) {
-    ElMessage.error(e.message)
-  } finally {
-    loadingMemories.value = false
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text)
+    } else {
+      const area = document.createElement('textarea')
+      area.value = text
+      area.style.position = 'fixed'
+      area.style.opacity = '0'
+      document.body.appendChild(area)
+      area.select()
+      document.execCommand('copy')
+      document.body.removeChild(area)
+    }
+    ElMessage.success('已复制到剪贴板')
+  } catch {
+    ElMessage.error('复制失败，请手动选中复制')
   }
 }
 
-// 打开记忆抽屉并加载数据；同时清空上一次的 forget 搜索结果
-async function openMemories() {
-  memoryDrawer.value = true
-  forgetQuery.value = ''
-  forgetCandidates.value = []
-  await loadMemories()
-}
-
-// 自然语言预览待忘记忆：后端只返回候选，不直接删除
-async function previewForget() {
-  const query = forgetQuery.value.trim()
-  if (!query) return
-  previewingForget.value = true
+// 点赞 / 踩：再次点击同一按钮即取消，状态落库到会话反馈文件
+async function sendFeedback(msg, rating) {
+  if (!activeId.value || !msg.id) {
+    ElMessage.warning('这条回复暂不支持反馈')
+    return
+  }
+  const previous = msg.feedback || null
+  const next = previous === rating ? null : rating
+  msg.feedback = next
   try {
-    const response = await agentFetch('/agent/memories/forget-preview', {
+    const res = await agentFetch(`/agent/conversations/${activeId.value}/messages/${msg.id}/feedback`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ query })
+      body: JSON.stringify({ rating: next })
     })
-    if (!response.ok) throw new Error('查找待忘记忆失败')
-    const body = await response.json()
-    forgetCandidates.value = body.candidates || []
-    if (!forgetCandidates.value.length) ElMessage.info('没有找到匹配的记忆')
+    if (!res.ok) throw new Error('反馈提交失败')
   } catch (e) {
+    msg.feedback = previous
     ElMessage.error(e.message)
-  } finally {
-    previewingForget.value = false
   }
 }
 
-// 确认删除候选记忆：仍走 DELETE /agent/memories/{id}，删除后同时刷新列表和候选
-async function removeCandidate(item) {
-  try {
-    await ElMessageBox.confirm('删除后这条信息不会再被 AI 使用，确定吗？', '删除记忆', {
-      type: 'warning'
-    })
-    const response = await agentFetch(`/agent/memories/${item.id}`, { method: 'DELETE' })
-    if (!response.ok) throw new Error('删除记忆失败')
-    memories.value = memories.value.filter((memory) => memory.id !== item.id)
-    forgetCandidates.value = forgetCandidates.value.filter((memory) => memory.id !== item.id)
-  } catch (e) {
-    if (e !== 'cancel' && e?.message) ElMessage.error(e.message)
-  }
-}
-
-// 删除单条记忆：二次确认后调用 DELETE 接口；用户点取消（'cancel'）时静默忽略
-async function removeMemory(item) {
-  try {
-    await ElMessageBox.confirm('删除后这条信息不会再被 AI 使用，确定吗？', '删除记忆', {
-      type: 'warning'
-    })
-    const response = await agentFetch(`/agent/memories/${item.id}`, { method: 'DELETE' })
-    if (!response.ok) throw new Error('删除记忆失败')
-    memories.value = memories.value.filter((memory) => memory.id !== item.id)
-  } catch (e) {
-    if (e !== 'cancel' && e?.message) ElMessage.error(e.message)
-  }
-}
-
-// 时间格式化：把后端时间转成本地「月-日 时:分」，空值或非法时间返回空串
 function formatTime(value) {
   if (!value) return ''
   const date = new Date(value)
   if (Number.isNaN(date.getTime())) return ''
-  return date.toLocaleString('zh-CN', {
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit'
-  })
+  return date.toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })
 }
 
-// 滚动消息区到底部：等 DOM 更新（nextTick）后再设置 scrollTop，保证新内容可见
 async function scrollBottom() {
   await nextTick()
   if (scrollRef.value) {
@@ -308,21 +592,13 @@ async function scrollBottom() {
   }
 }
 
-// 组装请求头：合入调用方自定义头，并统一附加 Bearer Token
-function authHeaders(extra = {}) {
-  return {
-    ...extra,
-    Authorization: `Bearer ${auth.token}`
-  }
-}
-
-// Agent 接口统一封装：自动带 token；遇到 401 说明登录失效，
-// 清空登录态并跳转登录页，同时抛出异常交由调用方提示。
-// 返回原始 Response（调用方自行判断状态码或读取流式 body）。
 async function agentFetch(path, options = {}) {
   const response = await fetch(path, {
     ...options,
-    headers: authHeaders(options.headers || {})
+    headers: {
+      ...(options.headers || {}),
+      Authorization: `Bearer ${auth.token}`
+    }
   })
   if (response.status === 401) {
     auth.logout()
@@ -332,7 +608,17 @@ async function agentFetch(path, options = {}) {
   return response
 }
 
-// 加载最近 50 条会话，用于左侧列表
+async function loadPulse() {
+  try {
+    const res = await agentFetch('/agent/pulse')
+    if (res.ok) {
+      pulse.value = await res.json()
+    }
+  } catch {
+    // 脉搏失败静默降级到默认胶囊
+  }
+}
+
 async function loadConversations() {
   loadingList.value = true
   try {
@@ -347,25 +633,39 @@ async function loadConversations() {
   }
 }
 
-// 中断正在进行的流式请求（如果有），并复位 loading
 function abortStream() {
   if (controller) {
     controller.abort()
     controller = null
   }
+  stopElapsedTimer()
   loading.value = false
+  activeToolName.value = ''
 }
 
-// 新建对话：中断旧请求，清空当前会话 id 与消息；首次发送时后端才会真正建会话
-function newChat() {
+function newChat(incognito = false) {
   abortStream()
   activeId.value = null
   messages.value = []
+  incognitoMode.value = !!incognito
 }
 
-// 切换会话：中断旧请求，加载该会话最近 100 条历史消息，
-// 并把后端字段映射为渲染所需结构（steps 用于展示工具调用折叠面板）。
-// 同一会话重复点击直接返回，避免重复请求。
+async function onToggleIncognito(val) {
+  if (!activeId.value) return
+  try {
+    const res = await agentFetch(`/agent/conversations/${activeId.value}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ incognito: !!val })
+    })
+    if (!res.ok) throw new Error('切换无痕状态失败')
+    await loadConversations()
+  } catch (e) {
+    incognitoMode.value = !val
+    ElMessage.error(e.message)
+  }
+}
+
 async function openConversation(id) {
   if (id === activeId.value) return
   abortStream()
@@ -374,16 +674,33 @@ async function openConversation(id) {
   loadingMessages.value = true
   try {
     const response = await agentFetch(`/agent/conversations/${id}/messages?limit=100`)
-    if (response.status === 404) throw new Error('会话不存在')
     if (!response.ok) throw new Error('加载历史消息失败')
     const body = await response.json()
-    messages.value = (body.messages || []).map((item) => ({
-      id: item.id,
-      role: item.role,
-      content: item.content,
-      status: item.status,
-      steps: item.steps || []
-    }))
+    incognitoMode.value = !!body.conversation?.incognito
+    const rows = body.messages || []
+    messages.value = rows.map((item, idx) => {
+      // 老消息没有 elapsedMs 时，用「上一条用户消息 → 本条回复」的落盘时间差兜底
+      let elapsedMs = item.elapsedMs
+      if (elapsedMs == null && item.role === 'assistant') {
+        const prev = rows[idx - 1]
+        const gap = new Date(item.createdAt).getTime() - new Date(prev?.createdAt).getTime()
+        if (Number.isFinite(gap) && gap > 0) elapsedMs = gap
+      }
+      return {
+        id: item.id,
+        role: item.role,
+        content: item.content,
+        status: item.status,
+        steps: item.steps || [],
+        notices: item.notices || [],
+        actionCards: item.actionCards || [],
+        elapsedMs,
+        usage: item.usage || null,
+        feedback: item.feedback || null,
+        createdAt: item.createdAt,
+        traceOpen: false
+      }
+    })
     await scrollBottom()
   } catch (e) {
     ElMessage.error(e.message)
@@ -392,537 +709,465 @@ async function openConversation(id) {
   }
 }
 
-// 重命名会话：弹窗输入新标题（校验非空）后 PATCH 提交，成功后刷新左侧列表
 async function renameConversation(conv) {
   try {
     const { value } = await ElMessageBox.prompt('输入新的会话名称', '重命名', {
       inputValue: conv.title,
       inputValidator: (text) => !!text?.trim() || '名称不能为空'
     })
-    const response = await agentFetch(`/agent/conversations/${conv.id}`, {
+    const res = await agentFetch(`/agent/conversations/${conv.id}`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ title: value.trim() })
     })
-    if (!response.ok) throw new Error('重命名失败')
+    if (!res.ok) throw new Error('重命名失败')
     await loadConversations()
   } catch (e) {
     if (e !== 'cancel' && e?.message) ElMessage.error(e.message)
   }
 }
 
-// 归档会话：提交后由后台异步写入对象存储，前端只提示结果，不立即移除列表项
-async function archiveConversation(conv) {
+async function removeConversation(conv) {
   try {
-    const response = await agentFetch(`/agent/conversations/${conv.id}/archive`, { method: 'POST' })
-    if (!response.ok) throw new Error('提交归档失败')
-    ElMessage.success('已提交归档，后台会异步写入对象存储')
+    await ElMessageBox.confirm(`删除会话「${conv.title}」？（不会删除你的健康档案和长期手记）`, '删除会话', {
+      type: 'warning'
+    })
+    const res = await agentFetch(`/agent/conversations/${conv.id}`, { method: 'DELETE' })
+    if (!res.ok) throw new Error('删除失败')
+    if (activeId.value === conv.id) newChat(false)
+    await loadConversations()
+  } catch (e) {
+    if (e !== 'cancel' && e?.message) ElMessage.error(e.message)
+  }
+}
+
+function ask(promptText) {
+  input.value = promptText
+  send()
+}
+
+async function send() {
+  const text = input.value.trim()
+  if (!text || loading.value) return
+  input.value = ''
+  loading.value = true
+  activeToolName.value = ''
+
+  messages.value.push({ role: 'user', content: text, createdAt: new Date().toISOString() })
+  const assistantMsg = {
+    role: 'assistant',
+    content: '',
+    steps: [],
+    notices: [],
+    actionCards: [],
+    elapsedMs: null,
+    usage: null,
+    feedback: null,
+    createdAt: new Date().toISOString(),
+    traceOpen: false
+  }
+  messages.value.push(assistantMsg)
+  const reactiveAssistant = messages.value[messages.value.length - 1]
+  startElapsedTimer()
+  await scrollBottom()
+
+  controller = new AbortController()
+  try {
+    const response = await agentFetch('/agent/chat/stream', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      signal: controller.signal,
+      body: JSON.stringify({
+        message: text,
+        conversation_id: activeId.value,
+        incognito: incognitoMode.value,
+        client_message_id: crypto.randomUUID ? crypto.randomUUID() : String(Date.now())
+      })
+    })
+    if (!response.ok || !response.body) {
+      let detail = `请求失败（HTTP ${response.status}）`
+      try {
+        const errBody = await response.json()
+        detail = errBody.detail || detail
+      } catch {
+        // ignore
+      }
+      throw new Error(detail)
+    }
+
+    const reader = response.body.getReader()
+    const decoder = new TextDecoder('utf-8')
+    let buffer = ''
+
+    while (true) {
+      const { value, done } = await reader.read()
+      if (done) break
+      buffer += decoder.decode(value, { stream: true })
+      const blocks = buffer.split('\n\n')
+      buffer = blocks.pop() || ''
+
+      for (const block of blocks) {
+        let eventName = 'message'
+        const dataLines = []
+        for (const line of block.split('\n')) {
+          if (line.startsWith('event:')) eventName = line.slice(6).trim()
+          else if (line.startsWith('data:')) dataLines.push(line.slice(5).trim())
+        }
+        if (!dataLines.length) continue
+        let data
+        try {
+          data = JSON.parse(dataLines.join('\n'))
+        } catch {
+          continue
+        }
+
+        if (eventName === 'start') {
+          if (data.conversation_id) activeId.value = data.conversation_id
+        } else if (eventName === 'delta') {
+          activeToolName.value = ''
+          reactiveAssistant.content += data.content || ''
+          await scrollBottom()
+        } else if (eventName === 'tool') {
+          activeToolName.value = data.tool || ''
+          await scrollBottom()
+        } else if (eventName === 'notice') {
+          reactiveAssistant.notices.push({ ...data, undone: false })
+          await scrollBottom()
+        } else if (eventName === 'action_card') {
+          reactiveAssistant.actionCards.push(data)
+          await scrollBottom()
+        } else if (eventName === 'done') {
+          if (!reactiveAssistant.content && data.answer) {
+            reactiveAssistant.content = data.answer
+          }
+          reactiveAssistant.steps = data.steps || []
+          reactiveAssistant.elapsedMs = data.elapsed_ms ?? Date.now() - new Date(reactiveAssistant.createdAt).getTime()
+          reactiveAssistant.usage = data.usage || null
+          reactiveAssistant.id = data.assistant_message_id || reactiveAssistant.id
+          reactiveAssistant.createdAt = new Date().toISOString()
+          if (data.conversation_id) activeId.value = data.conversation_id
+          await scrollBottom()
+        } else if (eventName === 'error') {
+          throw new Error(data.message || '教练回答出错')
+        }
+      }
+    }
+    await Promise.all([loadConversations(), loadPulse()])
+  } catch (e) {
+    if (e.name !== 'AbortError') {
+      reactiveAssistant.content = reactiveAssistant.content || `调用失败：${e.message}`
+      reactiveAssistant.status = 'error'
+      ElMessage.error(e.message)
+    } else {
+      reactiveAssistant.status = 'aborted'
+    }
+  } finally {
+    stopElapsedTimer()
+    loading.value = false
+    activeToolName.value = ''
+    controller = null
+  }
+}
+
+async function handleActionCard(card, confirm) {
+  confirmingTicketId.value = card.ticketId
+  try {
+    const res = await agentFetch(`/agent/actions/${card.ticketId}/confirm`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ confirm })
+    })
+    const body = await res.json()
+    if (!res.ok) throw new Error(body.detail || '执行失败')
+    Object.assign(card, body.card)
+    ElMessage.success(confirm ? (body.card?.result?.message || '已确认执行') : '已取消操作')
+    await loadPulse()
+  } catch (e) {
+    ElMessage.error(e.message)
+  } finally {
+    confirmingTicketId.value = null
+  }
+}
+
+async function undoSavedNote(notice) {
+  if (!notice.slug) return
+  try {
+    const res = await agentFetch(`/agent/workspace/notes/${notice.slug}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'retire' })
+    })
+    if (!res.ok) throw new Error('撤销失败')
+    notice.undone = true
+    ElMessage.success('已撤销并移入淡出区')
   } catch (e) {
     ElMessage.error(e.message)
   }
 }
 
-// 删除会话：确认后 DELETE；若删除的是当前会话则回到新建状态，最后刷新列表
-async function removeConversation(conv) {
+// ---------------------------------------------------------------------------
+// 教练档案夹抽屉加载与编辑
+// ---------------------------------------------------------------------------
+
+function splitList(text) {
+  return (text || '')
+    .split(/[,，、\n]/)
+    .map((s) => s.trim())
+    .filter(Boolean)
+}
+
+async function openWorkspace(tab = 'health') {
+  workspaceTab.value = tab
+  workspaceDrawer.value = true
+  await onWorkspaceTabChange(tab)
+}
+
+async function onWorkspaceTabChange(tab) {
+  if (tab === 'health') await loadHealth()
+  else if (tab === 'plan') await loadPlan()
+  else if (tab === 'notes') await loadNotes()
+}
+
+async function loadHealth() {
+  loadingHealth.value = true
   try {
-    await ElMessageBox.confirm(`确定删除会话「${conv.title}」吗？`, '删除会话', {
-      type: 'warning'
+    const res = await agentFetch('/agent/workspace/health')
+    if (!res.ok) throw new Error('加载健康档案失败')
+    const body = await res.json()
+    const h = body.health || {}
+    healthProposals.value = body.proposals || []
+    healthForm.value = {
+      basicInfo: h.basicInfo || '',
+      equipmentText: (h.equipment || []).join(', '),
+      forbiddenText: (h.forbiddenActions || []).join(', '),
+      alternativesText: (h.safeAlternatives || []).join(', '),
+      conditions: (h.conditions || []).map((c) => ({ ...c }))
+    }
+  } catch (e) {
+    ElMessage.error(e.message)
+  } finally {
+    loadingHealth.value = false
+  }
+}
+
+function addHealthCondition() {
+  healthForm.value.conditions.push({ part: '', description: '', forbiddenActions: [], safeAlternatives: [] })
+}
+
+async function saveHealthProfile() {
+  savingHealth.value = true
+  try {
+    const res = await agentFetch('/agent/workspace/health', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        basicInfo: healthForm.value.basicInfo,
+        equipment: splitList(healthForm.value.equipmentText),
+        forbiddenActions: splitList(healthForm.value.forbiddenText),
+        safeAlternatives: splitList(healthForm.value.alternativesText),
+        conditions: healthForm.value.conditions
+      })
     })
-    const response = await agentFetch(`/agent/conversations/${conv.id}`, { method: 'DELETE' })
-    if (!response.ok) throw new Error('删除失败')
-    if (activeId.value === conv.id) newChat()
-    await loadConversations()
+    if (!res.ok) throw new Error('保存健康档案失败')
+    ElMessage.success('健康档案（HEALTH.md）已保存')
+    await Promise.all([loadHealth(), loadPulse()])
+  } catch (e) {
+    ElMessage.error(e.message)
+  } finally {
+    savingHealth.value = false
+  }
+}
+
+async function decideProposal(proposalId, accept) {
+  try {
+    const res = await agentFetch(`/agent/workspace/health/proposals/${proposalId}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ accept })
+    })
+    if (!res.ok) throw new Error('处理提案失败')
+    ElMessage.success(accept ? '已写入健康档案' : '已忽略该提案')
+    await Promise.all([loadHealth(), loadPulse()])
+  } catch (e) {
+    ElMessage.error(e.message)
+  }
+}
+
+async function loadPlan() {
+  loadingPlan.value = true
+  try {
+    const res = await agentFetch('/agent/workspace/plan')
+    if (!res.ok) throw new Error('加载课表失败')
+    const body = await res.json()
+    planData.value = body.plan || null
+    planProgress.value = body.progress || null
+  } catch (e) {
+    ElMessage.error(e.message)
+  } finally {
+    loadingPlan.value = false
+  }
+}
+
+async function loadNotes() {
+  loadingNotes.value = true
+  try {
+    const res = await agentFetch('/agent/workspace/notes?include_retired=true')
+    if (!res.ok) throw new Error('加载手记失败')
+    const body = await res.json()
+    activeNotes.value = body.active || []
+    retiredNotes.value = body.retired || []
+  } catch (e) {
+    ElMessage.error(e.message)
+  } finally {
+    loadingNotes.value = false
+  }
+}
+
+async function toggleNotePin(note) {
+  try {
+    const res = await agentFetch(`/agent/workspace/notes/${note.slug}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ pinned: !note.pinned })
+    })
+    if (!res.ok) throw new Error('更新置顶失败')
+    await loadNotes()
+  } catch (e) {
+    ElMessage.error(e.message)
+  }
+}
+
+async function retireSingleNote(note) {
+  try {
+    const res = await agentFetch(`/agent/workspace/notes/${note.slug}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'retire' })
+    })
+    if (!res.ok) throw new Error('淡出失败')
+    await loadNotes()
+  } catch (e) {
+    ElMessage.error(e.message)
+  }
+}
+
+async function restoreSingleNote(note) {
+  try {
+    const res = await agentFetch(`/agent/workspace/notes/${note.slug}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'restore' })
+    })
+    if (!res.ok) throw new Error('恢复失败')
+    ElMessage.success(`已恢复「${note.title}」到活跃目录`)
+    await loadNotes()
+  } catch (e) {
+    ElMessage.error(e.message)
+  }
+}
+
+async function deleteSingleNote(note) {
+  try {
+    await ElMessageBox.confirm(`彻底删除手记「${note.title}」？`, '删除手记', { type: 'warning' })
+    const res = await agentFetch(`/agent/workspace/notes/${note.slug}`, { method: 'DELETE' })
+    if (!res.ok) throw new Error('删除失败')
+    await loadNotes()
   } catch (e) {
     if (e !== 'cancel' && e?.message) ElMessage.error(e.message)
   }
 }
 
-// 解析一个 SSE 事件块并更新到消息对象 msg 上。
-// SSE 规则：每个事件块由若干行组成，"event:" 指定事件名（缺省 message），
-// 所有 "data:" 行按顺序以换行拼接后再按 JSON 解析；兼容 CRLF 行尾。
-// 事件含义：
-//   start  会话开始，返回 conversation_id（新会话时回填 activeId）
-//   delta  增量文本，追加到 msg.content 实现逐字渲染
-//   tool   工具调用，记录工具名与入参，渲染成折叠面板
-//   done   结束，用最终 answer 覆盖内容并回填 steps，刷新会话列表与记忆
-//   error  服务端错误，抛出异常由 send 的 catch 统一提示
-function handleEvent(raw, msg) {
-  let eventName = 'message'
-  const dataLines = []
-  for (const line of raw.split('\n')) {
-    // 去掉行尾 \r，兼容 Windows 换行
-    const text = line.replace(/\r$/, '')
-    if (text.startsWith('event:')) {
-      eventName = text.slice(6).trim()
-    } else if (text.startsWith('data:')) {
-      dataLines.push(text.slice(5).trimStart())
-    }
-  }
-  if (!dataLines.length) return
-  let data
-  try {
-    data = JSON.parse(dataLines.join('\n'))
-  } catch {
-    // 非 JSON 数据（如注释行或心跳）直接忽略
-    return
-  }
-  if (eventName === 'start') {
-    if (data.conversation_id) activeId.value = data.conversation_id
-  } else if (eventName === 'delta') {
-    msg.content += data.content || ''
-  } else if (eventName === 'tool') {
-    msg.steps.push({ tool: data.tool, arguments: data.arguments })
-  } else if (eventName === 'done') {
-    msg.content = data.answer || msg.content
-    msg.steps = data.steps || msg.steps
-    msg.finished = true
-    if (data.conversation_id) activeId.value = data.conversation_id
-    void loadConversations()
-    if (memoryDrawer.value) void loadMemories()
-  } else if (eventName === 'error') {
-    throw new Error(data.message || 'Agent 调用失败')
-  }
-}
-
-// 点击示例问题：填入输入框并直接发送
-async function ask(text) {
-  input.value = text
-  await send()
-}
-
-// 发送消息并读取 SSE 流：
-// 1. 先本地插入用户消息与一条空的 assistant 消息（占位气泡，边收边填）；
-// 2. POST /agent/chat/stream，带上会话 id 与客户端消息幂等号 client_message_id；
-// 3. 用 ReadableStream 逐块读取并用 TextDecoder 解码，按空行（\r?\n\r?\n）切分出事件块交给 handleEvent；
-// 4. 结束时处理残留 buffer；被中断（AbortError）或异常时给占位消息兜底文案。
-async function send() {
-  const text = input.value.trim()
-  if (!text || loading.value) return
-  messages.value.push({ role: 'user', content: text })
-  messages.value.push({ role: 'assistant', content: '', steps: [] })
-  const reply = messages.value[messages.value.length - 1]
-  input.value = ''
-  loading.value = true
-  await scrollBottom()
-  controller = new AbortController()
-  // 保存本次请求的控制器引用，finally 中据此判断是否已被新请求替换
-  const current = controller
-  // 客户端消息幂等号：优先用 crypto.randomUUID，旧浏览器降级为时间戳 + 随机串
-  const clientMessageId =
-    crypto?.randomUUID?.() || `${Date.now()}-${Math.random().toString(16).slice(2)}`
-
-  try {
-    const response = await agentFetch('/agent/chat/stream', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      signal: current.signal,
-      body: JSON.stringify({
-        message: text,
-        conversation_id: activeId.value || undefined,
-        client_message_id: clientMessageId
-      })
-    })
-    if (!response.ok) {
-      // 非 2xx：尽量解析后端 detail/msg 作为错误文案，解析失败则用默认文案
-      let detail = 'Agent 调用失败'
-      try {
-        const body = await response.json()
-        detail = body.detail || body.msg || detail
-      } catch {
-        /* 非 JSON 错误响应 */
-      }
-      throw new Error(detail)
-    }
-    if (!response.body) {
-      throw new Error('当前浏览器不支持流式响应')
-    }
-
-    // 流式读取：value 是字节分片，可能把一行/一个事件切成多段，因此用 buffer 累积再按空行切分
-    const reader = response.body.getReader()
-    const decoder = new TextDecoder('utf-8')
-    let buffer = ''
-    while (true) {
-      const { value, done } = await reader.read()
-      if (done) break
-      buffer += decoder.decode(value, { stream: true })
-      let match
-      while ((match = /\r?\n\r?\n/.exec(buffer))) {
-        const raw = buffer.slice(0, match.index)
-        buffer = buffer.slice(match.index + match[0].length)
-        handleEvent(raw, reply)
-      }
-      await scrollBottom()
-    }
-    // 流结束后可能还有末尾未以空行结尾的残留事件
-    if (buffer.trim()) {
-      handleEvent(buffer, reply)
-    }
-    // 整个流程没有任何正文时给一个兜底提示
-    if (!reply.finished && !reply.content) {
-      reply.content = '暂时没有得到有效回答。'
-    }
-  } catch (e) {
-    if (e.name === 'AbortError') {
-      // 主动中断（切换会话/新建对话）：仅在没有内容时补提示，不弹错误
-      if (!reply.content) reply.content = '（已停止生成）'
-    } else {
-      ElMessage.error(e.message)
-      if (!reply.content) {
-        reply.content = `抱歉，暂时无法完成：${e.message}`
-      }
-    }
-  } finally {
-    // 仅当控制器仍是本次请求时才清空，避免误清后续请求的控制器
-    if (controller === current) {
-      controller = null
-    }
-    loading.value = false
-    await scrollBottom()
-  }
-}
-
-// 初始化：加载会话列表并自动打开最近一条会话（没有会话则停留在欢迎页）
-onMounted(async () => {
-  await loadConversations()
-  if (conversations.value.length) {
-    await openConversation(conversations.value[0].id)
-  }
+onMounted(() => {
+  loadPulse()
+  loadConversations()
 })
 </script>
 
 <style scoped>
-.toolbar-actions {
+.pulse-sub {
   display: flex;
-  align-items: center;
-  gap: 10px;
-}
-
-.memory-panel {
-  min-height: 120px;
-}
-
-.memory-hint {
-  color: #64748b;
-  font-size: 13px;
-  line-height: 1.6;
-  margin-bottom: 14px;
-}
-
-.memory-forget {
-  display: flex;
-  gap: 8px;
-  margin-bottom: 14px;
-}
-
-.memory-candidates {
-  margin-bottom: 14px;
-}
-
-.memory-empty {
-  padding: 32px 0;
-  text-align: center;
-  color: #94a3b8;
-  font-size: 13px;
-}
-
-.memory-item {
-  padding: 12px;
-  margin-bottom: 10px;
-  border: 1px solid #e2e8f0;
-  border-radius: 10px;
-  background: #f8fafc;
-}
-
-.memory-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  margin-bottom: 6px;
-}
-
-.memory-value {
-  color: #1e293b;
-  font-size: 13px;
-  line-height: 1.6;
-  word-break: break-word;
-}
-
-.memory-meta {
-  margin-top: 6px;
-  color: #94a3b8;
-  font-size: 12px;
-}
-
-.chat-layout {
-  display: flex;
-  gap: 16px;
-  align-items: stretch;
-}
-
-.conv-sidebar {
-  width: 240px;
-  flex: none;
-  display: flex;
-  flex-direction: column;
-  height: calc(100vh - 180px);
-  min-height: 480px;
-  padding: 12px;
-  background: #fff;
-  border: 1px solid #e2e8f0;
-  border-radius: 14px;
-  box-shadow: 0 8px 26px rgba(15, 23, 42, 0.05);
-}
-
-.conv-list {
-  flex: 1;
-  overflow-y: auto;
-  margin-top: 10px;
-}
-
-.conv-item {
-  padding: 9px 10px;
-  border: 1px solid transparent;
-  border-radius: 10px;
-  cursor: pointer;
-  margin-bottom: 4px;
-}
-
-.conv-item:hover {
-  background: #f8fafc;
-}
-
-.conv-item.active {
-  background: #ecfdf5;
-  border-color: #86efac;
-}
-
-.conv-title {
-  font-size: 13px;
-  font-weight: 600;
-  color: #1e293b;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.conv-meta {
-  margin-top: 4px;
-  color: #94a3b8;
-  font-size: 12px;
-}
-
-.conv-actions {
-  display: flex;
-  gap: 6px;
-  margin-top: 4px;
-  opacity: 0;
-  transition: opacity 0.15s;
-}
-
-.conv-item:hover .conv-actions {
-  opacity: 1;
-}
-
-.conv-empty {
-  padding: 24px 0;
-  color: #94a3b8;
-  font-size: 13px;
-  text-align: center;
-}
-
-.chat-card {
-  flex: 1;
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  height: calc(100vh - 180px);
-  min-height: 480px;
-}
-
-.messages {
-  flex: 1;
-  overflow-y: auto;
-  padding: 8px 6px 16px;
-}
-
-.welcome {
-  padding: 28px 10px;
-  color: #334155;
-}
-
-.welcome-title {
-  font-size: 22px;
-  font-weight: 800;
-  margin-bottom: 10px;
-}
-
-.welcome-sub {
-  color: #64748b;
-  margin-bottom: 12px;
-}
-
-.suggestions {
-  display: flex;
-  gap: 8px;
   flex-wrap: wrap;
-}
-
-.message-row {
-  display: flex;
-  margin-bottom: 14px;
-}
-
-.message-row.user {
-  justify-content: flex-end;
-}
-
-.bubble {
-  max-width: 78%;
-  border-radius: 14px;
-  padding: 12px 14px;
-  line-height: 1.7;
-  white-space: pre-wrap;
-}
-
-.message-row.user .bubble {
-  background: #22c55e;
-  color: #fff;
-  border-bottom-right-radius: 4px;
-}
-
-.message-row.assistant .bubble {
-  background: #f8fafc;
-  border: 1px solid #e2e8f0;
-  border-bottom-left-radius: 4px;
-}
-
-.think {
-  color: #64748b;
-}
-
-.bubble-content {
-  white-space: normal;
-}
-
-.bubble-content :deep(p) {
-  margin: 6px 0;
-}
-
-.bubble-content :deep(ul),
-.bubble-content :deep(ol) {
-  margin: 6px 0;
-  padding-left: 20px;
-}
-
-.bubble-content :deep(table) {
-  border-collapse: collapse;
-  margin: 10px 0;
+  gap: 8px;
+  color: var(--color-muted);
   font-size: 13px;
+  margin-top: 4px;
 }
 
-.bubble-content :deep(th),
-.bubble-content :deep(td) {
-  border: 1px solid #cbd5e1;
-  padding: 6px 10px;
-  text-align: left;
-}
-
-.bubble-content :deep(th) {
-  background: #eef2f7;
-}
-
-.bubble-content :deep(th:first-child),
-.bubble-content :deep(td:first-child) {
-  white-space: nowrap;
-}
-
-.steps {
-  margin-top: 8px;
-}
-
-.step {
-  margin-bottom: 8px;
-}
-
-.step-name {
-  font-weight: 700;
-  color: #16a34a;
-  margin-bottom: 4px;
-}
-
-.step pre {
-  margin: 0;
-  background: #0f172a;
-  color: #e2e8f0;
-  padding: 10px;
-  border-radius: 8px;
-  overflow-x: auto;
-  font-size: 12px;
-}
-
-.composer {
-  display: flex;
-  gap: 10px;
-  padding-top: 12px;
-  border-top: 1px solid #e2e8f0;
-}
-
-.composer .el-textarea {
-  flex: 1;
-}
-
-.hint {
-  margin-top: 8px;
-  color: var(--color-muted);
-  font-size: 11px;
-}
-
-/* 对话页沿用运动手记：会话索引为深色，回答区域保持纸张般的阅读感。 */
 .toolbar-actions {
-  color: var(--color-muted);
+  display: flex;
+  align-items: center;
+  gap: 12px;
 }
 
 .chat-layout {
+  display: flex;
   gap: 20px;
 }
 
 .conv-sidebar {
-  width: 250px;
+  width: 256px;
   height: calc(100svh - 245px);
   max-height: 900px;
   padding: 16px;
   background: var(--color-primary-deep);
-  border: 0;
   border-radius: var(--radius-md);
   box-shadow: var(--shadow-2);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.sidebar-top {
+  display: flex;
+  gap: 8px;
 }
 
 .conv-list {
-  scrollbar-width: thin;
+  flex: 1;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
 }
 
 .conv-item {
-  padding: 12px;
+  padding: 11px 12px;
   border-radius: var(--radius-sm);
+  cursor: pointer;
+  transition: background 0.15s;
 }
 
 .conv-item:hover {
-  background: rgba(247, 244, 233, 0.07);
+  background: rgba(247, 244, 233, 0.08);
 }
 
 .conv-item.active {
   background: var(--color-accent);
-  border-color: var(--color-accent);
 }
 
 .conv-title {
   color: var(--color-on-dark);
-  font-size: 12px;
+  font-size: 13px;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.incognito-badge {
+  display: inline-block;
+  font-size: 10px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.18);
+  margin-right: 4px;
 }
 
 .conv-meta,
 .conv-empty {
+  font-size: 11px;
   color: var(--color-on-dark-muted);
+  margin-top: 3px;
 }
 
 .conv-item.active .conv-title,
@@ -930,135 +1175,532 @@ onMounted(async () => {
   color: var(--color-primary-deep);
 }
 
-.conv-item:focus-within .conv-actions,
-.conv-item:focus-visible .conv-actions {
+.conv-actions {
+  margin-top: 4px;
+  display: flex;
+  gap: 8px;
+  opacity: 0;
+  transition: opacity 0.15s;
+}
+
+.conv-item:hover .conv-actions,
+.conv-item.active .conv-actions {
   opacity: 1;
 }
 
 .conv-actions .el-button {
   color: inherit;
+  padding: 0;
 }
 
 .chat-card {
+  flex: 1;
   height: calc(100svh - 245px);
   max-height: 900px;
-  padding: 26px;
+  padding: 22px 26px;
   border-radius: var(--radius-md);
   box-shadow: var(--shadow-1);
+  display: flex;
+  flex-direction: column;
+}
+
+.incognito-banner {
+  background: #fef3c7;
+  color: #92400e;
+  border-radius: var(--radius-sm);
+  padding: 7px 12px;
+  font-size: 12px;
+  margin-bottom: 10px;
 }
 
 .messages {
-  padding: 8px 10px 20px;
+  flex: 1;
+  overflow-y: auto;
+  padding: 6px 8px 18px;
 }
 
 .welcome {
-  position: relative;
-  padding: 40px 16px;
-  overflow: hidden;
-}
-
-.welcome::after {
-  content: "AI";
-  position: absolute;
-  z-index: 0;
-  right: 10px;
-  top: -38px;
-  color: rgba(23, 60, 48, 0.045);
-  font-family: var(--font-display);
-  font-size: 180px;
-  font-weight: 800;
-  line-height: 1;
-  pointer-events: none;
-}
-
-.welcome > * {
-  position: relative;
-  z-index: 1;
+  padding: 30px 12px;
 }
 
 .welcome-title {
-  max-width: 440px;
   color: var(--color-primary-deep);
   font-family: var(--font-serif);
-  font-size: clamp(25px, 3vw, 36px);
+  font-size: clamp(24px, 3vw, 34px);
   font-weight: 600;
-  line-height: 1.4;
-  letter-spacing: -0.04em;
+  line-height: 1.35;
 }
 
 .welcome-sub {
-  margin-top: 14px;
+  margin-top: 10px;
   color: var(--color-muted);
-}
-
-.suggestions {
-  max-width: 600px;
-  gap: 10px;
-}
-
-.suggestions .el-button {
-  margin: 0;
-  background: transparent;
-  border-color: var(--color-border-strong);
-  color: var(--color-primary);
-  text-align: left;
-}
-
-.suggestions .el-button:hover {
-  background: var(--color-accent-soft);
-  border-color: var(--color-accent);
-}
-
-.message-row {
-  margin-bottom: 18px;
-}
-
-.bubble {
-  max-width: min(78%, 760px);
-  padding: 14px 17px;
-  border-radius: var(--radius-md);
   font-size: 13px;
 }
 
-.message-row.user .bubble {
-  background: var(--color-primary);
-  border-bottom-right-radius: 3px;
-  color: var(--color-on-dark);
+.suggestions {
+  margin-top: 18px;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(250px, 1fr));
+  gap: 10px;
 }
 
-.message-row.assistant .bubble {
+.pulse-capsule {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  padding: 12px 14px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--color-border-strong);
   background: var(--color-primary-soft);
-  border: 1px solid var(--color-border);
-  border-bottom-left-radius: 3px;
+  cursor: pointer;
+  text-align: left;
+  transition: all 0.15s;
 }
 
-.think {
+.pulse-capsule:hover {
+  border-color: var(--color-accent);
+  background: var(--color-accent-soft);
+}
+
+.capsule-tag {
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--color-primary);
+}
+
+.capsule-label {
+  font-size: 13px;
+  color: var(--color-text);
+  line-height: 1.45;
+}
+
+.message-row {
+  display: flex;
+  gap: 12px;
+  margin-bottom: 26px;
+}
+
+.message-row.user {
+  justify-content: flex-end;
+}
+
+/* AI 头像：与登录页品牌标同一套脉搏折线，深绿底 + 橙色线 */
+.ai-avatar {
+  flex-shrink: 0;
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  margin-top: 2px;
+  background: var(--color-primary);
+  border-radius: 50%;
+  color: var(--color-accent);
+}
+
+.ai-avatar svg {
+  width: 18px;
+  height: 18px;
+}
+
+.msg-body {
+  flex: 1;
+  min-width: 0;
+  max-width: min(86%, 780px);
+}
+
+.message-row.user .msg-body {
+  flex: 0 1 auto;
+  max-width: min(78%, 640px);
+}
+
+.ai-name {
+  color: var(--color-primary-deep);
+  font-size: 13.5px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  line-height: 1.4;
+}
+
+/* 「已完成 5m47s ›」状态行：可点开工具轨迹 */
+.ai-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin: 2px 0 8px;
+  padding: 2px 0;
+  background: none;
+  border: 0;
   color: var(--color-muted);
+  font-size: 12.5px;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+  transition: color var(--dur-fast) ease-out;
+}
+
+.ai-status:disabled {
+  cursor: default;
+}
+
+.ai-status:not(:disabled):hover {
+  color: var(--color-primary);
+}
+
+.ai-status.is-live {
+  color: var(--color-accent-dark);
+  cursor: default;
+}
+
+.ai-status-chev {
+  width: 12px;
+  height: 12px;
+  transition: transform var(--dur-fast) ease-out;
+}
+
+.ai-status.is-open .ai-status-chev {
+  transform: rotate(90deg);
+}
+
+.bubble {
+  color: var(--color-text);
+  font-size: 14px;
+  line-height: 1.75;
+}
+
+/* AI 回复不再套气泡底色，直接落在纸面上；用户消息保留深绿气泡 */
+.message-row.user .bubble {
+  padding: 11px 16px;
+  background: var(--color-primary);
+  color: var(--color-on-dark);
+  border-radius: var(--radius-md);
+  border-bottom-right-radius: 3px;
+}
+
+.bubble-content :deep(p) {
+  margin: 8px 0;
+}
+
+.bubble-content :deep(p:first-child) {
+  margin-top: 0;
+}
+
+.bubble-content :deep(p:last-child) {
+  margin-bottom: 0;
+}
+
+.bubble-content :deep(code) {
+  padding: 1px 5px;
+  background: rgba(23, 60, 48, 0.07);
+  border-radius: 4px;
+  font-family: var(--font-display);
+  font-size: 12.5px;
+}
+
+.bubble-content :deep(table) {
+  border-collapse: collapse;
+  margin: 10px 0;
+  font-size: 12.5px;
 }
 
 .bubble-content :deep(th),
 .bubble-content :deep(td) {
-  border-color: var(--color-border-strong);
+  border: 1px solid var(--color-border-strong);
+  padding: 5px 9px;
 }
 
-.bubble-content :deep(th) {
+.notice-list {
+  margin-top: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.notice-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  width: fit-content;
+  padding: 4px 10px;
+  background: var(--color-primary-soft);
+  border: 1px solid var(--color-border);
+  border-radius: 999px;
+  color: var(--color-primary);
+  font-size: 12px;
+}
+
+.notice-undone {
+  color: var(--color-muted);
+  font-size: 11px;
+}
+
+/* --------------------------------------------------------------------------
+   L2 确认卡：整体收进悦动暖色纸面，只用「左侧色条 + 状态胶囊」表达状态，
+   不再出现绿边 + 橙标签 + 冷灰详情区的三色撞车。
+   -------------------------------------------------------------------------- */
+.action-cards {
+  margin-top: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.action-card {
+  position: relative;
+  overflow: hidden;
+  padding: 14px 16px 14px 20px;
   background: var(--color-surface-strong);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-1);
 }
 
-.step-name {
+.action-card::before {
+  content: "";
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: 3px;
+  background: var(--color-accent);
+}
+
+.action-card.status-succeeded::before {
+  background: var(--color-primary);
+}
+
+.action-card.status-cancelled,
+.action-card.status-expired {
+  box-shadow: none;
+}
+
+.action-card.status-cancelled::before,
+.action-card.status-expired::before {
+  background: var(--color-border-strong);
+}
+
+.action-card.status-failed::before {
+  background: var(--color-danger);
+}
+
+.action-card-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 6px;
+}
+
+.action-card-title {
+  color: var(--color-primary-deep);
+  font-size: 14px;
+  font-weight: 700;
+}
+
+.card-status {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+  gap: 5px;
+  height: 22px;
+  padding: 0 9px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+}
+
+.card-status::before {
+  content: "";
+  width: 5px;
+  height: 5px;
+  background: currentColor;
+  border-radius: 50%;
+}
+
+.card-status.is-pending,
+.card-status.is-executing {
+  background: var(--color-accent-soft);
   color: var(--color-accent-dark);
 }
 
-.step pre {
-  background: var(--color-primary-deep);
-  color: var(--color-on-dark);
+.card-status.is-succeeded {
+  background: var(--color-primary-soft);
+  color: var(--color-primary);
+}
+
+.card-status.is-cancelled,
+.card-status.is-expired {
+  background: #ecebe4;
+  color: var(--color-muted);
+}
+
+.card-status.is-failed {
+  background: #f7e8e4;
+  color: var(--color-danger);
+}
+
+.action-card-summary {
+  color: var(--color-text);
+  font-size: 13.5px;
+}
+
+.action-card-details {
+  margin: 10px 0;
+  padding: 6px 12px;
+  background: var(--color-bg);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-sm);
+  font-size: 12.5px;
+}
+
+.detail-row {
+  display: flex;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 5px 0;
+}
+
+.detail-row + .detail-row {
+  border-top: 1px dashed var(--color-border);
+}
+
+.detail-label {
+  color: var(--color-muted);
+}
+
+.detail-value {
+  color: var(--color-primary-deep);
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+
+.action-card-warn {
+  margin-bottom: 10px;
+  padding: 7px 10px;
+  background: var(--color-accent-soft);
+  border-radius: var(--radius-sm);
+  color: var(--color-accent-dark);
+  font-size: 12px;
+}
+
+.action-card-result {
+  color: var(--color-primary);
+  font-size: 12.5px;
+  font-weight: 700;
+}
+
+.action-card-error {
+  color: var(--color-danger);
+  font-size: 12.5px;
+}
+
+.action-card-btns {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.action-card-btns .el-button {
+  min-height: 34px;
+  padding: 6px 18px;
+}
+
+.action-card-foot {
+  margin-left: 4px;
+  color: var(--color-muted);
+  font-size: 11.5px;
+}
+
+/* 工具调用轨迹面板 */
+.trace {
+  margin-top: 10px;
+  padding: 10px 12px;
+  background: var(--color-surface-strong);
+  border: 1px solid var(--color-border);
   border-radius: var(--radius-sm);
 }
 
+.trace-head {
+  margin-bottom: 8px;
+  color: var(--color-muted);
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.step + .step {
+  margin-top: 10px;
+}
+
+.step-name {
+  margin-bottom: 4px;
+  color: var(--color-accent-dark);
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.step pre {
+  margin: 0;
+  padding: 8px;
+  overflow-x: auto;
+  background: var(--color-primary-deep);
+  border-radius: var(--radius-sm);
+  color: var(--color-on-dark);
+  font-size: 11.5px;
+}
+
+/* 回复操作栏：复制 / 点赞 / 踩 */
+.ai-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  margin-top: 6px;
+}
+
+.ai-action {
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  background: none;
+  border: 0;
+  border-radius: var(--radius-sm);
+  color: var(--color-muted);
+  cursor: pointer;
+  transition: background var(--dur-fast) ease-out, color var(--dur-fast) ease-out;
+}
+
+.ai-action svg {
+  width: 16px;
+  height: 16px;
+}
+
+.ai-action:hover {
+  background: rgba(23, 60, 48, 0.07);
+  color: var(--color-primary);
+}
+
+.ai-action.is-active {
+  background: var(--color-accent-soft);
+  color: var(--color-accent-dark);
+}
+
+.ai-actions-meta {
+  margin-left: 8px;
+  color: var(--color-muted);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+}
+
 .composer {
-  gap: 12px;
-  padding-top: 18px;
-  border-top-color: var(--color-border);
+  display: flex;
+  gap: 10px;
+  padding-top: 14px;
+  border-top: 1px solid var(--color-border);
+}
+
+.composer .el-textarea {
+  flex: 1;
 }
 
 .composer .el-button {
@@ -1066,41 +1708,160 @@ onMounted(async () => {
   min-height: 46px;
 }
 
-.memory-hint,
-.memory-empty,
-.memory-meta {
+.hint {
+  margin-top: 6px;
   color: var(--color-muted);
+  font-size: 11px;
 }
 
-.memory-item {
-  padding: 14px;
-  background: var(--color-primary-soft);
-  border-color: var(--color-border);
+.ws-section {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.ws-hint {
+  font-size: 12px;
+  color: var(--color-muted);
+  line-height: 1.5;
+}
+
+.ws-subtitle {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--color-primary-deep);
+}
+
+.ws-head-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+
+.proposal-box {
+  background: #fffbeb;
+  border: 1px solid #fde68a;
   border-radius: var(--radius-sm);
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.proposal-card {
+  background: #ffffff;
+  border-radius: 6px;
+  padding: 8px 10px;
+  font-size: 12.5px;
+}
+
+.proposal-sub {
+  color: #b45309;
+  font-size: 12px;
+  margin-top: 4px;
+}
+
+.proposal-actions {
+  margin-top: 8px;
+  display: flex;
+  gap: 8px;
+}
+
+.cond-row {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+
+.plan-summary-card,
+.plan-item-card,
+.memory-item {
+  background: var(--color-primary-soft);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-sm);
+  padding: 12px;
+}
+
+.plan-title {
+  font-weight: 700;
+  font-size: 14px;
+  color: var(--color-primary-deep);
+}
+
+.plan-meta {
+  font-size: 12px;
+  color: var(--color-muted);
+  margin-top: 6px;
+}
+
+.plan-item-head,
+.memory-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+}
+
+.plan-item-note {
+  font-size: 12px;
+  color: var(--color-muted);
+  margin-top: 4px;
+}
+
+.memory-tags,
+.memory-ops {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.memory-title {
+  font-weight: 700;
+  font-size: 13.5px;
+  color: var(--color-primary-deep);
+  margin-top: 6px;
 }
 
 .memory-value {
+  font-size: 12.5px;
   color: var(--color-text);
+  margin-top: 4px;
+  line-height: 1.5;
 }
 
-@media (hover: none) {
-  .conv-actions {
-    opacity: 1;
-  }
+.memory-extra {
+  font-size: 12px;
+  color: #334155;
+  margin-top: 4px;
+}
+
+.memory-meta {
+  font-size: 11px;
+  color: var(--color-muted);
+  margin-top: 6px;
+}
+
+.retired-item {
+  opacity: 0.85;
+  margin-bottom: 8px;
+}
+
+.memory-empty {
+  text-align: center;
+  color: var(--color-muted);
+  padding: 28px 12px;
+  font-size: 13px;
 }
 
 @media (max-width: 900px) {
   .chat-layout {
     flex-direction: column;
   }
-
   .conv-sidebar {
     width: auto;
     height: auto;
     max-height: 220px;
-    min-height: 0;
   }
-
   .chat-card {
     height: calc(100vh - 260px);
   }

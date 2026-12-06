@@ -1,0 +1,254 @@
+"""业务桥接层：PLAN.md 当前周期训练课表读写与后端真实打卡自动对账。"""
+
+from datetime import datetime, timedelta
+from typing import Any
+
+from .models import PlanData, PlanItem
+from .sandbox import (
+    atomic_write_text,
+    parse_frontmatter,
+    render_frontmatter,
+    safe_join,
+    user_lock,
+    utcnow_iso,
+)
+
+DAY_ORDER = {
+    "Mon": 1, "周一": 1, "星期一": 1,
+    "Tue": 2, "周二": 2, "星期二": 2,
+    "Wed": 3, "周三": 3, "星期三": 3,
+    "Thu": 4, "周四": 4, "星期四": 4,
+    "Fri": 5, "周五": 5, "星期五": 5,
+    "Sat": 6, "周六": 6, "星期六": 6,
+    "Sun": 7, "周日": 7, "星期日": 7, "周天": 7,
+}
+
+DAY_LABELS = {1: "周一", 2: "周二", 3: "周三", 4: "周四", 5: "周五", 6: "周六", 7: "周日"}
+
+
+def _plan_path(user_id: int):
+    return safe_join(user_id, "PLAN.md")
+
+
+def current_week_monday(now: datetime | None = None) -> str:
+    dt = now or datetime.now()
+    monday = dt - timedelta(days=dt.weekday())
+    return monday.strftime("%Y-%m-%d")
+
+
+def read_plan(user_id: int) -> PlanData:
+    """读取并解析用户当前 PLAN.md；无课表时返回空对象。"""
+    path = _plan_path(user_id)
+    if not path.exists():
+        return PlanData()
+    raw = path.read_text(encoding="utf-8")
+    meta, body = parse_frontmatter(raw)
+    items: list[PlanItem] = []
+    for raw_item in meta.get("items") or []:
+        if not isinstance(raw_item, dict):
+            continue
+        sport = str(raw_item.get("sport") or "").strip()
+        if not sport:
+            continue
+        try:
+            target_min = max(1, int(raw_item.get("target_min") or raw_item.get("targetMin") or 30))
+        except (TypeError, ValueError):
+            target_min = 30
+        items.append(
+            PlanItem(
+                day=str(raw_item.get("day") or "").strip() or "灵活",
+                sport=sport,
+                target_min=target_min,
+                note=str(raw_item.get("note") or "").strip(),
+            )
+        )
+    return PlanData(
+        title=str(meta.get("title") or "").strip(),
+        week_of=str(meta.get("week_of") or "").strip(),
+        goal=str(meta.get("goal") or "").strip(),
+        items=items,
+        notes=body,
+        updated_at=str(meta.get("updated_at") or "").strip(),
+        raw_markdown=raw,
+    )
+
+
+async def save_plan(
+    user_id: int,
+    *,
+    title: str,
+    goal: str = "",
+    items: list[dict[str, Any]] | None = None,
+    notes: str = "",
+    week_of: str | None = None,
+) -> PlanData:
+    """原子保存 PLAN.md。"""
+    async with user_lock(user_id):
+        now_iso = utcnow_iso()
+        clean_items: list[PlanItem] = []
+        for raw_item in items or []:
+            if not isinstance(raw_item, dict):
+                continue
+            sport = str(raw_item.get("sport") or "").strip()
+            if not sport:
+                continue
+            try:
+                target_min = max(1, min(int(raw_item.get("target_min") or raw_item.get("targetMin") or 30), 360))
+            except (TypeError, ValueError):
+                target_min = 30
+            clean_items.append(
+                PlanItem(
+                    day=str(raw_item.get("day") or "").strip() or "灵活",
+                    sport=sport,
+                    target_min=target_min,
+                    note=str(raw_item.get("note") or "").strip(),
+                )
+            )
+        plan = PlanData(
+            title=(title or "我的周训练课表").strip(),
+            week_of=(week_of or current_week_monday()).strip(),
+            goal=(goal or "").strip(),
+            items=clean_items,
+            notes=(notes or "").strip(),
+            updated_at=now_iso,
+        )
+        meta: dict[str, Any] = {
+            "title": plan.title,
+            "week_of": plan.week_of,
+            "goal": plan.goal,
+            "updated_at": plan.updated_at,
+            "items": [
+                {
+                    "day": item.day,
+                    "sport": item.sport,
+                    "target_min": item.target_min,
+                    **({"note": item.note} if item.note else {}),
+                }
+                for item in plan.items
+            ],
+        }
+        body_lines = [f"# {plan.title}"]
+        if plan.goal:
+            body_lines.append(f"周期目标：{plan.goal}")
+        body_lines.append("")
+        for item in plan.items:
+            suffix = f"（{item.note}）" if item.note else ""
+            body_lines.append(f"- {item.day}：{item.sport} {item.target_min} 分钟{suffix}")
+        if plan.notes:
+            body_lines.append("")
+            body_lines.append(plan.notes)
+        rendered = render_frontmatter(meta, "\n".join(body_lines))
+        atomic_write_text(_plan_path(user_id), rendered)
+        plan.raw_markdown = rendered
+        return plan
+
+
+def _parse_submit_dt(raw: Any) -> datetime | None:
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d"):
+        try:
+            return datetime.strptime(text[:19], fmt)
+        except ValueError:
+            continue
+    return None
+
+
+def _sport_matches(plan_sport: str, record_sport: str) -> bool:
+    a = (plan_sport or "").strip().lower()
+    b = (record_sport or "").strip().lower()
+    if not a or not b:
+        return False
+    return a == b or a in b or b in a
+
+
+def reconcile_plan_with_records(
+    plan: PlanData,
+    records: list[dict[str, Any]],
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """用确定性代码将本周真实运动记录与 PLAN.md 逐项对账。"""
+    ref_now = now or datetime.now()
+    week_start = (ref_now - timedelta(days=ref_now.weekday())).replace(
+        hour=0, minute=0, second=0, microsecond=0
+    )
+    today_weekday = ref_now.weekday() + 1  # 1..7
+    today_label = DAY_LABELS[today_weekday]
+
+    week_records: list[dict[str, Any]] = []
+    for rec in records or []:
+        if not isinstance(rec, dict):
+            continue
+        dt = _parse_submit_dt(rec.get("submitTime") or rec.get("createTime"))
+        if dt is not None and dt < week_start:
+            continue
+        week_records.append(rec)
+
+    # 按运动名称汇总本周已练分钟数，同时按天核销匹配项
+    remaining_minutes: list[dict[str, Any]] = [
+        {
+            "sport": str(rec.get("sportName") or "").strip(),
+            "minutes": round(int(rec.get("duration") or 0) / 60, 1),
+            "weekday": (_parse_submit_dt(rec.get("submitTime") or rec.get("createTime")) or ref_now).weekday() + 1,
+        }
+        for rec in week_records
+    ]
+
+    item_results: list[dict[str, Any]] = []
+    total_target = 0
+    total_done_capped = 0
+    completed_count = 0
+    today_items: list[dict[str, Any]] = []
+
+    for item in plan.items:
+        total_target += item.target_min
+        done_min = 0.0
+        for rec in remaining_minutes:
+            if rec["minutes"] <= 0:
+                continue
+            if _sport_matches(item.sport, rec["sport"]):
+                take = min(rec["minutes"], max(0.0, item.target_min - done_min))
+                # 如果刚好只有这一项匹配，可把超出也计入展示
+                done_min += take
+                rec["minutes"] -= take
+                if done_min >= item.target_min:
+                    break
+        completed = done_min >= item.target_min * 0.9
+        if completed:
+            completed_count += 1
+        total_done_capped += min(item.target_min, int(round(done_min)))
+        day_num = DAY_ORDER.get(item.day)
+        is_today = day_num == today_weekday
+        entry = {
+            "day": item.day,
+            "sport": item.sport,
+            "targetMin": item.target_min,
+            "doneMin": round(done_min, 1),
+            "remainingMin": max(0, int(round(item.target_min - done_min))),
+            "completed": completed,
+            "isToday": is_today,
+            "note": item.note,
+        }
+        item_results.append(entry)
+        if is_today:
+            today_items.append(entry)
+
+    total_actual_week_min = round(
+        sum(int(rec.get("duration") or 0) for rec in week_records) / 60, 1
+    )
+    completion_rate = round((total_done_capped / total_target) * 100) if total_target > 0 else 0
+
+    return {
+        "hasPlan": bool(plan.items),
+        "title": plan.title,
+        "weekOf": plan.week_of or current_week_monday(ref_now),
+        "todayLabel": today_label,
+        "totalTargetMin": total_target,
+        "totalActualWeekMin": total_actual_week_min,
+        "completedItems": completed_count,
+        "totalItems": len(plan.items),
+        "completionRate": completion_rate,
+        "todayItems": today_items,
+        "items": item_results,
+    }

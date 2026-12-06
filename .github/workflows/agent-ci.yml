@@ -14,13 +14,13 @@ jobs:
       - uses: astral-sh/setup-uv@v3
       - name: Install dependencies
         working-directory: agent
-        run: uv sync --frozen
+        run: uv sync
       - name: Tests
         working-directory: agent
         run: uv run pytest -q
       - name: Compile
         working-directory: agent
-        run: uv run python -m compileall -q app services scripts tests
+        run: uv run python -m compileall -q app tests
       - name: Compose config
         run: |
           cp .env.compose.example .env.compose

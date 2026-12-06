@@ -1,95 +1,118 @@
-"""测试共享夹具：统一 Memory Service 的鉴权头、事件循环/连接池生命周期与测试用户清理。
+"""测试公共夹具：隔离每条用例的临时 coach_data 目录与假网关/假流式模型。"""
 
-用 with 持有 TestClient，保证同一测试内所有请求复用同一个事件循环；退出前在同一循环里
-dispose 连接池，否则 asyncpg 连接会绑定到已关闭的循环，污染下一个测试。把这段隔离放在
-共享夹具里，用例文件不再各自管理 TestClient，避免测试执行顺序影响结果。
-
-另提供哨兵用户（999999/999998）的自动化清理：任务、摘要、审计、历史、消息、会话、记忆
-全部硬删，断言失败也不会残留脏数据；outbox 与消费幂等表没有 user_id，整体清空。清理只
-对使用 memory_client 的用例生效，不影响纯逻辑测试。
-"""
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
 
 import pytest
-from fastapi.testclient import TestClient
-from sqlalchemy import delete
 
+from app.auth import UserIdentity
 from app.config import settings
-from app.db import SessionLocal, engine
-from app.memory.models import (
-    AgentArchive,
-    AgentJob,
-    ConsumerEvent,
-    Conversation,
-    ConversationSummary,
-    Memory,
-    MemoryDecision,
-    MemoryHistory,
-    Message,
-    OutboxEvent,
-)
-from services.memory.main import app as memory_app
-
-# 只清理这两个哨兵用户，避免误删本地真实数据
-CLEANUP_USER_IDS = (999999, 999998)
-
-
-@pytest.fixture
-def test_user_id() -> int:
-    return 999999
-
-
-@pytest.fixture
-def memory_client(monkeypatch):
-    """带内部 token 的 Memory Service 测试客户端，退出时释放共享连接池。
-
-    同时关闭进程内记忆 worker 与知识库启动预热：否则 TestClient 进入 lifespan 后会真的
-    调用 LLM 跑抽取任务、或后台跑 ONNX 向量化，既慢又污染测试结论。
-    """
-    monkeypatch.setattr(settings, "internal_token", "secret")
-    monkeypatch.setattr(settings, "memory_worker_enabled", False)
-    monkeypatch.setattr(settings, "knowledge_ingest_on_startup", False)
-    with TestClient(memory_app, headers={"X-Internal-Token": "secret"}) as client:
-        yield client
-        client.portal.call(engine.dispose)
-
-
-async def _cleanup_test_users_async() -> None:
-    """按外键安全顺序硬删哨兵用户的全部测试数据。
-
-    顺序：任务 -> 归档 -> 摘要 -> 抽取审计 -> 记忆历史 -> 消息 -> 会话 -> 记忆。记忆历史与
-    审计依赖记忆/消息 id，故放在记忆本体之前；归档与会话之间没有外键，先删归档再删会话，
-    避免归档清单指向已删会话；会话被消息引用，故放在消息之后。
-    """
-    async with SessionLocal() as session:
-        # outbox 与消费幂等表没有 user_id，无法按用户过滤，测试库中整体清空
-        await session.execute(delete(ConsumerEvent))
-        await session.execute(delete(OutboxEvent))
-        for model in (
-                AgentJob,
-                AgentArchive,
-                ConversationSummary,
-                MemoryDecision,
-                MemoryHistory,
-                Message,
-                Conversation,
-                Memory,
-        ):
-            await session.execute(
-                delete(model).where(model.user_id.in_(CLEANUP_USER_IDS)),
-            )
-        await session.commit()
 
 
 @pytest.fixture(autouse=True)
-def cleanup_memory_test_users(request):
-    """使用 memory_client 的用例结束后清理哨兵用户数据。
+def isolated_data_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """每个测试独享独立临时目录，绝不污染真实 coach_data。"""
+    data_dir = tmp_path / "coach_data"
+    monkeypatch.setattr(settings, "data_dir", str(data_dir))
+    monkeypatch.setattr(settings, "memory_worker_enabled", False)
+    return data_dir
 
-    通过 fixturenames 判断而不是强制依赖 memory_client，避免纯逻辑测试（如 test_harness）
-    被拖去连数据库；清理发生在 memory_client 的 dispose 之前，复用同一个事件循环。
-    """
-    if "memory_client" not in request.fixturenames:
-        yield
-        return
-    client = request.getfixturevalue("memory_client")
-    yield
-    client.portal.call(_cleanup_test_users_async)
+
+@pytest.fixture
+def user_identity() -> UserIdentity:
+    return UserIdentity(user_id=2, token="test-jwt-token", username="runner_tom", role="USER")
+
+
+@pytest.fixture
+def admin_identity() -> UserIdentity:
+    return UserIdentity(user_id=1, token="admin-jwt-token", username="admin", role="ADMIN")
+
+
+class FakeGatewayClient:
+    """可编程假 Java 网关，记录所有发出的请求并返回预设数据。"""
+
+    def __init__(self, responses: dict[tuple[str, str], Any] | None = None) -> None:
+        self.responses = responses or {}
+        self.calls: list[dict[str, Any]] = []
+
+    async def request(
+        self,
+        method: str,
+        path: str,
+        token: str | None = None,
+        *,
+        params: dict[str, Any] | None = None,
+        json_body: dict[str, Any] | None = None,
+    ) -> Any:
+        key = (method.upper(), path)
+        self.calls.append({
+            "method": method.upper(),
+            "path": path,
+            "token": token,
+            "params": params,
+            "json": json_body,
+        })
+        handler = self.responses.get(key)
+        if callable(handler):
+            return handler(params=params, json_body=json_body)
+        if isinstance(handler, Exception):
+            raise handler
+        return handler
+
+    async def get(self, path: str, token: str | None = None, params: dict[str, Any] | None = None) -> Any:
+        return await self.request("GET", path, token, params=params)
+
+    async def post(
+        self,
+        path: str,
+        token: str | None = None,
+        json_body: dict[str, Any] | None = None,
+        params: dict[str, Any] | None = None,
+    ) -> Any:
+        return await self.request("POST", path, token, params=params, json_body=json_body)
+
+    async def delete(self, path: str, token: str | None = None) -> Any:
+        return await self.request("DELETE", path, token)
+
+    async def ping(self) -> bool:
+        return True
+
+
+def make_stream_chunks(text: str = "", tool_calls: list[dict[str, Any]] | None = None):
+    """构造兼容 OpenAI AsyncStream 的假流式 chunk 异步迭代器。"""
+
+    async def _gen():
+        if tool_calls:
+            for idx, tc in enumerate(tool_calls):
+                yield SimpleNamespace(
+                    choices=[
+                        SimpleNamespace(
+                            delta=SimpleNamespace(
+                                content=None,
+                                tool_calls=[
+                                    SimpleNamespace(
+                                        index=idx,
+                                        id=tc.get("id", f"call_{idx}"),
+                                        function=SimpleNamespace(
+                                            name=tc["name"],
+                                            arguments=tc["arguments"],
+                                        ),
+                                    )
+                                ],
+                            )
+                        )
+                    ],
+                    usage=None,
+                )
+        for ch in [text[i : i + 6] for i in range(0, len(text), 6)]:
+            yield SimpleNamespace(
+                choices=[SimpleNamespace(delta=SimpleNamespace(content=ch, tool_calls=None))],
+                usage=None,
+            )
+        yield SimpleNamespace(
+            choices=[],
+            usage=SimpleNamespace(prompt_tokens=100, completion_tokens=30, total_tokens=130),
+        )
+
+    return _gen()

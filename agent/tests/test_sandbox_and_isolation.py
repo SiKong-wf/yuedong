@@ -1,0 +1,81 @@
+"""测试四层会话隔离、用户沙箱防路径穿越与无痕模式物理裁剪。"""
+
+import asyncio
+
+import pytest
+
+from app.auth import UserIdentity
+from app.engine.context_builder import build_messages
+from app.tools.registry import dispatch_tool, select_tools
+from app.workspace.conv_store import append_message, create_conversation
+from app.workspace.health_store import save_health
+from app.workspace.memory_store import save_note
+from app.workspace.sandbox import (
+    ConversationBusyError,
+    SandboxViolation,
+    conversation_generation_guard,
+    safe_join,
+    validate_slug,
+)
+
+
+def test_sandbox_blocks_path_traversal():
+    with pytest.raises(SandboxViolation):
+        safe_join(2, "..", "1", "HEALTH.md")
+    with pytest.raises(SandboxViolation):
+        validate_slug("../etc/passwd")
+    with pytest.raises(SandboxViolation):
+        validate_slug("a")
+    with pytest.raises(SandboxViolation):
+        validate_slug("bad slug!")
+
+
+async def test_session_context_isolation_and_incognito(user_identity: UserIdentity):
+    await save_health(user_identity.user_id, basic_info="175cm", forbidden_actions=["跳绳"])
+    await save_note(
+        user_identity.user_id,
+        note_type="feedback",
+        title="工作日早间禁排课",
+        body="工作日早间要送娃",
+        why="用户说早上要送孩子",
+        how_to_apply="工作日只排 19:30 后",
+    )
+
+    conv_a = await create_conversation(user_identity.user_id, title="聊装备")
+    await append_message(user_identity.user_id, conv_a["id"], role="user", content="会话A专属秘语XYZ")
+    await append_message(user_identity.user_id, conv_a["id"], role="assistant", content="好的已查跑鞋")
+
+    conv_b = await create_conversation(user_identity.user_id, title="聊训练")
+    msgs_b = build_messages(user_identity.user_id, conv_b, "今天练什么")
+    joined_b = "\n".join(m["content"] for m in msgs_b)
+    assert "会话A专属秘语XYZ" not in joined_b
+    assert "跳绳" in joined_b
+    assert "工作日早间禁排课" in joined_b
+
+    # 无痕会话：不注入个人档案，且物理裁剪全部记忆工具
+    conv_inc = await create_conversation(user_identity.user_id, title="帮爸妈问", incognito=True)
+    msgs_inc = build_messages(user_identity.user_id, conv_inc, "65岁高血压能快走吗")
+    joined_inc = "\n".join(m["content"] for m in msgs_inc)
+    assert "跳绳" not in joined_inc
+    assert "工作日早间禁排课" not in joined_inc
+    assert "无痕提问模式" in joined_inc
+
+    inc_tool_names = {t["function"]["name"] for t in select_tools(user_identity, "记住我爸65岁", incognito=True)}
+    assert "save_note" not in inc_tool_names
+    assert "update_plan" not in inc_tool_names
+    assert "propose_health_update" not in inc_tool_names
+
+    # 即使模型强行幻觉调用 save_note，宿主层也会物理拒绝
+    res = await dispatch_tool("save_note", {"note_type": "profile", "title": "x", "body": "y"}, user_identity, incognito=True)
+    assert "无痕模式" in res.output_json
+
+
+async def test_concurrent_generation_lock_is_per_conversation():
+    async with conversation_generation_guard(2, "aaaaaaaaaaaa"):
+        # 同一会话并发被拦截
+        with pytest.raises(ConversationBusyError):
+            async with conversation_generation_guard(2, "aaaaaaaaaaaa"):
+                pass
+        # 同一用户的另一会话完全不阻塞
+        async with conversation_generation_guard(2, "bbbbbbbbbbbb"):
+            await asyncio.sleep(0)

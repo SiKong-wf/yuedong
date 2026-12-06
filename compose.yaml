@@ -1,208 +1,30 @@
-name: ${COMPOSE_PROJECT_NAME:-yuedong-agent}
-
-x-common-env: &common-env
-  INTERNAL_TOKEN: ${INTERNAL_TOKEN:-dev-internal-token}
-  DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
-  DEEPSEEK_BASE_URL: ${DEEPSEEK_BASE_URL:-https://api.deepseek.com}
-  DEEPSEEK_MODEL: ${DEEPSEEK_MODEL:-deepseek-flash}
-  MEMORY_SERVICE_URL: http://memory:8092
-  DATA_SERVICE_URL: http://data:8093
-  SAFETY_SERVICE_URL: http://safety:8094
-  TRAINING_SERVICE_URL: http://training:8095
-  GENERAL_SERVICE_URL: http://general:8096
-  MCP_URL: http://mcp:8091/mcp
-  GATEWAY_BASE_URL: ${GATEWAY_BASE_URL:-http://host.docker.internal:8080}
-  RABBITMQ_ENABLED: ${RABBITMQ_ENABLED:-true}
-  RABBITMQ_URL: amqp://guest:guest@rabbitmq:5672/
-  RABBITMQ_EXCHANGE: agent.events
-  RABBITMQ_QUEUE: agent.events.memory
-  RABBITMQ_DLQ: agent.events.dlq
-  REQUEST_TIMEOUT: "30"
-
-x-agent-service: &agent-service
-  image: yuedong-agent:p4
-  build:
-    context: ./agent
-  restart: unless-stopped
-  init: true
-  networks: [agent-net]
-  extra_hosts:
-    - "host.docker.internal:host-gateway"
+name: ${COMPOSE_PROJECT_NAME:-yuedong-coach}
 
 services:
-  postgres:
-    image: pgvector/pgvector:pg16
-    environment:
-      POSTGRES_USER: ${POSTGRES_USER:-yuedong}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-yuedong123}
-      POSTGRES_DB: ${POSTGRES_DB:-yuedong_agent}
+  coach:
+    image: yuedong-coach:2.0
+    build:
+      context: ./agent
+    restart: unless-stopped
+    init: true
     ports:
-      - "${POSTGRES_HOST_PORT:-5432}:5432"
-    volumes:
-      - pgdata:/var/lib/postgresql/data
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-yuedong} -d ${POSTGRES_DB:-yuedong_agent}"]
-      interval: 5s
-      timeout: 3s
-      retries: 20
-    networks: [agent-net]
-
-  rabbitmq:
-    image: rabbitmq:3-management
-    ports:
-      - "${RABBITMQ_PORT:-5672}:5672"
-      - "${RABBITMQ_MANAGEMENT_PORT:-15672}:15672"
-    volumes:
-      - rabbitmq_data:/var/lib/rabbitmq
-    healthcheck:
-      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
-      interval: 10s
-      timeout: 5s
-      retries: 12
-    networks: [agent-net]
-
-  memory:
-    <<: *agent-service
-    command: >
-      sh -c "python -m alembic upgrade head &&
-             python -m uvicorn services.memory.main:app --host 0.0.0.0 --port 8092"
+      - "${COACH_HOST_PORT:-8090}:8090"
     environment:
-      <<: *common-env
-      SERVICE_NAME: memory
-      POSTGRES_HOST: postgres
-      POSTGRES_PORT: "5432"
-      POSTGRES_USER: ${POSTGRES_USER:-yuedong}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-yuedong123}
-      POSTGRES_DATABASE: ${POSTGRES_DB:-yuedong_agent}
+      DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
+      DEEPSEEK_BASE_URL: ${DEEPSEEK_BASE_URL:-https://api.deepseek.com}
+      DEEPSEEK_MODEL: ${DEEPSEEK_MODEL:-deepseek-chat}
+      GATEWAY_BASE_URL: ${GATEWAY_BASE_URL:-http://host.docker.internal:8080}
+      DATA_DIR: /data/coach_data
       MEMORY_WORKER_ENABLED: "true"
-      KNOWLEDGE_INGEST_ON_STARTUP: ${KNOWLEDGE_INGEST_ON_STARTUP:-false}
-      ARCHIVE_DIR: /data/archive
-      MODEL_DIR: /data/models
     volumes:
-      # 复用宿主已下载的 embedding 模型缓存，避免容器首次启动时因 HuggingFace 超时阻塞记忆检索
-      - ./agent/data/models:/data/models
-      - agent_archive:/data/archive
-    depends_on:
-      postgres:
-        condition: service_healthy
-      rabbitmq:
-        condition: service_healthy
-        required: false
+      - coach_data:/data/coach_data
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8092/ready', timeout=3)"]
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8090/agent/health', timeout=3)"]
       interval: 10s
       timeout: 5s
-      retries: 30
-      start_period: 20s
-
-  mcp:
-    <<: *agent-service
-    command: ["python", "-m", "app.mcp_server"]
-    environment:
-      <<: *common-env
-      SERVICE_NAME: mcp
-      MCP_HOST: 0.0.0.0
-      MCP_PORT: "8091"
-    depends_on:
-      memory:
-        condition: service_healthy
-    healthcheck:
-      test: ["CMD", "python", "-c", "import socket; s=socket.create_connection(('127.0.0.1',8091),3); s.close()"]
-      interval: 10s
-      timeout: 5s
-      retries: 12
-
-  data:
-    <<: *agent-service
-    command: ["python", "-m", "uvicorn", "services.data.main:app", "--host", "0.0.0.0", "--port", "8093"]
-    environment:
-      <<: *common-env
-      SERVICE_NAME: data
-    depends_on:
-      mcp:
-        condition: service_healthy
-    healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8093/health', timeout=3)"]
-      interval: 10s
-      timeout: 5s
-      retries: 12
-
-  safety:
-    <<: *agent-service
-    command: ["python", "-m", "uvicorn", "services.safety.main:app", "--host", "0.0.0.0", "--port", "8094"]
-    environment:
-      <<: *common-env
-      SERVICE_NAME: safety
-    depends_on:
-      memory:
-        condition: service_healthy
-    healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8094/health', timeout=3)"]
-      interval: 10s
-      timeout: 5s
-      retries: 12
-
-  training:
-    <<: *agent-service
-    command: ["python", "-m", "uvicorn", "services.training.main:app", "--host", "0.0.0.0", "--port", "8095"]
-    environment:
-      <<: *common-env
-      SERVICE_NAME: training
-    depends_on:
-      memory:
-        condition: service_healthy
-    healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8095/health', timeout=3)"]
-      interval: 10s
-      timeout: 5s
-      retries: 12
-
-  general:
-    <<: *agent-service
-    command: ["python", "-m", "uvicorn", "services.general.main:app", "--host", "0.0.0.0", "--port", "8096"]
-    environment:
-      <<: *common-env
-      SERVICE_NAME: general
-    depends_on:
-      memory:
-        condition: service_healthy
-    healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8096/health', timeout=3)"]
-      interval: 10s
-      timeout: 5s
-      retries: 12
-
-  coordinator:
-    <<: *agent-service
-    command: ["python", "-m", "uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8090"]
-    environment:
-      <<: *common-env
-      SERVICE_NAME: coordinator
-    ports:
-      - "${COORDINATOR_HOST_PORT:-8090}:8090"
-    depends_on:
-      memory:
-        condition: service_healthy
-      data:
-        condition: service_healthy
-      safety:
-        condition: service_healthy
-      training:
-        condition: service_healthy
-      general:
-        condition: service_healthy
-    healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8090/ready', timeout=5)"]
-      interval: 10s
-      timeout: 5s
-      retries: 20
-      start_period: 15s
+      retries: 10
 
 volumes:
-  pgdata:
-  rabbitmq_data:
-  agent_archive:
-
-networks:
-  agent-net:
-    driver: bridge
+  coach_data:

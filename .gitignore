@@ -38,6 +38,7 @@ Thumbs.db
 agent/.venv/
 agent/.env
 agent/data/
+agent/coach_data/
 __pycache__/
 *.pyc
 .pytest_cache/
