@@ -82,7 +82,7 @@
 
         <div ref="scrollRef" v-loading="loadingMessages" class="messages">
           <div v-if="!messages.length" class="welcome">
-            <div class="welcome-title">{{ pulse?.greeting || '你好，我是悦动私人教练' }}</div>
+            <div class="welcome-title">{{ pulse?.greeting || `你好，${auth.user?.nickname || auth.user?.username || '运动伙伴'}` }}</div>
             <div class="welcome-sub">
               {{ pulse?.planProgress?.hasPlan ? `本周课表完成度 ${pulse.planProgress.completionRate}%，可以直接点下面胶囊开始：` : '可以直接说“刚慢跑 40 分钟帮我打卡”，或点下面快捷建议：' }}
             </div>

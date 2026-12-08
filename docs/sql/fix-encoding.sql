@@ -1,3 +1,0 @@
--- 已废弃：sport_type、sport_points_rule 等表已在「运动/积分模型简化」迁移中删除。
--- 运动名称由用户在 user_sport 中自行创建，无需再做系统字典的编码修复。
--- 新库请直接使用 docs/sql/yuedong-schema.sql。

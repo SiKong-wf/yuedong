@@ -44,6 +44,7 @@ async def build_coach_pulse(
         client.get("/api/sport/records/page", identity.token, params={"pageNo": 1, "pageSize": 20, "beginTime": week_begin}),
         client.get("/api/orders/page", identity.token, params={"pageNo": 1, "pageSize": 5, "status": 0}),
         client.get("/api/boards/total/my-rank", identity.token),
+        client.get("/api/user/me", identity.token),
         return_exceptions=True,
     )
 
@@ -52,6 +53,7 @@ async def build_coach_pulse(
     rec_page = results[2] if isinstance(results[2], dict) else {}
     unpaid_page = results[3] if isinstance(results[3], dict) else {}
     rank_info = results[4] if isinstance(results[4], dict) else {}
+    me_info = results[5] if isinstance(results[5], dict) else {}
 
     sport_pts, daily_cap = _extract_today_sport_points(today_pts)
     signed_days = [int(d) for d in (sign_info.get("signedDays") or [])]
@@ -148,8 +150,10 @@ async def build_coach_pulse(
             "prompt": "帮我巡检一下近期是否有疑似超长刷分记录，顺便看看低库存商品和优惠券发放情况",
         })
 
+    display_name = str(me_info.get("nickname") or "").strip() or identity.username or "运动伙伴"
+
     return {
-        "greeting": f"你好，{identity.username or '运动伙伴'}",
+        "greeting": f"你好，{display_name}",
         "todaySportPoints": sport_pts,
         "dailyCap": daily_cap,
         "signedToday": signed_today,
