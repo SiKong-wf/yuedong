@@ -1,7 +1,7 @@
 /*
  * 职责：yuedong-product 微服务启动入口，完成 Spring Boot 装配、Nacos 注册、定时任务开关与 Mapper 扫描。
  * 所属层：启动层（application）
- * 被谁调用：Spring Boot 运行时；本地由 start-services.bat 拉起的独立 JVM 进程
+ * 被谁调用：Spring Boot 运行时（独立 JVM 进程）
  * 依赖：MySQL（yuedong_product 库）、Redis/Redisson（分类缓存、商品列表缓存、重建锁、领券短锁）、Nacos 注册中心、yuedong-common 公共模块
  */
 

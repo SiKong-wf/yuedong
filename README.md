@@ -112,7 +112,7 @@ mysql --default-character-set=utf8mb4 -uroot -p < docs/sql/phase2-seed.sql
 # 编译打包
 mvn -DskipTests package
 
-# 按顺序启动，或直接双击根目录 day-start.bat 一键拉起全栈（中间件 + Java + AI 教练 + 前端）
+# 按顺序启动五个 Java 服务
 java -jar yuedong-user/target/yuedong-user-1.0.0.jar
 java -jar yuedong-sport/target/yuedong-sport-1.0.0.jar
 java -jar yuedong-points/target/yuedong-points-1.0.0.jar
@@ -134,14 +134,13 @@ cd agent
 copy .env.example .env    # 填写 DEEPSEEK_API_KEY
 uv sync
 uv run uvicorn app.main:app --host 127.0.0.1 --port 8090
-# 或直接双击 agent\start-agent.bat
 ```
 
 **方式 B：Docker Compose 容器化启动**
-```bat
-copy .env.compose.example .env.compose
-:: 编辑 .env.compose 填写 DEEPSEEK_API_KEY
-compose-up.bat
+```bash
+cp .env.compose.example .env.compose
+# 编辑 .env.compose 填写 DEEPSEEK_API_KEY
+docker compose --env-file .env.compose up -d --build
 ```
 健康探针：`GET http://127.0.0.1:8090/agent/health`
 
@@ -152,8 +151,6 @@ npm install
 npm run dev
 ```
 访问：http://localhost:5173 （AI 教练页：http://localhost:5173/assistant ）
-
-> 也可以直接双击根目录 `day-start.bat`（支持端口幂等检测）一键拉起 Redis/RabbitMQ/Nacos、五个 Java 服务、单进程 AI 教练 v2.0 与前端。
 
 ### 默认演示账号
 - 管理员：`admin` / `admin123`
