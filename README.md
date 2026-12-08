@@ -112,7 +112,7 @@ mysql --default-character-set=utf8mb4 -uroot -p < docs/sql/phase2-seed.sql
 # 编译打包
 mvn -DskipTests package
 
-# 按顺序启动，或直接双击根目录 start-services.bat 一键拉起全栈（Java + AI 教练 + 前端）
+# 按顺序启动，或直接双击根目录 day-start.bat 一键拉起全栈（中间件 + Java + AI 教练 + 前端）
 java -jar yuedong-user/target/yuedong-user-1.0.0.jar
 java -jar yuedong-sport/target/yuedong-sport-1.0.0.jar
 java -jar yuedong-points/target/yuedong-points-1.0.0.jar

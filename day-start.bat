@@ -6,9 +6,10 @@ REM  Idempotent: ports already listening are skipped.
 REM ============================================================
 setlocal enabledelayedexpansion
 set BASE=%~dp0
-set JAVA_HOME=D:\jdk\jdk-17.0.14
+if not defined JAVA_HOME set JAVA_HOME=D:\jdk\jdk-17.0.14
 set PATH=%JAVA_HOME%\bin;%PATH%
-set MW=D:\DevTools\middleware
+if not defined YUEDONG_MW_DIR set YUEDONG_MW_DIR=D:\DevTools\middleware
+set MW=%YUEDONG_MW_DIR%
 
 echo ============ YueDong startup ============
 
