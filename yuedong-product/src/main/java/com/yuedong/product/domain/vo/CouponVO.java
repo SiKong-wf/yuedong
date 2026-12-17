@@ -40,4 +40,8 @@ public class CouponVO {
     private Integer status;
     private Boolean received;
     private Boolean available;
+    private Integer receivedCount;
+    private Integer remainingLimit;
+    private Boolean canReceive;
+    private Boolean canUseNow;
 }

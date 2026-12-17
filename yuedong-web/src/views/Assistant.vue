@@ -12,7 +12,7 @@
       <div>
         <h2 class="page-title">AI 运动教练</h2>
         <div class="pulse-sub">
-          <template v-if="pulse">
+          <template v-if="pulse && !incognitoMode">
             <span>今日运动积分 <b>{{ pulse.todaySportPoints }}/{{ pulse.dailyCap }}</b></span>
             <span>·</span>
             <span>{{ pulse.signedToday ? `今日已签（连签 ${pulse.continuousSignDays} 天）` : `今日未签（连签 ${pulse.continuousSignDays} 天）` }}</span>
@@ -29,6 +29,7 @@
         <el-tooltip content="开启后本会话不读取也不写入你的个人健康档案、课表与手记，适合帮亲友咨询" placement="bottom">
           <el-switch
             v-model="incognitoMode"
+            :disabled="loading || loadingMessages || switchingMode"
             size="small"
             inline-prompt
             active-text="无痕"
@@ -84,7 +85,7 @@
           <div v-if="!messages.length" class="welcome">
             <div class="welcome-title">{{ pulse?.greeting || `你好，${auth.user?.nickname || auth.user?.username || '运动伙伴'}` }}</div>
             <div class="welcome-sub">
-              {{ pulse?.planProgress?.hasPlan ? `本周课表完成度 ${pulse.planProgress.completionRate}%，可以直接点下面胶囊开始：` : '可以直接说“刚慢跑 40 分钟帮我打卡”，或点下面快捷建议：' }}
+              {{ !incognitoMode && pulse?.planProgress?.hasPlan ? `本周课表完成度 ${pulse.planProgress.completionRate}%，可以直接点下面胶囊开始：` : '可以直接说“刚慢跑 40 分钟帮我打卡”，或点下面快捷建议：' }}
             </div>
             <div class="suggestions">
               <button
@@ -166,14 +167,14 @@
                     <div v-if="card.warning" class="action-card-warn">{{ card.warning }}</div>
                     <div v-if="card.result?.message" class="action-card-result">{{ card.result.message }}</div>
                     <div v-if="card.result?.error" class="action-card-error">{{ card.result.error }}</div>
-                    <div v-if="card.status === 'pending'" class="action-card-btns">
+                    <div v-if="['pending', 'failed'].includes(card.status)" class="action-card-btns">
                       <el-button
                         type="primary"
                         size="small"
                         :loading="confirmingTicketId === card.ticketId"
                         @click="handleActionCard(card, true)"
                       >
-                        确认执行
+                        {{ card.status === 'failed' ? '重试' : '确认执行' }}
                       </el-button>
                       <el-button
                         size="small"
@@ -400,9 +401,13 @@
 </template>
 
 <script setup>
-import { computed, nextTick, onMounted, ref } from 'vue'
+import {
+  ElBadge, ElButton, ElCollapse, ElCollapseItem, ElDrawer, ElForm,
+  ElFormItem, ElInput, ElMessage, ElMessageBox, ElProgress, ElSwitch,
+  ElTabPane, ElTabs, ElTag, ElTooltip
+} from 'element-plus'
+import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
-import { ElMessage, ElMessageBox } from 'element-plus'
 import { marked } from 'marked'
 import DOMPurify from 'dompurify'
 import { useAuthStore } from '../store'
@@ -464,6 +469,8 @@ const activeNotes = ref([])
 const retiredNotes = ref([])
 
 let controller = null
+let viewVersion = 0
+const switchingMode = ref(false)
 
 const fallbackCapsules = [
   { tag: '🏃 一句话打卡', label: '刚慢跑了 30 分钟，帮我打卡并签到', prompt: '我刚慢跑了 30 分钟，帮我完成打卡和今日签到' },
@@ -472,7 +479,7 @@ const fallbackCapsules = [
   { tag: '🛍️ 装备省钱', label: '推荐运动装备并算算秒杀和最优券', prompt: '结合我的运动习惯看看商城有什么推荐装备，帮我算下最划算的优惠券或秒杀价' }
 ]
 
-const welcomeCapsules = computed(() => (pulse.value?.capsules?.length ? pulse.value.capsules : fallbackCapsules))
+const welcomeCapsules = computed(() => (!incognitoMode.value && pulse.value?.capsules?.length ? pulse.value.capsules : fallbackCapsules))
 
 function renderMarkdown(text) {
   return DOMPurify.sanitize(marked.parse(text || ''))
@@ -634,6 +641,7 @@ async function loadConversations() {
 }
 
 function abortStream() {
+  viewVersion++
   if (controller) {
     controller.abort()
     controller = null
@@ -645,6 +653,7 @@ function abortStream() {
 
 function newChat(incognito = false) {
   abortStream()
+  loadingMessages.value = false
   activeId.value = null
   messages.value = []
   incognitoMode.value = !!incognito
@@ -652,6 +661,8 @@ function newChat(incognito = false) {
 
 async function onToggleIncognito(val) {
   if (!activeId.value) return
+  const version = viewVersion
+  switchingMode.value = true
   try {
     const res = await agentFetch(`/agent/conversations/${activeId.value}`, {
       method: 'PATCH',
@@ -661,14 +672,17 @@ async function onToggleIncognito(val) {
     if (!res.ok) throw new Error('切换无痕状态失败')
     await loadConversations()
   } catch (e) {
-    incognitoMode.value = !val
+    if (version === viewVersion) incognitoMode.value = !val
     ElMessage.error(e.message)
+  } finally {
+    switchingMode.value = false
   }
 }
 
 async function openConversation(id) {
   if (id === activeId.value) return
   abortStream()
+  const version = viewVersion
   activeId.value = id
   messages.value = []
   loadingMessages.value = true
@@ -676,6 +690,7 @@ async function openConversation(id) {
     const response = await agentFetch(`/agent/conversations/${id}/messages?limit=100`)
     if (!response.ok) throw new Error('加载历史消息失败')
     const body = await response.json()
+    if (version !== viewVersion) return
     incognitoMode.value = !!body.conversation?.incognito
     const rows = body.messages || []
     messages.value = rows.map((item, idx) => {
@@ -703,9 +718,9 @@ async function openConversation(id) {
     })
     await scrollBottom()
   } catch (e) {
-    ElMessage.error(e.message)
+    if (version === viewVersion) ElMessage.error(e.message)
   } finally {
-    loadingMessages.value = false
+    if (version === viewVersion) loadingMessages.value = false
   }
 }
 
@@ -748,7 +763,8 @@ function ask(promptText) {
 
 async function send() {
   const text = input.value.trim()
-  if (!text || loading.value) return
+  if (!text || loading.value || switchingMode.value || loadingMessages.value) return
+  const version = viewVersion
   input.value = ''
   loading.value = true
   activeToolName.value = ''
@@ -771,6 +787,7 @@ async function send() {
   startElapsedTimer()
   await scrollBottom()
 
+  if (version !== viewVersion) return
   controller = new AbortController()
   try {
     const response = await agentFetch('/agent/chat/stream', {
@@ -801,12 +818,14 @@ async function send() {
 
     while (true) {
       const { value, done } = await reader.read()
+      if (version !== viewVersion) return
       if (done) break
       buffer += decoder.decode(value, { stream: true })
       const blocks = buffer.split('\n\n')
       buffer = blocks.pop() || ''
 
       for (const block of blocks) {
+        if (version !== viewVersion) return
         let eventName = 'message'
         const dataLines = []
         for (const line of block.split('\n')) {
@@ -854,6 +873,7 @@ async function send() {
     }
     await Promise.all([loadConversations(), loadPulse()])
   } catch (e) {
+    if (version !== viewVersion) return
     if (e.name !== 'AbortError') {
       reactiveAssistant.content = reactiveAssistant.content || `调用失败：${e.message}`
       reactiveAssistant.status = 'error'
@@ -862,10 +882,12 @@ async function send() {
       reactiveAssistant.status = 'aborted'
     }
   } finally {
-    stopElapsedTimer()
-    loading.value = false
-    activeToolName.value = ''
-    controller = null
+    if (version === viewVersion) {
+      stopElapsedTimer()
+      loading.value = false
+      activeToolName.value = ''
+      controller = null
+    }
   }
 }
 
@@ -878,7 +900,11 @@ async function handleActionCard(card, confirm) {
       body: JSON.stringify({ confirm })
     })
     const body = await res.json()
-    if (!res.ok) throw new Error(body.detail || '执行失败')
+    if (!res.ok) {
+      card.status = res.status === 404 || body.detail?.includes('过期') ? 'expired' : 'failed'
+      card.result = { error: body.detail || '执行失败' }
+      throw new Error(card.result.error)
+    }
     Object.assign(card, body.card)
     ElMessage.success(confirm ? (body.card?.result?.message || '已确认执行') : '已取消操作')
     await loadPulse()
@@ -1076,6 +1102,8 @@ async function deleteSingleNote(note) {
     if (e !== 'cancel' && e?.message) ElMessage.error(e.message)
   }
 }
+
+onUnmounted(abortStream)
 
 onMounted(() => {
   loadPulse()

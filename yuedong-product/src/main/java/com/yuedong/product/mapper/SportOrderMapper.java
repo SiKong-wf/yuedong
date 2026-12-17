@@ -22,6 +22,14 @@ import java.util.List;
  * uk_order_no 保证订单号唯一；状态条件更新由 Service 用 LambdaUpdateWrapper 表达。</p>
  */
 public interface SportOrderMapper extends BaseMapper<SportOrder> {
+    // 存量订单没有申请行，取消后也必须触发校准。
+    @org.apache.ibatis.annotations.Insert("INSERT INTO purchase_request(id,kind,user_id,request_id,target_id,qty,state,dirty) "
+            + "VALUES(#{id},'SALE',#{userId},COALESCE(#{requestId},CONCAT('legacy-',#{id})),#{seckillId},1,'CANCELLED',1) "
+            + "ON DUPLICATE KEY UPDATE state='CANCELLED',dirty=1")
+    void markCancelled(SportOrder order);
+
+    @Select("SELECT * FROM sport_order WHERE id=#{id} FOR UPDATE")
+    SportOrder lockById(@Param("id") Long id);
 
     /**
      * 统计某用户在某场秒杀活动中有效（未取消）的累计已购数量，作为 DB 限购兜底校验。

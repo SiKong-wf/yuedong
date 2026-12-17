@@ -23,6 +23,7 @@ public class CouponReceiveMessage {
     private Long userCouponId;
     private Long couponId;
     private Long userId;
+    private String requestId;
     private LocalDateTime termBeginTime;
     private LocalDateTime termEndTime;
 }

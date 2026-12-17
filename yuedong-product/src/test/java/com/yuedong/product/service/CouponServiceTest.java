@@ -52,6 +52,8 @@ import java.time.LocalDateTime;
 import java.util.List;
 import java.util.Set;
 
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -107,15 +109,28 @@ class CouponServiceTest {
         TableInfoHelper.initTableInfo(assistant, UserCoupon.class);
     }
 
+    @Mock private PurchaseLedger ledger;
+
     @BeforeEach
+    @SuppressWarnings("unchecked")
     void setUp() {
+        lenient().doAnswer(inv -> {
+            java.util.function.Consumer<PurchaseLedger.RebuildContext> writer = inv.getArgument(2);
+            writer.accept(PurchaseLedger.RebuildContext.empty());
+            return null;
+        }).when(ledger).rebuild(anyString(), anyLong(), any());
+        lenient().when(ledger.claim(anyString(), anyLong(), anyLong(), anyLong(), any(), anyInt())).thenReturn(true);
+        lenient().when(ledger.reserve(any(), anyString(), anyString(), anyInt())).thenAnswer(inv -> {
+            PurchaseLedger.Request request = inv.getArgument(0);
+            return new PurchaseLedger.ReserveResult(1L, request.id());
+        });
         objectMapper = new ObjectMapper().registerModule(new JavaTimeModule());
         lenient().when(redisTemplate.opsForValue()).thenReturn(valueOperations);
         lenient().when(redisTemplate.opsForHash()).thenReturn(hashOperations);
         lenient().when(redisTemplate.opsForZSet()).thenReturn(zSetOperations);
 
         cacheService = new CouponCacheService(redisTemplate, objectMapper);
-        couponService = new CouponService(couponMapper, userCouponMapper, cacheService, rabbitTemplate);
+        couponService = new CouponService(couponMapper, userCouponMapper, cacheService, rabbitTemplate, new CacheEvictionSupport(), ledger);
 
         txStatus = mock(TransactionStatus.class);
         TransactionTemplate txTemplate = new TransactionTemplate() {
@@ -124,8 +139,8 @@ class CouponServiceTest {
                 return action.doInTransaction(txStatus);
             }
         };
-        consumer = new CouponReceiveConsumer(couponMapper, userCouponMapper, cacheService, txTemplate);
-        callbackRegistrar = new SeckillMqCallbackRegistrar(rabbitTemplate, seckillCacheService, cacheService);
+        consumer = new CouponReceiveConsumer(couponMapper, userCouponMapper, ledger, txTemplate);
+        callbackRegistrar = new SeckillMqCallbackRegistrar(rabbitTemplate, ledger);
         UserContext.set(1001L, "runner", "USER");
     }
 
@@ -145,6 +160,7 @@ class CouponServiceTest {
     void rateDiscountShouldComputePercentageOff() {
         Coupon coupon = coupon(2, 80);
         assertEquals(2000, couponService.calculateDiscount(coupon, 10000));
+        assertEquals(25_000_000, couponService.calculateDiscount(coupon(2, 50), 50_000_000));
     }
 
     @Test
@@ -182,8 +198,10 @@ class CouponServiceTest {
 
         verify(couponMapper, never()).update(any(), any());
         verify(valueOperations).set(eq("yuedong:coupon:info:2001"), anyString(), any(Duration.class));
-        verify(valueOperations).set(eq("yuedong:coupon:stock:2001"), eq("90"), any(Duration.class));
-        verify(hashOperations).putAll(eq("yuedong:coupon:received:2001"), anyMap());
+        verify(redisTemplate).execute(any(RedisScript.class),
+                eq(List.of("yuedong:coupon:stock:2001", "yuedong:coupon:received:2001",
+                        PurchaseLedger.pendingKey(PurchaseLedger.COUPON, 2001L), PurchaseLedger.ACTIVE_PENDING_KEY)),
+                anyString(), eq("90"), eq("COUPON:2001"), eq("0"), eq("88"), eq("1"));
         verify(zSetOperations).remove(CouponCacheService.ACTIVE_IDS_KEY, "2001");
     }
 
@@ -233,14 +251,9 @@ class CouponServiceTest {
     }
 
     @Test
-    @SuppressWarnings("unchecked")
-    void receiveShouldDeductRedisPreGenerateIdRecordPendingAndSendMq() throws Exception {
+    void receiveShouldReserveViaRedisOnlyWithoutRedundantStockGetOrDb() throws Exception {
         when(valueOperations.get("yuedong:coupon:info:2004"))
                 .thenReturn(activeInfoJson(2004L, 2, -10, 120));
-        when(valueOperations.get("yuedong:coupon:stock:2004")).thenReturn("50");
-        when(redisTemplate.execute(any(RedisScript.class),
-                eq(List.of("yuedong:coupon:stock:2004", "yuedong:coupon:received:2004")),
-                eq("1001"), eq("1"))).thenReturn(1L);
 
         CouponReceiveVO res = couponService.receive(2004L);
 
@@ -255,54 +268,70 @@ class CouponServiceTest {
                 corrCaptor.capture());
         assertEquals("coupon:" + res.getUserCouponId(), corrCaptor.getValue().getId());
         assertEquals(res.getUserCouponId(), msgCaptor.getValue().getUserCouponId());
+        assertNotNull(msgCaptor.getValue().getRequestId());
         assertNotNull(msgCaptor.getValue().getTermBeginTime());
         assertNotNull(msgCaptor.getValue().getTermEndTime());
-        CouponCacheService.MqPendingContext pending = cacheService.consumeMqPending(res.getUserCouponId());
-        assertNotNull(pending);
-        assertEquals(2004L, pending.getCouponId());
-        assertEquals(1001L, pending.getUserId());
-        verify(valueOperations, never()).set(
-                eq("yuedong:coupon:mq:pending:" + res.getUserCouponId()), anyString(), any(Duration.class));
+        verify(ledger).reserve(org.mockito.ArgumentMatchers.argThat(r ->
+                r.id() == res.getUserCouponId() && r.targetId() == 2004L && r.userId() == 1001L && !r.explicitRequestId()),
+                eq("yuedong:coupon:stock:2004"), eq("yuedong:coupon:received:2004"), eq(1));
+        verify(valueOperations, never()).get("yuedong:coupon:stock:2004");
     }
 
     @Test
-    @SuppressWarnings("unchecked")
-    void receiveWhenOutOfStockShouldMarkLocalSoldOutAndSkipRedisNextTime() throws Exception {
+    void receiveShouldRebuildOnceAndRetryWhenRedisStockMissing() throws Exception {
+        when(valueOperations.get("yuedong:coupon:info:2008"))
+                .thenReturn(activeInfoJson(2008L, 2, -10, 120));
+        when(valueOperations.setIfAbsent(eq("yuedong:lock:coupon:reheat:2008"), eq("1"), any(Duration.class)))
+                .thenReturn(true);
+        when(valueOperations.get("yuedong:coupon:stock:2008")).thenReturn(null);
+        Coupon entity = couponEntity(2008L, 2, 100, 0, 1,
+                LocalDateTime.now().minusMinutes(10), LocalDateTime.now().plusHours(2));
+        when(couponMapper.selectById(2008L)).thenReturn(entity);
+        when(userCouponMapper.listUserReceivedCounts(2008L)).thenReturn(List.of());
+        when(ledger.reserve(any(), eq("yuedong:coupon:stock:2008"), eq("yuedong:coupon:received:2008"), eq(1)))
+                .thenReturn(new PurchaseLedger.ReserveResult(-4L, null))
+                .thenAnswer(inv -> {
+                    PurchaseLedger.Request req = inv.getArgument(0);
+                    return new PurchaseLedger.ReserveResult(1L, req.id());
+                });
+
+        CouponReceiveVO res = couponService.receive(2008L, "req-2008");
+
+        assertNotNull(res.getUserCouponId());
+        verify(ledger, times(1)).rebuild(eq(PurchaseLedger.COUPON), eq(2008L), any());
+        verify(ledger, times(2)).reserve(any(), eq("yuedong:coupon:stock:2008"), eq("yuedong:coupon:received:2008"), eq(1));
+    }
+
+    @Test
+    void receiveWhenOutOfStockShouldMarkLocalSoldOutAndReuseCachedIdempotencyOnRetry() throws Exception {
         when(valueOperations.get("yuedong:coupon:info:2005"))
                 .thenReturn(activeInfoJson(2005L, 2, -10, 120));
-        when(valueOperations.get("yuedong:coupon:stock:2005")).thenReturn("0");
-        when(redisTemplate.execute(any(RedisScript.class),
-                eq(List.of("yuedong:coupon:stock:2005", "yuedong:coupon:received:2005")),
-                eq("1001"), eq("1"))).thenReturn(-1L);
+        when(ledger.reserve(any(), eq("yuedong:coupon:stock:2005"), eq("yuedong:coupon:received:2005"), eq(1)))
+                .thenReturn(new PurchaseLedger.ReserveResult(-1L, null));
 
         assertThrows(BizException.class, () -> couponService.receive(2005L));
         assertTrue(cacheService.isLocalSoldOut(2005L));
 
         assertThrows(BizException.class, () -> couponService.receive(2005L));
-        verify(redisTemplate, times(1)).execute(
-                any(RedisScript.class),
-                eq(List.of("yuedong:coupon:stock:2005", "yuedong:coupon:received:2005")),
-                eq("1001"), eq("1"));
-        assertFalse(false);
+        verify(ledger, times(1)).reserve(any(), eq("yuedong:coupon:stock:2005"), eq("yuedong:coupon:received:2005"), eq(1));
+        verify(rabbitTemplate, never()).convertAndSend(anyString(), anyString(), any(Object.class), any(CorrelationData.class));
+
+        when(ledger.cachedPrevious(PurchaseLedger.COUPON, 1001L, "same-coupon", 2005L, 1))
+                .thenReturn(new PurchaseLedger.Receipt(8888L, 2005L, 1, "QUEUING", null));
+        CouponReceiveVO reused = couponService.receive(2005L, "same-coupon");
+        assertEquals(8888L, reused.getUserCouponId());
     }
 
     @Test
-    @SuppressWarnings("unchecked")
-    void receiveWhenMqSendFailsShouldRollbackRedis() throws Exception {
+    void receiveWhenMqSendFailsShouldRequestRepair() throws Exception {
         when(valueOperations.get("yuedong:coupon:info:2006"))
                 .thenReturn(activeInfoJson(2006L, 2, -10, 120));
-        when(valueOperations.get("yuedong:coupon:stock:2006")).thenReturn("10");
-        when(redisTemplate.execute(any(RedisScript.class),
-                eq(List.of("yuedong:coupon:stock:2006", "yuedong:coupon:received:2006")),
-                eq("1001"), eq("1"))).thenReturn(1L);
         doThrow(new RuntimeException("MQ down")).when(rabbitTemplate)
                 .convertAndSend(anyString(), anyString(), any(Object.class), any(CorrelationData.class));
 
         assertThrows(BizException.class, () -> couponService.receive(2006L));
 
-        verify(redisTemplate).execute(any(RedisScript.class),
-                eq(List.of("yuedong:coupon:stock:2006", "yuedong:coupon:received:2006")),
-                eq("1001"));
+        verify(ledger).fail(any(PurchaseLedger.Request.class), anyString());
     }
 
     @Test
@@ -311,23 +340,28 @@ class CouponServiceTest {
                 .userCouponId(90001L)
                 .couponId(2001L)
                 .userId(1001L)
+                .requestId("req-90001")
                 .termBeginTime(LocalDateTime.now())
                 .termEndTime(LocalDateTime.now().plusDays(15))
                 .build();
 
-        when(couponMapper.incrIssueNum(2001L)).thenReturn(1);
-        when(userCouponMapper.insert(any(UserCoupon.class))).thenThrow(new DuplicateKeyException("dup pk"));
-
+        when(ledger.claim("COUPON", 2001L, 1001L, 90001L, "req-90001", 1)).thenReturn(true, false);
+        when(couponMapper.incrIssueNum(2001L)).thenReturn(1, 0);
         consumer.onCouponReceive(msg);
-        verify(txStatus).setRollbackOnly();
+        consumer.onCouponReceive(msg);
+        verify(userCouponMapper).insert(any(UserCoupon.class));
+        verify(couponMapper).incrIssueNum(2001L);
+        verify(ledger, times(1)).completeInCache(PurchaseLedger.COUPON, 2001L, 90001L);
 
-        when(couponMapper.incrIssueNum(2001L)).thenReturn(0);
+        msg.setUserCouponId(90002L);
+        msg.setRequestId("req-90002");
+        when(ledger.claim("COUPON", 2001L, 1001L, 90002L, "req-90002", 1)).thenReturn(true);
         assertThrows(AmqpRejectAndDontRequeueException.class, () -> consumer.onCouponReceive(msg));
+        verify(ledger, never()).completeInCache(PurchaseLedger.COUPON, 2001L, 90002L);
     }
 
     @Test
-    @SuppressWarnings("unchecked")
-    void dlqAndMqCallbackShouldRollbackRedisOnce() throws Exception {
+    void dlqAndMqCallbackShouldSubmitFailuresToLedger() throws Exception {
         CouponReceiveMessage msg = CouponReceiveMessage.builder()
                 .userCouponId(90002L)
                 .couponId(2007L)
@@ -335,20 +369,14 @@ class CouponServiceTest {
                 .build();
         consumer.onCouponReceiveDlq(msg);
 
-        cacheService.recordMqPending(90003L, 2008L, 1001L);
-
         MessageProperties props = new MessageProperties();
         props.setHeader("spring_returned_message_correlation", "coupon:90003");
         callbackRegistrar.onReturned(new ReturnedMessage(
                 new Message(new byte[0], props), 312, "NO_ROUTE", RabbitConfig.COUPON_EXCHANGE, "bad"));
         callbackRegistrar.onConfirm(new CorrelationData("coupon:90003"), false, "no route");
 
-        verify(redisTemplate, times(1)).execute(any(RedisScript.class),
-                eq(List.of("yuedong:coupon:stock:2007", "yuedong:coupon:received:2007")),
-                eq("1001"));
-        verify(redisTemplate, times(1)).execute(any(RedisScript.class),
-                eq(List.of("yuedong:coupon:stock:2008", "yuedong:coupon:received:2008")),
-                eq("1001"));
+        verify(ledger).fail(org.mockito.ArgumentMatchers.argThat(r -> r.id() == 90002L && r.targetId() == 2007L), anyString());
+        verify(ledger, times(2)).fail(eq(90003L), anyString());
     }
 
     @Test

@@ -1,34 +1,37 @@
 # 悦动（Yuedong）数据库、接口契约与核心业务流程
 
-本文档汇总 MySQL 四库十五表设计、全平台 REST/Feign 接口契约及 Java 侧五大核心业务主流程；AI 教练存储与接口细节请见 [ai-coach-v2.md](ai-coach-v2.md)。
+本文档汇总 MySQL 四库十九表设计、全平台 REST/Feign 接口契约及 Java 侧五大核心业务主流程；AI 教练存储与接口细节请见 [ai-coach-v2.md](ai-coach-v2.md)。
 
 ---
 
-## 1. MySQL 四库十五表设计
+## 1. MySQL 四库十九表设计
 
-全量建表脚本见 [docs/sql/yuedong-schema.sql](sql/yuedong-schema.sql)。按微服务严格物理分库、零数据库外键、唯一索引兜底幂等、高频聚合全部配备覆盖索引：
+全量建表脚本见 [docs/sql/yuedong-schema.sql](sql/yuedong-schema.sql)（存量老库升级见 [docs/sql/upgrade-20261216.sql](sql/upgrade-20261216.sql)）。按微服务严格物理分库、零数据库外键、唯一索引兜底幂等、高频聚合全部配备覆盖索引：
 
 ### （1）`yuedong_user`（1 表）
 | 表名 | 核心字段与语义 | 主键与索引 |
 |---|---|---|
 | `yd_user` | `id`(雪花), `username`, `password`(BCrypt), `nickname`, `avatar`, `role`(`USER/ADMIN`), `status`(`0禁用/1启用`) | PK `(id)` · UK `uk_username` · IDX `idx_role_status` |
 
-### （2）`yuedong_sport`（3 表）
+### （2）`yuedong_sport`（4 表）
 | 表名 | 核心字段与语义 | 主键与索引 |
 |---|---|---|
 | `user_sport` | 用户自定义运动（每人上限 50 项）；名下有打卡记录时禁改名、删除自动退化为 `status=0` | PK `(id)` · UK `uk_user_name(user_id, name)` · IDX `idx_user_status` |
 | `sport_record` | 运动打卡客观事实：`id`(雪花), `user_id`, `user_sport_id`, `duration_sec`(`1~21600`), `create_time`（不存积分） | PK `(id)` · IDX `idx_user_time` · IDX `idx_user_sport` |
-| `mq_outbox` | 事务发件箱：`event_id`, `exchange`, `routing_key`, `payload`, `status`(`0待发/3发送中/1已发/2失败`), `retry_count`, `next_retry_at` | PK `(id)` · UK `uk_event` · IDX `idx_pending(status, id)` · IDX `idx_cleanup` |
+| `sport_submission` | 打卡请求幂等台账：`user_id`, `request_id`, `record_id`, `user_sport_id`, `duration_sec`（记录删除后仍防网络重试复活） | PK `(user_id, request_id)` |
+| `mq_outbox` | 事务发件箱：`event_id`, `exchange`, `routing_key`, `payload`, `status`(`0待发/3发送中/1已发/2失败`), `claim_token`(租约令牌), `retry_count`, `next_retry_at` | PK `(id)` · UK `uk_event` · IDX `idx_pending(status, id)` · IDX `idx_cleanup` |
 
-### （3）`yuedong_points`（4 表）
+### （3）`yuedong_points`（6 表）
 | 表名 | 核心字段与语义 | 主键与索引 |
 |---|---|---|
+| `season_calendar` | 赛季懒创建串行锁哨兵表（单行 `id=1`），避免并发跨月重复创建赛季 | PK `(id)` |
+| `board_refresh` | 榜单异步刷新补偿队列：`season_id`, `user_id`, `version`, `updated_at`（记录写库成功但更新 ZSet 失败的用户） | PK `(season_id, user_id)` · IDX `idx_refresh(updated_at)` |
 | `sport_season` | 赛季定义：`name`, `begin_date`, `end_date`, `status`(`0未开始/1进行中/2已结束`)；缺省按自然月懒创建 | PK `(id)` · UK `uk_name` · IDX `idx_date` |
 | `sport_points_record` | **不可变积分唯一账本**：`biz_key`(`sport:{id}/sign:{date}/adjust:{id}`), `points_type`(`1运动/2签到/4冲正或0分墓碑`), `points`, `season_id`, `biz_date` | PK `(id)` · UK `uk_user_biz` · **覆盖索引** `idx_user_date_type_points` & `idx_season_user_points` · IDX `idx_sport_record` |
 | `sport_sign_record` | 每日签到持久化审计表（BitMap 回填与对账源，仅留当月） | PK `(id)` · UK `uk_user_date(user_id, sign_date)` · IDX `idx_sign_date` |
 | `sport_board` | 历史赛季 Top 100 归档快照（同分按 `user_id ASC` 决胜） | PK `(id)` · UK `uk_season_user` · IDX `idx_season_rank` |
 
-### （4）`yuedong_product`（7 表）
+### （4）`yuedong_product`（8 表）
 | 表名 | 核心字段与语义 | 主键与索引 |
 |---|---|---|
 | `product_category` | 商品分类：`name`, `sort`, `status`(`0/1`) | PK `(id)` · IDX `idx_status_sort` |
@@ -36,8 +39,9 @@
 | `coupon` | 优惠券模板：`discount_type`(`1立减分/2折扣1~99`), `total_num / issue_num / used_num`, `user_limit`, `issue/term_time`, `status`(`1待发/2启用/3暂停/4结束`) | PK `(id)` · IDX `idx_status_issue` |
 | `user_coupon` | 用户券背包：`id`(生产端预生成雪花), `user_id`, `coupon_id`, `term_begin/end_time`, `status`(`1未用/2已用/3过期`) | PK `(id)` · IDX `idx_user_status` · IDX `idx_coupon_id` |
 | `seckill_product` | 独立秒杀库存池：`product_id`, `seckill_price`(分), `total_stock`, `available_stock`, `per_user_limit`, `start/end_time`, `status`(`0/1/2`) | PK `(id)` · IDX `idx_product_id` · IDX `idx_status_time` |
-| `sport_order` | 订单主表：`id`(雪花), `order_no`(`YD+id`), `request_id`, `user_id`, `seckill_id`, `coupon_ids`, `total/discount/pay_amount`, `status`(`0待付/1已付/2取消`) | PK `(id)` · UK `uk_order_no` · UK `uk_request_id` · IDX `idx_user_status` · IDX `idx_seckill_user` · IDX `idx_create_time` |
+| `sport_order` | 订单主表：`id`(雪花), `order_no`(`YD+id`), `request_id`, `user_id`, `seckill_id`, `coupon_ids`, `total/discount/pay_amount`, `status`(`0待付/1已付/2取消`), `expire_at` | PK `(id)` · UK `uk_order_no` · UK `uk_request_id(user_id, request_id)` · IDX `idx_expiry(status, expire_at)` · IDX `idx_user_status` · IDX `idx_seckill_user` |
 | `sport_order_item` | 订单商品快照：`order_id`, `product_id`, `product_name`, `product_cover`, `price`, `quantity`, `discount/real_amount` | PK `(id)` · IDX `idx_order_id` · IDX `idx_product_id` |
+| `purchase_request` | 秒杀/领券终态与对账台账：`id`(雪花), `kind`(`SALE/COUPON`), `user_id`, `request_id`, `target_id`, `qty`, `state`(`READY/FAILED/CANCELLED`), `reason`, `dirty`（仅消费落库、失败兜底与取消单写入，热路径不写库） | PK `(id)` · UK `uk_purchase(kind, user_id, request_id)` · IDX `idx_pending` · IDX `idx_recover` · IDX `idx_dirty` |
 
 ---
 
@@ -70,7 +74,7 @@
 |---|---|---|---|
 | `GET` | `/api/products/categories` · `/page` · `/{id}` | PUBLIC | 多级缓存分类、逻辑过期列表切片、静动分离详情 |
 | `GET/POST/PUT` | `/api/admin/products[/page \| /{id} \| /{id}/stock \| /{id}/status]` | ADMIN | 商品维护；普通编辑屏蔽 `stock/sold`，调库存走原子 SQL `PUT /{id}/stock?delta=±N` |
-| `GET/POST` | `/api/user-coupons/available` · `/{id}/receive` · `/page` | USER | 零 DB 读领券中心（Pipeline 批读）、Lua 抢券发 MQ、我的券实时识别过期 |
+| `GET/POST` | `/api/user-coupons/available` · `/{id}/receive[?requestId=...]` · `/receipts/{id}` · `/page` | USER | 零 DB 读领券中心（Pipeline 批读）、纯 Redis `purchase_reserve.lua` 抢券发 MQ、回执轮询（`QUEUING/ISSUED/FAILED`）与我的券分页 |
 | `GET/POST/PUT` | `/api/admin/coupons[/list \| /{id}/preheat\|issue\|reheat\|pause]` | ADMIN | 券模板全生命周期：独立预热、启用、校准重建、暂停下线（留 `received`） |
 | `POST/GET` | `/api/orders` · `/{id}/pay` · `/{id}/cancel` · `/page` · `/{id}` | USER | 同步下单（幂等 + 原子扣库存 + `YD+id` 单号 + CAS 核销券）、CAS 支付与取消退库退券 |
 | `GET/POST` | `/api/seckill/list` · `/{id}/order` · `/orders/{orderId}/result` | PUBLIC/USER | 零 DB 读秒杀列表、抢购（返回 `QUEUING`）与轮询结果（`CREATED / FAILED`） |
@@ -80,8 +84,8 @@
 
 ## 3. Java 侧五大核心业务主流程
 
-1. **高并发秒杀全链路**：网关 2s 冷却锁 → JVM Caffeine 售罄挡板 → Redis `seckill_deduct.lua` 原子限购预扣 → 预分配雪花 `orderId` 记 Pending 上下文并带 Confirm 发 MQ（秒返 `QUEUING`）→ 消费端 DB 二次限购校验 + 原子扣减 `available_stock` + 落单 → 成功投递 15 分钟 TTL 延迟关单队列；任何失败进 DLQ 自动 Lua 回补名额并写 `order:fail:{orderId}` 通知前端。
-2. **优惠券与普通下单闭环**：运营先 `preheat` 预热、到点 `issue` 切换状态；用户抢券时生产端预生成 `userCouponId` 并固化有效期发 MQ，消费端靠主键冲突幂等落库；普通下单同事务完成幂等检查、算券、原子扣商品库存、落单与 `status=1→2` CAS 核销；支付与取消均以 `status=0` CAS 互斥，30 分钟超时单由每 5 分钟游标任务逐笔事务关单并 CAS 退券。
-3. **运动打卡计分与乱序墓碑防护**：打卡/删除同事务写 `mq_outbox` → `OutboxTask` 每 2 秒认领批量流水线发 MQ → `PointsService#handleCreated` 每满 600 秒计 1 分，经 `add_points.lua` 裁剪日上限（默认 100）后落账本并 `ZINCRBY` 赛季榜；用户删除记录时，正常序写 `adjust:{id}` 负分冲正并在 `afterCommit` 执行 `HDEL` 释放当日额度；**若删除消息早于创建消息到达（乱序）**，直接写入 `sport:{id}` 0 分墓碑（`points_type=4`）占住唯一索引拦截迟到的加分消息。
-4. **每日签到与凌晨对账**：`SETBIT` 原子判重 → `BITFIELD GET u{day} 0` 一次取整月位图算连续天数 → 发放基础 1 分 + 精确命中阶梯奖（7 天 +10 / 14 天 +20 / 28 天 +40）→ 落审计表；每日 03:20 游标扫描当月审计表单向修补残缺 BitMap。
+1. **高并发秒杀全链路**：网关 2s 冷却锁 → JVM Caffeine 售罄挡板（命中且带 `requestId` 仅查 Redis 幂等键）→ `purchase_reserve.lua` 单次 RTT 原子完成幂等/限购/扣减/在途 `pending` 与回执登记（热路径零 MySQL、零活动行锁，缓存缺失 `-4` 经 `SingleFlight` 合并重建后重试一次）→ 带 Confirm 发 MQ（秒返 `QUEUING`）→ 消费端在活动行锁内 `PurchaseLedger.claim` + DB 二次限购校验 + 原子扣减 `available_stock` + 落单，提交后 `purchase_complete.lua` 清理在途并推进回执为 `READY`，同时投递 15 分钟 TTL 延迟关单队列；投递失败/死信/超时写入 `purchase_request(FAILED, dirty=1)`，由 `PurchaseRecovery` 经 `inventory_replace.lua` 按数据库绝对值并发安全校准库存。
+2. **优惠券与普通下单闭环**：运营先 `preheat` 预热、到点 `issue` 切换状态；用户抢券与秒杀共用 `PurchaseLedger` 纯 Redis 原子热路径（`purchase_reserve.lua` 预扣 + 预生成 `userCouponId` 固化有效期发 MQ，消费端 `claim` 幂等落库后 `completeInCache`，失败/超时由 `PurchaseRecovery` 按绝对值校准）；普通下单同事务完成幂等检查、算券、原子扣商品库存、落单与 `status=1→2` CAS 核销；支付与取消均以 `status=0` CAS 互斥（支付严格校验 `expire_at > CURRENT_TIMESTAMP(3)`），超时未付单由每 5 分钟游标任务逐笔事务关单并 CAS 退券。
+3. **运动打卡计分与乱序墓碑防护**：打卡/删除同事务写 `mq_outbox` → `OutboxTask` 每 2 秒认领批量流水线发 MQ → `PointsService#handleCreated` 每满 600 秒计 1 分，经 `add_points.lua` 裁剪日上限（默认 100）后落账本，并同事务登记 `board_refresh` 待刷新项、`afterCommit` 按库净积分覆盖 `ZADD` 赛季榜（`1s` 定时任务 `flushBoardChanges` 补偿）；用户删除记录时，正常序写 `adjust:{id}` 负分冲正并在 `afterCommit` 执行 `HDEL` 释放当日额度；**若删除消息早于创建消息到达（乱序）**，直接写入 `sport:{id}` 0 分墓碑（`points_type=4`）占住唯一索引拦截迟到的加分消息。
+4. **每日签到与凌晨对账**：MySQL `sport_sign_record` 唯一键（`user_id + sign_date`）防重并与签到积分（基础 1 分 + 精确命中阶梯奖 7 天 +10 / 14 天 +20 / 28 天 +40）同事务提交 → `afterCommit` 回写当月全部签到日到 Redis BitMap 加速读 → 查询用 `BITFIELD GET u{days} 0` 一次取整月位图并检测残缺回源 → 每日 03:20 游标扫描当月签到表单向修补残缺 BitMap。
 5. **赛季归档与 ZSet 容灾**：Redis 异常时写路径记 `dirtySeasons` 不回滚账本，读路径自动降级覆盖索引 SQL；恢复后加分布式锁写临时键再原子 `RENAME` 无闪烁替换；赛季结束时同事务固化前 100 名到 `sport_board`，提交后删除老赛季 ZSet。

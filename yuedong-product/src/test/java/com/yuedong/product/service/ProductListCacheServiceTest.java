@@ -80,6 +80,23 @@ class ProductListCacheServiceTest {
 
     private ProductListCacheService cacheService;
 
+    @org.junit.jupiter.api.BeforeAll
+    static void initProductTable() {
+        var config = new com.baomidou.mybatisplus.core.MybatisConfiguration();
+        var builder = new org.apache.ibatis.builder.MapperBuilderAssistant(config, "product");
+        builder.setCurrentNamespace("product");
+        com.baomidou.mybatisplus.core.metadata.TableInfoHelper.initTableInfo(builder, Product.class);
+    }
+
+    @Test
+    void oversizedCategoriesUseDatabasePagination() {
+        when(redisTemplate.opsForValue()).thenReturn(valueOperations);
+        when(productMapper.selectList(any())).thenReturn(java.util.Collections.nCopies(501, new Product()));
+        org.junit.jupiter.api.Assertions.assertNull(cacheService.getCategoryProducts(CATEGORY_ID));
+        org.junit.jupiter.api.Assertions.assertNull(cacheService.getCategoryProducts(CATEGORY_ID));
+        verify(productMapper).selectList(any());
+    }
+
     @BeforeEach
     void setUp() {
         cacheService = new ProductListCacheService(

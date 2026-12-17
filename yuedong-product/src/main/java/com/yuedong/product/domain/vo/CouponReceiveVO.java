@@ -27,4 +27,8 @@ public class CouponReceiveVO {
     private Long userCouponId;
     @JsonSerialize(using = ToStringSerializer.class)
     private Long couponId;
+
+    public String getStatus() {
+        return "QUEUING";
+    }
 }

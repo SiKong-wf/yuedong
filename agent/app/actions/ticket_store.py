@@ -1,13 +1,14 @@
-"""带签名的 Action Ticket 确认卡存储与确定性幂等执行器。
+"""Action Ticket 确认卡存储与确定性幂等执行器。
 
 设计价值：
 1. 权限分级：所有 L2 敏感写操作（运动打卡/删除、领券、下单/秒杀/支付/取消、改 HEALTH.md）
    绝不由模型直接执行，必须签发 Ticket 推送到前端由用户亲手点「确认」；
 2. 严格幂等：状态机 pending -> executing -> succeeded/cancelled/failed，天然防连点重放，
-   顺手在 AI 入口层补齐后端 sport_record 无客户端幂等号的短板；
+   运动记录按票据和子项序号去重，部分失败可继续；
 3. 零模型延迟：用户点确认后直连确定性 Python 执行器，不重跑大模型（<150ms）。
 """
 
+import asyncio
 import time
 import uuid
 from typing import Any
@@ -103,7 +104,9 @@ def hydrate_messages_action_cards(user_id: int, messages: list[dict[str, Any]]) 
             live = tickets.get(tid) if tid else None
             if live is not None:
                 merged = _public_card(live)
-                if merged["status"] == "pending" and float(live.get("expiresTs") or 0) <= now_ts:
+                if merged["status"] == "executing" and now_ts - live.get("startedTs", 0) >= 120:
+                    merged["status"] = "failed"
+                if merged["status"] in {"pending", "failed"} and float(live.get("expiresTs") or 0) <= now_ts:
                     merged["status"] = "expired"
                 updated_cards.append(merged)
             else:
@@ -155,7 +158,7 @@ async def confirm_or_cancel_ticket(
             return _public_card(card)
         if status == "cancelled":
             return _public_card(card)
-        if status == "executing":
+        if status == "executing" and time.time() - card.get("startedTs", 0) < 120:
             raise RuntimeError("该操作正在执行中，请勿重复点击")
         if float(card.get("expiresTs") or 0) < time.time():
             card["status"] = "expired"
@@ -168,18 +171,27 @@ async def confirm_or_cancel_ticket(
             _save_tickets(user_id, tickets)
             return _public_card(card)
 
-        card["status"] = "executing"
+        attempt = uuid.uuid4().hex
+        card.update(status="executing", attempt=attempt, startedTs=time.time())
         _save_tickets(user_id, tickets)
         action_type = str(card["actionType"])
         payload = dict(card.get("payload") or {})
 
     # 在锁外执行外部 HTTP / 文件写入，避免阻塞同一用户的其他读请求
     try:
-        exec_result = await _execute_action(identity, ticket_id, action_type, payload, client)
+        async def checkpoint():
+            async with user_lock(user_id):
+                current = _load_tickets(user_id)
+                if current.get(ticket_id, {}).get("attempt") != attempt:
+                    raise RuntimeError("本次任务已经由另一次确认接管")
+                current[ticket_id].update(payload=payload, startedTs=time.time())
+                _save_tickets(user_id, current)
+
+        exec_result = await _execute_action(identity, ticket_id, action_type, payload, client, checkpoint)
     except Exception as exc:
         async with user_lock(user_id):
             tickets = _load_tickets(user_id)
-            if ticket_id in tickets:
+            if tickets.get(ticket_id, {}).get("attempt") == attempt:
                 tickets[ticket_id]["status"] = "failed"
                 tickets[ticket_id]["result"] = {"error": str(exc)}
                 _save_tickets(user_id, tickets)
@@ -187,7 +199,7 @@ async def confirm_or_cancel_ticket(
 
     async with user_lock(user_id):
         tickets = _load_tickets(user_id)
-        if ticket_id in tickets:
+        if tickets.get(ticket_id, {}).get("attempt") == attempt:
             tickets[ticket_id]["status"] = "succeeded"
             tickets[ticket_id]["result"] = exec_result
             _save_tickets(user_id, tickets)
@@ -201,6 +213,7 @@ async def _execute_action(
     action_type: str,
     payload: dict[str, Any],
     client: GatewayClient,
+    checkpoint,
 ) -> dict[str, Any]:
     token = identity.token
 
@@ -208,28 +221,36 @@ async def _execute_action(
         records_to_create = payload.get("items") or []
         created_ids: list[Any] = []
         created_sports: list[str] = []
-        for item in records_to_create:
+        for index, item in enumerate(records_to_create):
+            if item.get("recordId") is not None:
+                created_ids.append(item["recordId"])
+                continue
             user_sport_id = item.get("userSportId")
             # 若目标运动还不存在，确认时自动先创建再打卡
             if not user_sport_id and item.get("createSportName"):
-                new_id = await client.post(
-                    "/api/sport/my-types",
-                    token,
-                    json_body={
-                        "name": item["createSportName"],
-                        "icon": item.get("createSportIcon") or "🏃",
-                    },
-                )
-                user_sport_id = new_id
-                created_sports.append(str(item["createSportName"]))
+                # 上次可能已经创建运动类型，但响应丢失。
+                sports = await client.get("/api/sport/my-types", token)
+                user_sport_id = next((s["id"] for s in sports or []
+                                      if s.get("name") == item["createSportName"]), None)
+                if not user_sport_id:
+                    user_sport_id = await client.post(
+                        "/api/sport/my-types", token,
+                        json_body={"name": item["createSportName"], "icon": item.get("createSportIcon") or "🏃"},
+                    )
+                    created_sports.append(str(item["createSportName"]))
+                item["userSportId"] = user_sport_id
+                await checkpoint()
             rec_id = await client.post(
                 "/api/sport/records",
                 token,
                 json_body={
                     "userSportId": int(user_sport_id),
                     "duration": int(item["durationSec"]),
+                    "requestId": f"{ticket_id}-{index}",
                 },
             )
+            item["recordId"] = rec_id
+            await checkpoint()
             created_ids.append(rec_id)
         return {
             "recordIds": created_ids,
@@ -252,21 +273,26 @@ async def _execute_action(
             "message": "健康档案 HEALTH.md 已按你的确认更新",
         }
 
-    if action_type == "coupon_receive":
-        coupon_id = int(payload["couponId"])
-        data = await client.post(f"/api/user-coupons/{coupon_id}/receive", token)
-        return {"coupon": data, "message": "优惠券领取成功"}
+    if action_type == "coupon_receive" or (action_type == "order_create" and payload.get("receiveCouponId")):
+        cid = int(payload.get("receiveCouponId") or payload["couponId"])
+        if not payload.get("userCouponId"):
+            receipt = await client.post(f"/api/user-coupons/{cid}/receive", token, params={"requestId": ticket_id})
+            payload["userCouponId"] = receipt["userCouponId"]
+            await checkpoint()
+        for delay in (0, 0.2, 0.4, 0.8, 1.6, 2.0):
+            await asyncio.sleep(delay)
+            receipt = await client.get(f"/api/user-coupons/receipts/{payload['userCouponId']}", token)
+            if receipt.get("status") == "ISSUED":
+                break
+            if receipt.get("status") == "FAILED":
+                raise GatewayError("领券失败，请重新选择优惠券")
+        else:
+            raise GatewayError("领券仍在排队，请稍后再次确认，系统会继续查询原申请")
+        if action_type == "coupon_receive":
+            return {"coupon": receipt, "message": "优惠券已到账"}
 
     if action_type == "order_create":
         user_coupon_id = payload.get("userCouponId")
-        # 支持“一键先领券再下单”
-        if not user_coupon_id and payload.get("receiveCouponId"):
-            received = await client.post(
-                f"/api/user-coupons/{int(payload['receiveCouponId'])}/receive",
-                token,
-            )
-            if isinstance(received, dict):
-                user_coupon_id = received.get("userCouponId")
         body: dict[str, Any] = {
             "productId": int(payload["productId"]),
             "quantity": int(payload.get("quantity") or 1),

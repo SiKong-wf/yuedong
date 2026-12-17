@@ -8,24 +8,25 @@
  * 各页面的 $router.push 以及 request.js 401 后的整页跳转都依赖这里的路径。
  */
 import { createRouter, createWebHistory } from 'vue-router'
-import Login from './views/Login.vue'
-import Register from './views/Register.vue'
 import MainLayout from './layouts/MainLayout.vue'
-import Dashboard from './views/Dashboard.vue'
-import SportRecords from './views/SportRecords.vue'
-import Points from './views/Points.vue'
-import Board from './views/Board.vue'
-import AdminRecords from './views/AdminRecords.vue'
-import Mall from './views/Mall.vue'
-import Orders from './views/Orders.vue'
-import MyCoupons from './views/MyCoupons.vue'
-import AdminProducts from './views/AdminProducts.vue'
-import AdminSeckill from './views/AdminSeckill.vue'
-import AdminCoupons from './views/AdminCoupons.vue'
-import AdminSeasons from './views/AdminSeasons.vue'
-import Assistant from './views/Assistant.vue'
-import Profile from './views/Profile.vue'
-import AdminUsers from './views/AdminUsers.vue'
+
+const Login = () => import('./views/Login.vue')
+const Register = () => import('./views/Register.vue')
+const Dashboard = () => import('./views/Dashboard.vue')
+const SportRecords = () => import('./views/SportRecords.vue')
+const Points = () => import('./views/Points.vue')
+const Board = () => import('./views/Board.vue')
+const AdminRecords = () => import('./views/AdminRecords.vue')
+const Mall = () => import('./views/Mall.vue')
+const Orders = () => import('./views/Orders.vue')
+const MyCoupons = () => import('./views/MyCoupons.vue')
+const AdminProducts = () => import('./views/AdminProducts.vue')
+const AdminSeckill = () => import('./views/AdminSeckill.vue')
+const AdminCoupons = () => import('./views/AdminCoupons.vue')
+const AdminSeasons = () => import('./views/AdminSeasons.vue')
+const Assistant = () => import('./views/Assistant.vue')
+const Profile = () => import('./views/Profile.vue')
+const AdminUsers = () => import('./views/AdminUsers.vue')
 
 // 路由表：登录页独立成页；其余页面作为 MainLayout 的子路由渲染在内容区
 // meta.auth 需要登录，meta.admin 需要管理员角色（普通用户会被守卫重定向到首页）

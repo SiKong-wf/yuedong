@@ -7,6 +7,8 @@
  */
 package com.yuedong.points.mapper;
 
+import org.apache.ibatis.annotations.Insert;
+import org.apache.ibatis.annotations.Delete;
 import com.baomidou.mybatisplus.core.mapper.BaseMapper;
 import com.yuedong.points.domain.entity.PointsRecord;
 import com.yuedong.points.domain.vo.PointsTypeSumVO;
@@ -24,6 +26,19 @@ import java.util.List;
  * {@code DuplicateKeyException}，业务层依赖该异常实现幂等兜底，不要在此层吞掉。
  */
 public interface PointsRecordMapper extends BaseMapper<PointsRecord> {
+
+    record Refresh(Integer seasonId, Long userId, String version) {}
+
+    @Insert("INSERT INTO board_refresh(season_id,user_id,version) VALUES(#{sid},#{uid},UUID()) "
+            + "ON DUPLICATE KEY UPDATE version=UUID()")
+    void queueRefresh(@Param("sid") Integer seasonId, @Param("uid") Long userId);
+
+    @Select("SELECT season_id,user_id,version FROM board_refresh ORDER BY updated_at LIMIT 200")
+    List<Refresh> pendingRefreshes();
+
+    @Delete("DELETE FROM board_refresh WHERE season_id=#{seasonId} AND user_id=#{userId} AND version=#{version}")
+    int acknowledge(Refresh row);
+
 
     /**
      * 按用户聚合某赛季的净积分，供榜单重建使用。

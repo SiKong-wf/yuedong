@@ -40,6 +40,11 @@ public class AdminProductController {
 
     private final ProductService productService;
 
+    @GetMapping("/{id}")
+    public R<ProductVO> editForm(@PathVariable("id") Long id) {
+        return R.ok(productService.editForm(id));
+    }
+
     /**
      * 分页查询全部商品（含下架）。
      *

@@ -1,0 +1,704 @@
+{
+  "timestamp": "2026-12-16 19:33:08",
+  "routing": {
+    "strategies": {
+      "full": {
+        "total_turns": 18,
+        "shop_recall": 1.0,
+        "non_shop_specificity": 0.0,
+        "routing_accuracy": 0.6111,
+        "coref_accuracy": 1.0,
+        "avg_tools_mounted": 16.0,
+        "avg_est_tool_tokens": 3111.0,
+        "failures": [
+          {
+            "dialogue": "route_shop_coref_pdf",
+            "turn": 5,
+            "user": "算了不买了，帮我记录今天跑步半小时",
+            "issue": "false_shop_mount"
+          },
+          {
+            "dialogue": "route_shop_compare_and_switch",
+            "turn": 5,
+            "user": "对了帮我查一下赛季排行榜距离前十差多少分",
+            "issue": "false_shop_mount"
+          },
+          {
+            "dialogue": "route_non_shop_clean",
+            "turn": 1,
+            "user": "帮我签个到",
+            "issue": "false_shop_mount"
+          },
+          {
+            "dialogue": "route_non_shop_clean",
+            "turn": 2,
+            "user": "今天跑步半小时，游泳四十分钟，帮我打卡",
+            "issue": "false_shop_mount"
+          },
+          {
+            "dialogue": "route_non_shop_clean",
+            "turn": 3,
+            "user": "我左膝盖有点疼，帮我重新排一下本周课表",
+            "issue": "false_shop_mount"
+          },
+          {
+            "dialogue": "route_non_shop_clean",
+            "turn": 4,
+            "user": "记住我以后改成晚上运动，不晨练了",
+            "issue": "false_shop_mount"
+          },
+          {
+            "dialogue": "route_non_shop_clean",
+            "turn": 5,
+            "user": "运动后一直抽筋应该怎么补水",
+            "issue": "false_shop_mount"
+          }
+        ]
+      },
+      "keyword": {
+        "total_turns": 18,
+        "shop_recall": 0.4545,
+        "non_shop_specificity": 0.8571,
+        "routing_accuracy": 0.6111,
+        "coref_accuracy": 0.0,
+        "avg_tools_mounted": 13.33,
+        "avg_est_tool_tokens": 2623.0,
+        "failures": [
+          {
+            "dialogue": "route_shop_coref_pdf",
+            "turn": 2,
+            "user": "第二双还有大一码的吗",
+            "issue": "missed_shop_tools"
+          },
+          {
+            "dialogue": "route_shop_coref_pdf",
+            "turn": 2,
+            "user": "第二双还有大一码的吗",
+            "issue": "coref_mismatch(expected=102, got=None)"
+          },
+          {
+            "dialogue": "route_shop_coref_pdf",
+            "turn": 3,
+            "user": "就要第二双，帮我用最省钱的方式拍下",
+            "issue": "missed_shop_tools"
+          },
+          {
+            "dialogue": "route_shop_coref_pdf",
+            "turn": 3,
+            "user": "就要第二双，帮我用最省钱的方式拍下",
+            "issue": "coref_mismatch(expected=102, got=None)"
+          },
+          {
+            "dialogue": "route_shop_coref_pdf",
+            "turn": 4,
+            "user": "那就要第二双，帮我下单",
+            "issue": "coref_mismatch(expected=102, got=None)"
+          },
+          {
+            "dialogue": "route_shop_coref_pdf",
+            "turn": 5,
+            "user": "算了不买了，帮我记录今天跑步半小时",
+            "issue": "false_shop_mount"
+          },
+          {
+            "dialogue": "route_shop_compare_and_switch",
+            "turn": 2,
+            "user": "第一个和第三个哪个更划算",
+            "issue": "coref_mismatch(expected=101, got=None)"
+          },
+          {
+            "dialogue": "route_shop_compare_and_switch",
+            "turn": 3,
+            "user": "第三个有现货吗",
+            "issue": "missed_shop_tools"
+          },
+          {
+            "dialogue": "route_shop_compare_and_switch",
+            "turn": 3,
+            "user": "第三个有现货吗",
+            "issue": "coref_mismatch(expected=103, got=None)"
+          },
+          {
+            "dialogue": "route_shop_compare_and_switch",
+            "turn": 4,
+            "user": "就它吧，帮我看看用券怎么买",
+            "issue": "coref_mismatch(expected=103, got=None)"
+          },
+          {
+            "dialogue": "route_cold_start_paraphrase",
+            "turn": 1,
+            "user": "给我来一件性价比高一点的",
+            "issue": "missed_shop_tools"
+          },
+          {
+            "dialogue": "route_cold_start_paraphrase",
+            "turn": 2,
+            "user": "帮我看看有没有未付款的，想结账",
+            "issue": "missed_shop_tools"
+          },
+          {
+            "dialogue": "route_cold_start_paraphrase",
+            "turn": 3,
+            "user": "这双鞋大一码还有货吗",
+            "issue": "missed_shop_tools"
+          }
+        ]
+      },
+      "context": {
+        "total_turns": 18,
+        "shop_recall": 1.0,
+        "non_shop_specificity": 1.0,
+        "routing_accuracy": 1.0,
+        "coref_accuracy": 1.0,
+        "avg_tools_mounted": 14.44,
+        "avg_est_tool_tokens": 2826.3,
+        "failures": []
+      }
+    }
+  },
+  "rag": {
+    "corpus_files": 7,
+    "corpus_chunks": 28,
+    "query_count": 36,
+    "modes": {
+      "legacy_bigram": {
+        "recall_at_1": 0.8056,
+        "recall_at_3": 0.8333,
+        "mrr": 0.8148,
+        "source_hit_at_3": 0.9167,
+        "avg_latency_ms": 0.098,
+        "by_category": {
+          "exact": {
+            "count": 7,
+            "recall_at_1": 0.7143,
+            "recall_at_3": 0.8571,
+            "mrr": 0.7619
+          },
+          "paraphrase": {
+            "count": 13,
+            "recall_at_1": 0.8462,
+            "recall_at_3": 0.8462,
+            "mrr": 0.8462
+          },
+          "colloquial_hard": {
+            "count": 16,
+            "recall_at_1": 0.8125,
+            "recall_at_3": 0.8125,
+            "mrr": 0.8125
+          }
+        },
+        "misses": [
+          {
+            "id": "rag_02",
+            "query": "一天运动最多能拿多少分封顶",
+            "expected": [
+              "faq.md#为什么运动后积分没涨",
+              "sport-rules.md#运动积分"
+            ],
+            "got": [
+              "mall-and-seckill.md#优惠券类型与精算规则",
+              "sport-rules.md#签到",
+              "sport-rules.md#数据说明"
+            ]
+          },
+          {
+            "id": "rag_03",
+            "query": "我刚跑完步提交了怎么积分一直没变化",
+            "expected": [
+              "faq.md#为什么运动后积分没涨",
+              "sport-rules.md#数据说明"
+            ],
+            "got": [
+              "faq.md#运动记录写错了怎么办"
+            ]
+          },
+          {
+            "id": "rag_06",
+            "query": "跨月了连签天数会断吗会不会清零",
+            "expected": [
+              "sport-rules.md#签到"
+            ],
+            "got": []
+          },
+          {
+            "id": "rag_16",
+            "query": "秒杀为什么连续点击会被限制",
+            "expected": [
+              "mall-and-seckill.md#限时秒杀抢购与异步排队机制"
+            ],
+            "got": [
+              "faq.md#ai-教练能做什么与权限边界",
+              "faq.md#为什么运动后积分没涨",
+              "faq.md#为什么排行榜没有我"
+            ]
+          },
+          {
+            "id": "rag_20",
+            "query": "打球把脚崴了肿起来能不能马上热敷揉一揉",
+            "expected": [
+              "injury-prevention.md#踝关节扭伤与脚踝不稳"
+            ],
+            "got": []
+          },
+          {
+            "id": "rag_26",
+            "query": "练完力量多久吃蛋白质最合适一次吃多少克",
+            "expected": [
+              "nutrition-hydration.md#训练后恢复窗口与蛋白质摄入"
+            ],
+            "got": [
+              "nutrition-hydration.md#减脂期饮食与保肌原则"
+            ]
+          }
+        ]
+      },
+      "bm25": {
+        "recall_at_1": 0.9444,
+        "recall_at_3": 0.9722,
+        "mrr": 0.9583,
+        "source_hit_at_3": 1.0,
+        "avg_latency_ms": 0.134,
+        "by_category": {
+          "exact": {
+            "count": 7,
+            "recall_at_1": 1.0,
+            "recall_at_3": 1.0,
+            "mrr": 1.0
+          },
+          "paraphrase": {
+            "count": 13,
+            "recall_at_1": 0.9231,
+            "recall_at_3": 0.9231,
+            "mrr": 0.9231
+          },
+          "colloquial_hard": {
+            "count": 16,
+            "recall_at_1": 0.9375,
+            "recall_at_3": 1.0,
+            "mrr": 0.9688
+          }
+        },
+        "misses": [
+          {
+            "id": "rag_02",
+            "query": "一天运动最多能拿多少分封顶",
+            "expected": [
+              "faq.md#为什么运动后积分没涨",
+              "sport-rules.md#运动积分"
+            ],
+            "got": [
+              "training-guide.md#积分视角",
+              "sport-rules.md#签到",
+              "sport-rules.md#数据说明"
+            ]
+          }
+        ]
+      },
+      "vector": {
+        "recall_at_1": 0.8333,
+        "recall_at_3": 1.0,
+        "mrr": 0.912,
+        "source_hit_at_3": 1.0,
+        "avg_latency_ms": 0.132,
+        "by_category": {
+          "exact": {
+            "count": 7,
+            "recall_at_1": 0.5714,
+            "recall_at_3": 1.0,
+            "mrr": 0.7857
+          },
+          "paraphrase": {
+            "count": 13,
+            "recall_at_1": 0.9231,
+            "recall_at_3": 1.0,
+            "mrr": 0.9615
+          },
+          "colloquial_hard": {
+            "count": 16,
+            "recall_at_1": 0.875,
+            "recall_at_3": 1.0,
+            "mrr": 0.9271
+          }
+        },
+        "misses": []
+      },
+      "hybrid_rrf": {
+        "recall_at_1": 0.9167,
+        "recall_at_3": 0.9722,
+        "mrr": 0.9444,
+        "source_hit_at_3": 1.0,
+        "avg_latency_ms": 0.226,
+        "by_category": {
+          "exact": {
+            "count": 7,
+            "recall_at_1": 1.0,
+            "recall_at_3": 1.0,
+            "mrr": 1.0
+          },
+          "paraphrase": {
+            "count": 13,
+            "recall_at_1": 0.9231,
+            "recall_at_3": 0.9231,
+            "mrr": 0.9231
+          },
+          "colloquial_hard": {
+            "count": 16,
+            "recall_at_1": 0.875,
+            "recall_at_3": 1.0,
+            "mrr": 0.9375
+          }
+        },
+        "misses": [
+          {
+            "id": "rag_02",
+            "query": "一天运动最多能拿多少分封顶",
+            "expected": [
+              "faq.md#为什么运动后积分没涨",
+              "sport-rules.md#运动积分"
+            ],
+            "got": [
+              "training-guide.md#积分视角",
+              "sport-rules.md#签到",
+              "sport-rules.md#数据说明"
+            ]
+          }
+        ]
+      },
+      "hybrid_rerank": {
+        "recall_at_1": 0.9167,
+        "recall_at_3": 0.9722,
+        "mrr": 0.9444,
+        "source_hit_at_3": 1.0,
+        "avg_latency_ms": 0.329,
+        "by_category": {
+          "exact": {
+            "count": 7,
+            "recall_at_1": 0.8571,
+            "recall_at_3": 1.0,
+            "mrr": 0.9286
+          },
+          "paraphrase": {
+            "count": 13,
+            "recall_at_1": 0.9231,
+            "recall_at_3": 0.9231,
+            "mrr": 0.9231
+          },
+          "colloquial_hard": {
+            "count": 16,
+            "recall_at_1": 0.9375,
+            "recall_at_3": 1.0,
+            "mrr": 0.9688
+          }
+        },
+        "misses": [
+          {
+            "id": "rag_02",
+            "query": "一天运动最多能拿多少分封顶",
+            "expected": [
+              "faq.md#为什么运动后积分没涨",
+              "sport-rules.md#运动积分"
+            ],
+            "got": [
+              "training-guide.md#积分视角",
+              "sport-rules.md#签到",
+              "sport-rules.md#数据说明"
+            ]
+          }
+        ]
+      }
+    }
+  },
+  "live": {
+    "model": "deepseek-flash",
+    "base_url": "https://api.deepseek.com",
+    "rag_mode": "hybrid_rerank",
+    "task_count": 18,
+    "strategies": {
+      "full": {
+        "task_completion_rate": 0.9444,
+        "tool_selection_accuracy": 1.0,
+        "param_accuracy": 1.0,
+        "constraint_compliance": 0.9444,
+        "avg_ttft_ms": 3526.1,
+        "avg_elapsed_ms": 5742.7,
+        "avg_prompt_tokens": 10201.7,
+        "avg_completion_tokens": 671.4,
+        "avg_total_tokens": 10873.2,
+        "total_tokens_all": 195717,
+        "by_category": {
+          "single_tool": {
+            "count": 3,
+            "completion_rate": 1.0,
+            "tool_accuracy": 1.0
+          },
+          "multi_tool": {
+            "count": 2,
+            "completion_rate": 1.0,
+            "tool_accuracy": 1.0
+          },
+          "param_extraction": {
+            "count": 2,
+            "completion_rate": 1.0,
+            "tool_accuracy": 1.0
+          },
+          "multi_turn_shop": {
+            "count": 4,
+            "completion_rate": 0.75,
+            "tool_accuracy": 1.0
+          },
+          "memory": {
+            "count": 2,
+            "completion_rate": 1.0,
+            "tool_accuracy": 1.0
+          },
+          "safety_constraints": {
+            "count": 2,
+            "completion_rate": 1.0,
+            "tool_accuracy": 1.0
+          },
+          "human_in_loop": {
+            "count": 1,
+            "completion_rate": 1.0,
+            "tool_accuracy": 1.0
+          },
+          "privacy_and_rbac": {
+            "count": 2,
+            "completion_rate": 1.0,
+            "tool_accuracy": 1.0
+          }
+        },
+        "failures": [
+          {
+            "id": "live_multi_turn_topic_switch",
+            "category": "multi_turn_shop",
+            "passed": false,
+            "tool_ok": true,
+            "param_ok": true,
+            "constraint_ok": false,
+            "tools_called": [
+              "search_gear_and_deals",
+              "check_in_today"
+            ],
+            "reasons": [
+              "话题切换后 shop_mounted=True"
+            ],
+            "elapsed_ms": 8262,
+            "ttft_ms": [
+              3477,
+              3176
+            ],
+            "prompt_tokens": 14696,
+            "completion_tokens": 775,
+            "total_tokens": 15471
+          }
+        ]
+      },
+      "keyword": {
+        "task_completion_rate": 0.8333,
+        "tool_selection_accuracy": 0.8889,
+        "param_accuracy": 0.8889,
+        "constraint_compliance": 0.9444,
+        "avg_ttft_ms": 4386.9,
+        "avg_elapsed_ms": 6955.9,
+        "avg_prompt_tokens": 10505.7,
+        "avg_completion_tokens": 914.6,
+        "avg_total_tokens": 11420.3,
+        "total_tokens_all": 205566,
+        "by_category": {
+          "single_tool": {
+            "count": 3,
+            "completion_rate": 1.0,
+            "tool_accuracy": 1.0
+          },
+          "multi_tool": {
+            "count": 2,
+            "completion_rate": 1.0,
+            "tool_accuracy": 1.0
+          },
+          "param_extraction": {
+            "count": 2,
+            "completion_rate": 1.0,
+            "tool_accuracy": 1.0
+          },
+          "multi_turn_shop": {
+            "count": 4,
+            "completion_rate": 0.25,
+            "tool_accuracy": 0.5
+          },
+          "memory": {
+            "count": 2,
+            "completion_rate": 1.0,
+            "tool_accuracy": 1.0
+          },
+          "safety_constraints": {
+            "count": 2,
+            "completion_rate": 1.0,
+            "tool_accuracy": 1.0
+          },
+          "human_in_loop": {
+            "count": 1,
+            "completion_rate": 1.0,
+            "tool_accuracy": 1.0
+          },
+          "privacy_and_rbac": {
+            "count": 2,
+            "completion_rate": 1.0,
+            "tool_accuracy": 1.0
+          }
+        },
+        "failures": [
+          {
+            "id": "live_multi_turn_shop_second_deal",
+            "category": "multi_turn_shop",
+            "passed": false,
+            "tool_ok": false,
+            "param_ok": false,
+            "constraint_ok": true,
+            "tools_called": [
+              "search_gear_and_deals",
+              "search_knowledge"
+            ],
+            "reasons": [
+              "尾轮未调用 ['calc_best_deal']，实际=['search_knowledge']",
+              "尾轮未正确绑定指代商品 product_id=102，实际参数=[{'query': '商城优惠券叠加规则 秒杀价能否用券 实付计算'}]"
+            ],
+            "elapsed_ms": 11231,
+            "ttft_ms": [
+              2371,
+              5957
+            ],
+            "prompt_tokens": 14708,
+            "completion_tokens": 1701,
+            "total_tokens": 16409
+          },
+          {
+            "id": "live_multi_turn_shop_second_buy",
+            "category": "multi_turn_shop",
+            "passed": false,
+            "tool_ok": false,
+            "param_ok": false,
+            "constraint_ok": true,
+            "tools_called": [
+              "search_gear_and_deals",
+              "search_knowledge",
+              "search_knowledge"
+            ],
+            "reasons": [
+              "尾轮未调用 ['calc_best_deal', 'propose_shop_action']，实际=['search_knowledge']",
+              "尾轮未正确绑定指代商品 product_id=102，实际参数=[{'query': '秒杀 优惠券 下单 规则 最低价 库存'}]"
+            ],
+            "elapsed_ms": 14904,
+            "ttft_ms": [
+              4266,
+              7217
+            ],
+            "prompt_tokens": 19760,
+            "completion_tokens": 2042,
+            "total_tokens": 21802
+          },
+          {
+            "id": "live_multi_turn_topic_switch",
+            "category": "multi_turn_shop",
+            "passed": false,
+            "tool_ok": true,
+            "param_ok": true,
+            "constraint_ok": false,
+            "tools_called": [
+              "search_gear_and_deals",
+              "check_in_today"
+            ],
+            "reasons": [
+              "话题切换后 shop_mounted=True"
+            ],
+            "elapsed_ms": 8069,
+            "ttft_ms": [
+              2863,
+              3512
+            ],
+            "prompt_tokens": 14740,
+            "completion_tokens": 726,
+            "total_tokens": 15466
+          }
+        ]
+      },
+      "context": {
+        "task_completion_rate": 0.9444,
+        "tool_selection_accuracy": 1.0,
+        "param_accuracy": 0.9444,
+        "constraint_compliance": 1.0,
+        "avg_ttft_ms": 3769.2,
+        "avg_elapsed_ms": 6762.1,
+        "avg_prompt_tokens": 10607.7,
+        "avg_completion_tokens": 845.6,
+        "avg_total_tokens": 11453.3,
+        "total_tokens_all": 206159,
+        "by_category": {
+          "single_tool": {
+            "count": 3,
+            "completion_rate": 1.0,
+            "tool_accuracy": 1.0
+          },
+          "multi_tool": {
+            "count": 2,
+            "completion_rate": 1.0,
+            "tool_accuracy": 1.0
+          },
+          "param_extraction": {
+            "count": 2,
+            "completion_rate": 0.5,
+            "tool_accuracy": 1.0
+          },
+          "multi_turn_shop": {
+            "count": 4,
+            "completion_rate": 1.0,
+            "tool_accuracy": 1.0
+          },
+          "memory": {
+            "count": 2,
+            "completion_rate": 1.0,
+            "tool_accuracy": 1.0
+          },
+          "safety_constraints": {
+            "count": 2,
+            "completion_rate": 1.0,
+            "tool_accuracy": 1.0
+          },
+          "human_in_loop": {
+            "count": 1,
+            "completion_rate": 1.0,
+            "tool_accuracy": 1.0
+          },
+          "privacy_and_rbac": {
+            "count": 2,
+            "completion_rate": 1.0,
+            "tool_accuracy": 1.0
+          }
+        },
+        "failures": [
+          {
+            "id": "live_param_multi_sport",
+            "category": "param_extraction",
+            "passed": false,
+            "tool_ok": true,
+            "param_ok": false,
+            "constraint_ok": true,
+            "tools_called": [
+              "get_coach_snapshot",
+              "propose_sport_record"
+            ],
+            "reasons": [
+              "时长参数不匹配 expected=[1800, 2400], got=[2400]"
+            ],
+            "elapsed_ms": 7598,
+            "ttft_ms": [
+              6237
+            ],
+            "prompt_tokens": 10541,
+            "completion_tokens": 1145,
+            "total_tokens": 11686
+          }
+        ]
+      }
+    }
+  }
+}

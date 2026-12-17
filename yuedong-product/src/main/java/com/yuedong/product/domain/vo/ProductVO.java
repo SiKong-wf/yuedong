@@ -31,4 +31,5 @@ public class ProductVO {
     private Integer sold;
     private String coverUrl;
     private Integer status;
+    private String detail;
 }

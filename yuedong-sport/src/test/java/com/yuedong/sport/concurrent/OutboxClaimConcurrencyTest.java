@@ -49,6 +49,20 @@ class OutboxClaimConcurrencyTest {
     @Autowired
     private MqOutboxMapper outboxMapper;
     @Autowired
+    private com.yuedong.sport.task.OutboxTask outboxTask;
+
+    @Test
+    void lateConfirmCannotCompleteAnotherLease() {
+        long id = insertPending();
+        assertEquals(1, outboxMapper.claim(id, -10, "old"));
+        outboxMapper.recoverStuck();
+        assertEquals(1, outboxMapper.claim(id, 60, "new"));
+        org.springframework.test.util.ReflectionTestUtils.invokeMethod(outboxTask, "markSentBatch", List.of(id), "old");
+        assertEquals("new", outboxMapper.selectById(id).getClaimToken());
+        org.springframework.test.util.ReflectionTestUtils.invokeMethod(outboxTask, "markSentBatch", List.of(id), "new");
+        assertEquals(1, outboxMapper.selectById(id).getStatus());
+    }
+    @Autowired
     private JdbcTemplate jdbcTemplate;
 
     @AfterEach
@@ -66,7 +80,7 @@ class OutboxClaimConcurrencyTest {
         AtomicInteger claimed = new AtomicInteger();
 
         runConcurrently(5, i -> {
-            if (outboxMapper.claim(id, 60) == 1) {
+            if (outboxMapper.claim(id, 60, UUID.randomUUID().toString()) == 1) {
                 claimed.incrementAndGet();
             }
         });
@@ -86,7 +100,7 @@ class OutboxClaimConcurrencyTest {
         AtomicInteger claimed = new AtomicInteger();
 
         runConcurrently(2, i -> {
-            if (outboxMapper.claim(targets[i], 60) == 1) {
+            if (outboxMapper.claim(targets[i], 60, UUID.randomUUID().toString()) == 1) {
                 claimed.incrementAndGet();
             }
         });

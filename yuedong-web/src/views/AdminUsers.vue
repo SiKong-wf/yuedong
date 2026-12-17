@@ -114,10 +114,13 @@
 </template>
 
 <script setup>
+import {
+  ElButton, ElInput, ElMessage, ElOption, ElPagination, ElSelect,
+  ElTable, ElTableColumn, ElTag
+} from 'element-plus'
 // 用户管理组件职责：按关键字、角色、状态分页查询用户，并支持启用/禁用与角色切换。
 // 关键状态：users（当前页用户）、filters（关键字/角色/状态）、page（分页参数）。
 import { computed, onMounted, reactive, ref } from 'vue'
-import { ElMessage } from 'element-plus'
 import { getAdminUsers, updateUserRole, updateUserStatus } from '../api'
 import { useAuthStore } from '../store'
 import UserAvatar from '../components/UserAvatar.vue'

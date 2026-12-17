@@ -96,6 +96,50 @@ class OrderServiceCacheInvalidationTest {
     }
 
     @Test
+    void rejectingOverflowPreventsNegativeOrderTotals() {
+        org.junit.jupiter.api.Assertions.assertThrows(com.yuedong.common.exception.BizException.class,
+                () -> OrderService.checkedTotal(1_200_000_000, 2));
+    }
+
+    @Test
+    void cancellationMustReportConcurrentPayment() {
+        SportOrder order = new SportOrder();
+        order.setId(3006L);
+        order.setUserId(1L);
+        order.setStatus(0);
+        when(orderMapper.selectById(3006L)).thenReturn(order);
+        SportOrder paid = new SportOrder();
+        paid.setStatus(1);
+        when(orderMapper.lockById(3006L)).thenReturn(paid);
+        org.junit.jupiter.api.Assertions.assertThrows(com.yuedong.common.exception.BizException.class,
+                () -> orderService.cancel(3006L));
+        verify(productMapper, never()).incrStock(any(), org.mockito.ArgumentMatchers.anyInt());
+    }
+
+    @Test
+    void cancelledOrderCannotLoseItsCoupon() {
+        SportOrder order = new SportOrder();
+        order.setId(3007L);
+        order.setUserId(1L);
+        order.setStatus(0);
+        order.setCouponIds("42");
+        when(orderMapper.selectById(3007L)).thenReturn(order);
+        when(orderMapper.update(isNull(), any())).thenReturn(1);
+        SportOrderItem item = new SportOrderItem();
+        item.setProductId(1001L);
+        item.setQuantity(1);
+        when(orderItemMapper.selectList(any())).thenReturn(List.of(item));
+        when(productMapper.incrStock(1001L, 1)).thenReturn(1);
+        var coupon = new com.yuedong.product.domain.entity.UserCoupon();
+        coupon.setId(42L);
+        coupon.setUserId(1L);
+        when(userCouponMapper.selectById(42L)).thenReturn(coupon);
+        org.junit.jupiter.api.Assertions.assertThrows(com.yuedong.common.exception.BizException.class,
+                () -> orderService.cancel(3007L));
+        verify(userCouponMapper).update(isNull(), any());
+    }
+
+    @Test
     void createShouldEvictCategoryOnlyAfterCommit() {
         when(orderMapper.selectOne(any())).thenReturn(null);
         when(productMapper.selectById(1001L)).thenReturn(product(1001L, 1L));
@@ -155,14 +199,15 @@ class OrderServiceCacheInvalidationTest {
         item.setProductId(1001L);
         item.setQuantity(2);
         when(orderItemMapper.selectList(any())).thenReturn(List.of(item));
-
+        when(seckillProductMapper.incrStock(88L, 2)).thenReturn(1);
         orderService.cancel(3002L);
 
         verify(seckillProductMapper).incrStock(88L, 2);
         verify(productMapper, never()).incrStock(any(), org.mockito.ArgumentMatchers.anyInt());
-        verify(seckillCacheService, never()).rollback(any(), any(), org.mockito.ArgumentMatchers.anyInt());
+        verify(orderMapper).markCancelled(order);
+        verify(seckillCacheService, never()).clearLocalSoldOut(any());
         commit();
-        verify(seckillCacheService).rollback(88L, 1L, 2);
+        verify(seckillCacheService).clearLocalSoldOut(88L);
     }
 
     @Test
@@ -174,11 +219,14 @@ class OrderServiceCacheInvalidationTest {
         order.setStatus(0);
         when(orderMapper.selectById(3003L)).thenReturn(order);
         when(orderMapper.update(isNull(), any())).thenReturn(0);
-
+        SportOrder cancelled = new SportOrder();
+        cancelled.setStatus(2);
+        when(orderMapper.lockById(3003L)).thenReturn(cancelled);
         orderService.cancel(3003L);
 
         verify(seckillProductMapper, never()).incrStock(any(), org.mockito.ArgumentMatchers.anyInt());
-        verify(seckillCacheService, never()).rollback(any(), any(), org.mockito.ArgumentMatchers.anyInt());
+        verify(orderMapper, never()).markCancelled(any());
+        verify(seckillCacheService, never()).clearLocalSoldOut(any());
     }
 
     @Test
@@ -193,7 +241,8 @@ class OrderServiceCacheInvalidationTest {
         closed.setUserId(1L);
         closed.setStatus(2);
 
-        when(orderMapper.selectById(3004L)).thenReturn(pending).thenReturn(closed);
+        when(orderMapper.selectById(3004L)).thenReturn(pending);
+        when(orderMapper.lockById(3004L)).thenReturn(closed);
         when(orderMapper.update(isNull(), any())).thenReturn(0);
 
         org.junit.jupiter.api.Assertions.assertThrows(
@@ -215,12 +264,14 @@ class OrderServiceCacheInvalidationTest {
         item.setProductId(1001L);
         item.setQuantity(1);
         when(orderItemMapper.selectList(any())).thenReturn(List.of(item));
-
+        pending.setExpireAt(java.time.LocalDateTime.now().minusMinutes(1));
+        when(seckillProductMapper.incrStock(88L, 1)).thenReturn(1);
         orderService.closeTimeoutSeckillOrder(3005L);
 
         verify(seckillProductMapper).incrStock(88L, 1);
         commit();
-        verify(seckillCacheService).rollback(88L, 1L, 1);
+        verify(orderMapper).markCancelled(pending);
+        verify(seckillCacheService).clearLocalSoldOut(88L);
     }
 
     @Test

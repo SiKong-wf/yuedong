@@ -104,6 +104,11 @@ async def set_incognito(user_id: int, conv_id: str, incognito: bool) -> dict[str
         rows = _load_index(user_id)
         for row in rows:
             if row.get("id") == clean_id:
+                if row.get("incognito") != bool(incognito):
+                    row["modeStartSeq"] = int(row.get("lastSeq") or 0)
+                    if row.get("incognito"):
+                        row["legacyPrivateUntil"] = row["modeStartSeq"]
+                    row.update(compactSummary="", compactUntilSeq=0, taskState=None)
                 row["incognito"] = bool(incognito)
                 _save_index(user_id, rows)
                 return dict(row)
@@ -136,24 +141,53 @@ def list_messages(
     *,
     after_seq: int = 0,
     limit: int = 100,
+    oldest_first: bool = False,
+    exclude_private: bool = False,
 ) -> list[dict[str, Any]]:
     """按 seq 升序读取单会话消息。"""
     path = _jsonl_path(user_id, conv_id)
     if not path.exists():
         return []
-    items: list[dict[str, Any]] = []
-    with open(path, "r", encoding="utf-8") as fh:
-        for line in fh:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                obj = json.loads(line)
-            except ValueError:
-                continue
-            if int(obj.get("seq") or 0) > after_seq:
-                items.append(obj)
-    return items[-max(1, min(limit, 500)) :]
+    count = max(1, min(limit, 500))
+    conv = get_conversation(user_id, conv_id) or {}
+    legacy_private = int(conv.get("legacyPrivateUntil") or 0)
+    items = []
+    for line in _lines(path, reverse=not oldest_first):
+        try:
+            obj = json.loads(line)
+        except ValueError:
+            continue
+        seq = int(obj.get("seq") or 0)
+        if seq <= after_seq:
+            if not oldest_first:
+                break
+            continue
+        if exclude_private and obj.get("incognito", seq <= legacy_private):
+            continue
+        items.append(obj)
+        if len(items) >= count:
+            break
+    return items if oldest_first else items[::-1]
+
+
+def _lines(path: Path, *, reverse: bool):
+    """尾页按块倒读，先拼接完整的行再解析 UTF-8。"""
+    with path.open("rb") as fh:
+        if not reverse:
+            yield from fh
+            return
+        pos = fh.seek(0, 2)
+        suffix = b""
+        while pos:
+            size = min(pos, 65536)
+            pos -= size
+            fh.seek(pos)
+            parts = (fh.read(size) + suffix).split(b"\n")
+            suffix = parts[0]
+            yield from reversed(parts[1:])
+        if suffix:
+            yield suffix
+
 
 
 async def append_message(
@@ -188,6 +222,14 @@ async def append_message(
         if target is None:
             raise KeyError(f"会话不存在：{clean_id}")
 
+        if role == "user" and client_message_id:
+            for raw in _lines(_jsonl_path(user_id, clean_id), reverse=True) if _jsonl_path(user_id, clean_id).exists() else ():
+                if not raw.strip():
+                    continue
+                previous = json.loads(raw)
+                if previous.get("clientMessageId") == client_message_id:
+                    from .sandbox import ConversationBusyError
+                    raise ConversationBusyError("该消息已收到，请刷新会话查看结果")
         next_seq = int(target.get("lastSeq") or 0) + 1
         msg = {
             "id": next_seq,
@@ -199,6 +241,7 @@ async def append_message(
             "notices": notices or [],
             "actionCards": action_cards or [],
             "clientMessageId": client_message_id,
+            "incognito": bool(target.get("incognito")),
             "elapsedMs": int(elapsed_ms) if elapsed_ms is not None else None,
             "usage": usage or None,
             "createdAt": now,
@@ -227,6 +270,21 @@ async def update_compaction(user_id: int, conv_id: str, summary: str, until_seq:
             if row.get("id") == clean_id:
                 row["compactSummary"] = (summary or "").strip()[:2400]
                 row["compactUntilSeq"] = int(until_seq)
+                _save_index(user_id, rows)
+                return
+
+
+async def update_task_state(user_id: int, conv_id: str, task_state: dict[str, Any] | None) -> None:
+    """持久化会话级任务态（如活跃商城领域、候选商品有序列表与已选商品），用于多轮指代工具路由。"""
+    clean_id = validate_conv_id(conv_id)
+    async with user_lock(user_id):
+        rows = _load_index(user_id)
+        for row in rows:
+            if row.get("id") == clean_id:
+                if task_state:
+                    row["taskState"] = task_state
+                else:
+                    row.pop("taskState", None)
                 _save_index(user_id, rows)
                 return
 

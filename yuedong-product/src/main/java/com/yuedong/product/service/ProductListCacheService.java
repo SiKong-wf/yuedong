@@ -63,6 +63,10 @@ public class ProductListCacheService {
     /**
      * 本 JVM 内避免同一分类重复提交异步任务；跨 JVM 由 Redisson 锁保证只有一个重建任务执行。
      */
+    private static final int MAX_CACHED_PRODUCTS = 500;
+    private final Cache<Long, Boolean> pagedCategories = Caffeine.newBuilder()
+            .maximumSize(1_000).expireAfterWrite(Duration.ofMinutes(1)).build();
+    private final SingleFlight<List<ProductVO>> coldLoads = new SingleFlight<>();
     private final Set<Long> rebuildingCategories = ConcurrentHashMap.newKeySet();
     /** 分类商品列表本地缓存（TTL 5 秒，减少逻辑过期缓存的高频 JSON 反序列化开销）。 */
     private final Cache<Long, List<ProductVO>> localListCache = Caffeine.newBuilder()
@@ -91,7 +95,9 @@ public class ProductListCacheService {
      * <p>新鲜缓存直接返回；逻辑过期时返回旧值并异步重建；缓存不存在时同步回源 MySQL 并回填，
      * 避免冷启动时当前请求和异步任务重复查询数据库。</p>
      */
+    // 超过缓存上限返回 null，调用方走数据库分页，空列表仍表示空分类。
     public List<ProductVO> getCategoryProducts(Long categoryId) {
+        if (pagedCategories.getIfPresent(categoryId) != null) return null;
         List<ProductVO> local = localListCache.getIfPresent(categoryId);
         if (local != null) {
             return local;
@@ -99,11 +105,14 @@ public class ProductListCacheService {
         String key = categoryKey(categoryId);
         CategoryProductCache cache = readCache(key);
         if (cache == null) {
-            List<ProductVO> products = loadFromDatabase(categoryId);
-            writeCache(categoryId, products);
-            List<ProductVO> snapshot = List.copyOf(products);
-            localListCache.put(categoryId, snapshot);
-            return snapshot;
+            return coldLoads.load(categoryId, () -> {
+                List<ProductVO> products = loadFromDatabase(categoryId);
+                if (products == null) return null;
+                writeCache(categoryId, products);
+                List<ProductVO> snapshot = List.copyOf(products);
+                localListCache.put(categoryId, snapshot);
+                return snapshot;
+            });
         }
         if (cache.getExpireAt() > System.currentTimeMillis()) {
             List<ProductVO> snapshot = cache.getData() == null ? List.of() : List.copyOf(cache.getData());
@@ -121,6 +130,7 @@ public class ProductListCacheService {
      * 删除分类商品缓存；商品新增、编辑、上下架、换分类或订单库存变化后在事务提交后调用。
      */
     public void evictCategory(Long categoryId) {
+        pagedCategories.invalidate(categoryId);
         localListCache.invalidate(categoryId);
         deleteQuietly(categoryKey(categoryId));
     }
@@ -154,6 +164,7 @@ public class ProductListCacheService {
                 return;
             }
             List<ProductVO> products = loadFromDatabase(categoryId);
+            if (products == null) return;
             writeCache(categoryId, products);
             localListCache.put(categoryId, List.copyOf(products));
         } catch (Exception e) {
@@ -228,12 +239,20 @@ public class ProductListCacheService {
         List<Product> products = productMapper.selectList(new LambdaQueryWrapper<Product>()
                 .eq(Product::getCategoryId, categoryId)
                 .eq(Product::getStatus, 1)
-                .orderByDesc(Product::getCreateTime));
+                .select(Product.class, column -> !"detail".equals(column.getProperty()))
+                .orderByDesc(Product::getCreateTime, Product::getId)
+                .last("LIMIT " + (MAX_CACHED_PRODUCTS + 1)));
+        if (products.size() > MAX_CACHED_PRODUCTS) {
+            pagedCategories.put(categoryId, true);
+            localListCache.invalidate(categoryId);
+            deleteQuietly(categoryKey(categoryId));
+            return null;
+        }
         ProductCategory category = categoryMapper.selectById(categoryId);
         String categoryName = category == null ? null : category.getName();
         return products.stream().map(product -> {
             ProductVO vo = new ProductVO();
-            BeanUtils.copyProperties(product, vo);
+            BeanUtils.copyProperties(product, vo, "detail");
             vo.setCategoryName(categoryName);
             return vo;
         }).toList();

@@ -38,17 +38,17 @@ public interface MqOutboxMapper extends BaseMapper<MqOutbox> {
      *
      * @return 1 表示认领成功（本次由我发送）；0 表示已被其它实例抢先
      */
-    @Update("UPDATE mq_outbox SET status = 3, "
+    @Update("UPDATE mq_outbox SET status = 3, claim_token = #{token}, "
             + "next_retry_at = DATE_ADD(NOW(), INTERVAL #{leaseSeconds} SECOND) "
             + "WHERE id = #{id} AND status = 0")
-    int claim(@Param("id") Long id, @Param("leaseSeconds") int leaseSeconds);
+    int claim(@Param("id") Long id, @Param("leaseSeconds") int leaseSeconds, @Param("token") String token);
 
     /**
      * 回收超时的「发送中」：实例在发送途中崩溃时，行会停在 3，租约到期后回到待发。
      *
      * @return 回收条数
      */
-    @Update("UPDATE mq_outbox SET status = 0, next_retry_at = NULL "
+    @Update("UPDATE mq_outbox SET status = 0, claim_token = NULL, next_retry_at = NULL "
             + "WHERE status = 3 AND next_retry_at IS NOT NULL AND next_retry_at < NOW()")
     int recoverStuck();
 

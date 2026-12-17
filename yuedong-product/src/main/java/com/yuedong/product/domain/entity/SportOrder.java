@@ -42,6 +42,7 @@ public class SportOrder {
     private Long seckillId;
     private Integer status;
     private LocalDateTime payTime;
+    private LocalDateTime expireAt;
     private LocalDateTime closeTime;
     private LocalDateTime createTime;
     private LocalDateTime updateTime;

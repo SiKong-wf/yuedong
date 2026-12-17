@@ -7,9 +7,10 @@ from typing import Any
 from ..actions.ticket_store import create_ticket
 from ..auth import UserIdentity
 from ..config import settings
-from ..engine.hooks import evaluate_sport_duration
+from ..engine.hooks import check_sport_record_batch, evaluate_sport_duration
 from ..gateway_client import GatewayClient, GatewayError, gateway_client
-from ..workspace.plan_store import read_plan, reconcile_plan_with_records
+from ..rag.retriever import search_knowledge_chunks
+from ..workspace.plan_store import fetch_records, read_plan, week_start_for, reconcile_plan_with_records
 
 
 def _next_sign_milestone(continuous_days: int, signed_today: bool, now: datetime) -> dict[str, Any]:
@@ -43,7 +44,10 @@ def _extract_today_sport_points(today_data: Any) -> tuple[int, int]:
         return 0, 100
     for item in today_data.get("items") or []:
         if isinstance(item, dict) and item.get("type") == 1:
-            return int(item.get("points") or 0), int(item.get("maxPoints") or 100)
+            net = today_data.get("sportNetPoints")
+            if net is None:
+                net = sum(int(i.get("points") or 0) for i in today_data["items"] if i.get("type") in (1, 4))
+            return max(0, int(net)), int(item.get("maxPoints", 100))
     return 0, 100
 
 
@@ -57,15 +61,13 @@ async def get_coach_snapshot(
     token = identity.token
     days = max(1, min(int(days or 7), 90))
     now = datetime.now()
-    begin_time = (now - timedelta(days=days)).strftime("%Y-%m-%d 00:00:00")
+    plan = read_plan(identity.user_id)
+    start = week_start_for(plan, now)
+    begin = (now - timedelta(days=days - 1)).replace(hour=0, minute=0, second=0, microsecond=0)
 
     results = await asyncio.gather(
         client.get("/api/sport/my-types", token, params={"all": "false"}),
-        client.get(
-            "/api/sport/records/page",
-            token,
-            params={"pageNo": 1, "pageSize": 30, "beginTime": begin_time},
-        ),
+        fetch_records(client, token, begin, now),
         client.get("/api/points/today", token),
         client.get("/api/sign-records", token),
         client.get("/api/boards/total/my-rank", token),
@@ -96,8 +98,13 @@ async def get_coach_snapshot(
     continuous_days = int((sign_info or {}).get("continuousDays") or 0) if isinstance(sign_info, dict) else 0
 
     sport_pts_today, sport_daily_cap = _extract_today_sport_points(today_points)
-    plan = read_plan(identity.user_id)
-    plan_progress = reconcile_plan_with_records(plan, records, now=now)
+    plan_records = records
+    if start < begin or start > now:
+        try:
+            plan_records = (await fetch_records(client, token, start, start + timedelta(days=6)))["list"]
+        except GatewayError:
+            warnings.append("课表打卡进度暂不可用")
+    plan_progress = reconcile_plan_with_records(plan, plan_records, now=now)
 
     return {
         "mySports": [
@@ -164,12 +171,18 @@ async def get_leaderboard_gap(
 
     # 确定对比目标行
     goal_rank = int(target_rank) if target_rank else (max(1, int(my_rank) - 1) if my_rank and int(my_rank) <= size else min(10, len(items)))
-    target_entry = next((x for x in items if x.get("rank") == goal_rank), items[-1] if items else None)
+    candidates = items
+    if goal_rank > size:
+        page = await client.get("/api/boards/total", identity.token, params={
+            "pageNo": (goal_rank - 1) // size + 1, "pageSize": size, "seasonId": board.get("seasonId"),
+        })
+        candidates = (page or {}).get("list") or []
+    target_entry = next((x for x in candidates if x.get("rank") == goal_rank), None)
 
     gap_info: dict[str, Any] = {}
     if target_entry is not None:
         target_pts = int(target_entry.get("points") or 0)
-        diff = max(0, target_pts - my_points + 1) if (my_rank is None or int(my_rank) > int(target_entry.get("rank") or 0)) else 0
+        diff = max(0, target_pts - my_points + 1) if (not my_rank or int(my_rank) > int(target_entry.get("rank") or 0)) else 0
         gap_info = {
             "targetRank": target_entry.get("rank"),
             "targetNickname": target_entry.get("nickname"),
@@ -241,6 +254,8 @@ async def propose_sport_record(
     record_id: int | None = None,
     record_label: str = "",
     gw: GatewayClient | None = None,
+    user_message: str = "",
+    turn_sport_seconds: dict[str, int] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any] | None]:
     """L2 敏感写：签发「提交运动打卡」或「删除运动记录」确认卡。"""
     client = gw or gateway_client
@@ -299,6 +314,8 @@ async def propose_sport_record(
         if not eval_res["valid"]:
             return {"error": eval_res["error"]}, None
 
+        if not sport_name:
+            return {"error": "请指定运动名称"}, None
         matched = by_name.get(sport_name.lower())
         if matched is None:
             for k, val in by_name.items():
@@ -330,6 +347,20 @@ async def propose_sport_record(
         if eval_res["tip"]:
             tips.append(f"{entry['sportName']}：{eval_res['tip']}")
 
+    # Pre-Write 确定性防拆单 / 防擅自截断硬拦截
+    batch_block = check_sport_record_batch(
+        ticket_items,
+        user_message=user_message,
+        prior_turn_seconds=turn_sport_seconds,
+    )
+    if batch_block is not None:
+        return batch_block, None
+
+    if turn_sport_seconds is not None:
+        for item in ticket_items:
+            key = str(item.get("userSportId") or str(item.get("sportName") or "").strip().lower())
+            turn_sport_seconds[key] = turn_sport_seconds.get(key, 0) + int(item.get("durationSec") or 0)
+
     total_expected = sum(i["expectedPoints"] for i in ticket_items)
     summary_names = " + ".join(f"{i['sportName']} {i['minutes']}分钟" for i in ticket_items)
     card = await create_ticket(
@@ -349,36 +380,12 @@ async def propose_sport_record(
     }, card
 
 
-def search_knowledge(query: str, limit: int = 3) -> dict[str, Any]:
-    """轻量零向量静态知识检索：按 Markdown 标题分段匹配 agent/knowledge/*.md。"""
-    q = (query or "").strip().lower()
-    if not q or not settings.knowledge_path.exists():
-        return {"chunks": []}
-
-    bigrams = {q[i : i + 2] for i in range(max(0, len(q) - 1)) if not q[i : i + 2].isspace()}
-    scored: list[tuple[float, str, str]] = []
-
-    for md_file in sorted(settings.knowledge_path.glob("*.md")):
-        text = md_file.read_text(encoding="utf-8")
-        # 按二级标题切段，避免硬切破坏表格与列表
-        sections = [sec.strip() for sec in text.split("\n## ") if sec.strip()]
-        for idx, sec in enumerate(sections):
-            chunk = sec if idx == 0 else f"## {sec}"
-            lower_chunk = chunk.lower()
-            if q in lower_chunk:
-                score = 2.0
-            elif bigrams:
-                hits = sum(1 for bg in bigrams if bg in lower_chunk)
-                score = hits / len(bigrams)
-            else:
-                score = 0.0
-            if score >= 0.15:
-                scored.append((score, md_file.name, chunk[:1200]))
-
-    scored.sort(key=lambda x: x[0], reverse=True)
-    return {
-        "chunks": [
-            {"source": src, "content": content, "score": round(score, 3)}
-            for score, src, content in scored[: max(1, min(limit, 5))]
-        ]
-    }
+def search_knowledge(query: str, limit: int = 3, mode: str | None = None) -> dict[str, Any]:
+    """混合知识检索：Markdown 标题分块 → BM25 + 语义向量双路召回 → RRF 融合 → 交叉特征精排（带引用来源）。"""
+    effective_mode = mode or settings.rag_mode
+    return search_knowledge_chunks(
+        settings.knowledge_path,
+        query,
+        limit=limit,
+        mode=effective_mode,
+    )

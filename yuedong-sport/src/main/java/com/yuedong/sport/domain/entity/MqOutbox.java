@@ -40,6 +40,7 @@ public class MqOutbox {
     @TableId(type = IdType.AUTO)
     private Long id;
     private String eventId;
+    private String claimToken;
     private String exchange;
     private String routingKey;
     private String payload;

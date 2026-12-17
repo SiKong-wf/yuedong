@@ -16,4 +16,6 @@ import com.yuedong.points.domain.entity.Season;
  * <p>约束：表上 {@code uk_name} 唯一索引是并发创建同名赛季的唯一保障，插入冲突由业务层转换为业务异常。
  */
 public interface SeasonMapper extends BaseMapper<Season> {
+    @org.apache.ibatis.annotations.Select("SELECT id FROM season_calendar WHERE id=1 FOR UPDATE")
+    int lockCalendar();
 }

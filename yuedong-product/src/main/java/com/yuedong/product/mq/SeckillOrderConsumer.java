@@ -6,6 +6,7 @@
  */
 package com.yuedong.product.mq;
 
+import com.yuedong.product.service.PurchaseLedger;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.yuedong.product.config.RabbitConfig;
 import com.yuedong.product.domain.dto.SeckillOrderMessage;
@@ -15,13 +16,11 @@ import com.yuedong.product.mapper.SeckillProductMapper;
 import com.yuedong.product.mapper.SportOrderItemMapper;
 import com.yuedong.product.mapper.SportOrderMapper;
 import com.yuedong.product.service.OrderService;
-import com.yuedong.product.service.SeckillCacheService;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.amqp.AmqpRejectAndDontRequeueException;
 import org.springframework.amqp.rabbit.annotation.RabbitListener;
 import org.springframework.amqp.rabbit.core.RabbitTemplate;
-import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.support.TransactionTemplate;
 
@@ -38,10 +37,12 @@ public class SeckillOrderConsumer {
     private final SeckillProductMapper seckillProductMapper;
     private final SportOrderMapper orderMapper;
     private final SportOrderItemMapper orderItemMapper;
-    private final SeckillCacheService seckillCacheService;
+    private final PurchaseLedger ledger;
     private final OrderService orderService;
     private final RabbitTemplate rabbitTemplate;
     private final TransactionTemplate transactionTemplate;
+    @org.springframework.beans.factory.annotation.Value("${yuedong.seckill.pay-timeout-ms:900000}")
+    private long payTimeoutMs = 900_000L;
 
     /**
      * 消费秒杀下单消息：幂等检查 → DB 限购校验 → 原子扣减秒杀库存 → 创建订单与明细 → 投递延迟关单。
@@ -66,9 +67,15 @@ public class SeckillOrderConsumer {
         }
         log.error("秒杀订单消息进入死信队列，执行 Redis 反向补偿：orderId={}, seckillId={}, userId={}, qty={}",
                 msg.getOrderId(), msg.getSeckillId(), msg.getUserId(), msg.getQuantity());
-        seckillCacheService.rollback(msg.getSeckillId(), msg.getUserId(), msg.getQuantity());
-        if (msg.getOrderId() != null && seckillCacheService.readOrderFailReason(msg.getOrderId()) == null) {
-            seckillCacheService.markOrderFailed(msg.getOrderId(), "系统繁忙，下单未成功，名额已释放");
+        if (msg.getOrderId() != null) {
+            if (msg.getSeckillId() != null && msg.getUserId() != null) {
+                int qty = msg.getQuantity() == null || msg.getQuantity() <= 0 ? 1 : msg.getQuantity();
+                ledger.fail(new PurchaseLedger.Request(
+                        msg.getOrderId(), PurchaseLedger.SALE, msg.getUserId(),
+                        msg.getRequestId(), msg.getSeckillId(), qty, false), "下单未成功，正在校准库存");
+            } else {
+                ledger.fail(msg.getOrderId(), "下单未成功，正在校准库存");
+            }
         }
     }
 
@@ -93,11 +100,18 @@ public class SeckillOrderConsumer {
      */
     public void handleOrderCreate(SeckillOrderMessage msg) {
         boolean[] shouldSendDelayClose = {false};
+        boolean[] claimed = {false};
         transactionTemplate.executeWithoutResult(status -> {
+            if (!ledger.claim(PurchaseLedger.SALE, msg.getSeckillId(), msg.getUserId(),
+                    msg.getOrderId(), msg.getRequestId(), msg.getQuantity())) return;
+            claimed[0] = true;
             SportOrder existed = orderMapper.selectOne(new LambdaQueryWrapper<SportOrder>()
                     .eq(SportOrder::getUserId, msg.getUserId())
                     .eq(SportOrder::getRequestId, msg.getRequestId()));
             if (existed != null) {
+                if (!msg.getOrderId().equals(existed.getId())) {
+                    throw new AmqpRejectAndDontRequeueException("请求号已用于其他订单");
+                }
                 if (Integer.valueOf(0).equals(existed.getStatus())) {
                     shouldSendDelayClose[0] = true;
                 }
@@ -108,18 +122,16 @@ public class SeckillOrderConsumer {
             if (msg.getPerUserLimit() != null && msg.getPerUserLimit() > 0
                     && bought + msg.getQuantity() > msg.getPerUserLimit()) {
                 String reason = "超出秒杀每人限购数量";
-                seckillCacheService.markOrderFailed(msg.getOrderId(), reason);
                 throw new AmqpRejectAndDontRequeueException(reason);
             }
 
             int updated = seckillProductMapper.decrStock(msg.getSeckillId(), msg.getQuantity());
             if (updated == 0) {
                 String reason = "秒杀库存不足或活动已结束";
-                seckillCacheService.markOrderFailed(msg.getOrderId(), reason);
                 throw new AmqpRejectAndDontRequeueException(reason);
             }
 
-            int total = msg.getSeckillPrice() * msg.getQuantity();
+            int total = OrderService.checkedTotal(msg.getSeckillPrice(), msg.getQuantity());
             SportOrder order = new SportOrder();
             order.setId(msg.getOrderId());
             order.setOrderNo(orderNo(msg.getOrderId()));
@@ -130,25 +142,9 @@ public class SeckillOrderConsumer {
             order.setDiscountAmount(0);
             order.setPayAmount(total);
             order.setStatus(0);
-            try {
-                orderMapper.insert(order);
-            } catch (DuplicateKeyException e) {
-                // 仅当订单主键或幂等 requestId 已存在时视作重复投递幂等结束；其他唯一约束异常继续抛出触发重试/死信补偿
-                SportOrder dup = orderMapper.selectById(msg.getOrderId());
-                if (dup == null) {
-                    dup = orderMapper.selectOne(new LambdaQueryWrapper<SportOrder>()
-                            .eq(SportOrder::getUserId, msg.getUserId())
-                            .eq(SportOrder::getRequestId, msg.getRequestId()));
-                }
-                if (dup != null) {
-                    status.setRollbackOnly();
-                    if (Integer.valueOf(0).equals(dup.getStatus())) {
-                        shouldSendDelayClose[0] = true;
-                    }
-                    return;
-                }
-                throw e;
-            }
+            order.setCreateTime(java.time.LocalDateTime.now());
+            order.setExpireAt(order.getCreateTime().plus(java.time.Duration.ofMillis(payTimeoutMs)));
+            orderMapper.insert(order);
 
             SportOrderItem item = new SportOrderItem();
             item.setOrderId(order.getId());
@@ -163,6 +159,9 @@ public class SeckillOrderConsumer {
             shouldSendDelayClose[0] = true;
         });
 
+        if (claimed[0]) {
+            ledger.completeInCache(PurchaseLedger.SALE, msg.getSeckillId(), msg.getOrderId());
+        }
         if (shouldSendDelayClose[0]) {
             sendDelayCloseMessage(msg.getOrderId());
         }

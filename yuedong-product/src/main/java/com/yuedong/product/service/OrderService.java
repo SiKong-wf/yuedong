@@ -55,6 +55,14 @@ import java.util.stream.Collectors;
 @Service
 public class OrderService {
 
+    public static int checkedTotal(int unitPrice, int quantity) {
+        long total = (long) unitPrice * quantity;
+        if (unitPrice < 0 || quantity <= 0 || total > Integer.MAX_VALUE) {
+            throw new BizException(ErrorCode.BAD_REQUEST, "订单金额超出支持范围，请调整数量");
+        }
+        return (int) total;
+    }
+
     private static final int TIMEOUT_BATCH_SIZE = 100;
     private static final int MAX_TIMEOUT_BATCHES = 20;
 
@@ -134,7 +142,14 @@ public class OrderService {
                 .eq(SportOrder::getRequestId, dto.getRequestId()));
         // 幂等命中：同一 requestId 直接返回首次创建的订单，不再重复扣库存
         if (existed != null) {
-            return toVO(existed, itemsOf(existed.getId()));
+            List<SportOrderItem> items = itemsOf(existed.getId());
+            if (existed.getSeckillId() != null || items.size() != 1
+                    || !dto.getProductId().equals(items.get(0).getProductId())
+                    || !java.util.Objects.equals(dto.getQuantity(), items.get(0).getQuantity())
+                    || !java.util.Objects.equals(java.util.Objects.toString(dto.getUserCouponId(), null), existed.getCouponIds())) {
+                throw new BizException(ErrorCode.CONFLICT, "请求号已用于不同订单");
+            }
+            return toVO(existed, items);
         }
 
         Product product = productMapper.selectById(dto.getProductId());
@@ -142,7 +157,7 @@ public class OrderService {
             throw new BizException(ErrorCode.PRODUCT_NOT_FOUND, "商品不存在或已下架");
         }
         int quantity = dto.getQuantity() == null || dto.getQuantity() < 1 ? 1 : dto.getQuantity();
-        int total = product.getPrice() * quantity;
+        int total = checkedTotal(product.getPrice(), quantity);
 
         int discount = 0;
         Long userCouponId = dto.getUserCouponId();
@@ -155,8 +170,10 @@ public class OrderService {
                 throw new BizException(ErrorCode.CONFLICT, "优惠券不可用");
             }
             LocalDateTime now = LocalDateTime.now();
-            if (userCoupon.getTermBeginTime() != null && now.isBefore(userCoupon.getTermBeginTime())
-                    || userCoupon.getTermEndTime() != null && now.isAfter(userCoupon.getTermEndTime())) {
+            if (userCoupon.getTermBeginTime() != null && now.isBefore(userCoupon.getTermBeginTime())) {
+                throw new BizException(ErrorCode.CONFLICT, "优惠券尚未生效");
+            }
+            if (userCoupon.getTermEndTime() != null && now.isAfter(userCoupon.getTermEndTime())) {
                 throw new BizException(ErrorCode.CONFLICT, "优惠券已过期");
             }
             Coupon coupon = couponMapper.selectById(userCoupon.getCouponId());
@@ -187,6 +204,8 @@ public class OrderService {
         order.setCouponIds(userCouponId == null ? null : String.valueOf(userCouponId));
         // 初始状态 0 待支付；couponIds 记录本次使用的用户券 id（当前一次下单最多使用一张）
         order.setStatus(0);
+        order.setCreateTime(LocalDateTime.now());
+        order.setExpireAt(order.getCreateTime().plusMinutes(30));
         orderMapper.insert(order);
 
         SportOrderItem item = new SportOrderItem();
@@ -212,7 +231,7 @@ public class OrderService {
                 throw new BizException(ErrorCode.CONFLICT, "优惠券不可用");
             }
             if (usedCouponId != null) {
-                couponMapper.incrUsedNum(usedCouponId, 1);
+                requireChanged(couponMapper.incrUsedNum(usedCouponId, 1));
             }
         }
         cacheEvictionSupport.afterCommit(() -> {
@@ -245,19 +264,19 @@ public class OrderService {
     }
 
     /**
-     * 定时关单：每 5 分钟扫描一次，按主键游标分批取消创建超过 30 分钟仍未支付的订单。
+     * 定时关单：每 5 分钟扫描一次，按主键游标分批取消已过付款截止时间仍未支付的订单。
      *
      * <p>每笔订单在独立事务内执行状态扭转、回补库存与退还优惠券，避免半途异常导致状态已取消但漏退库存；
      * 游标推进保证单笔异常订单不会阻塞后续批次。</p>
      */
     @Scheduled(fixedDelay = 300_000)
     public void cancelTimeoutOrders() {
-        LocalDateTime deadline = LocalDateTime.now().minusMinutes(30);
+        LocalDateTime deadline = LocalDateTime.now();
         long cursor = 0L;
         for (int batch = 0; batch < MAX_TIMEOUT_BATCHES; batch++) {
             List<SportOrder> orders = orderMapper.selectList(new LambdaQueryWrapper<SportOrder>()
                     .eq(SportOrder::getStatus, 0)
-                    .lt(SportOrder::getCreateTime, deadline)
+                    .le(SportOrder::getExpireAt, deadline)
                     .gt(SportOrder::getId, cursor)
                     .orderByAsc(SportOrder::getId)
                     .last("limit " + TIMEOUT_BATCH_SIZE));
@@ -294,7 +313,12 @@ public class OrderService {
         if (order == null || order.getStatus() == null || order.getStatus() != 0) {
             return;
         }
-        cancelInternal(order);
+        if (order.getSeckillId() != null && (order.getExpireAt() == null
+                || !order.getExpireAt().isAfter(LocalDateTime.now()))) cancelInternal(order);
+    }
+
+    private static void requireChanged(int count) {
+        if (count != 1) throw new BizException(ErrorCode.CONFLICT, "库存或优惠券状态异常，事务已回滚");
     }
 
     /**
@@ -303,8 +327,7 @@ public class OrderService {
      * <p>只有 status = 0 的订单才会继续执行；状态更新带 eq(status, 0) 条件，避免与并发支付互相覆盖。
      * 状态改为 2 之后按明细回补库存与销量，最后把已核销的用户券退回（2 → 1）并回退券模板核销数。</p>
      *
-     * <p>注意：这里未判断状态更新的影响行数，并发取消同一订单时理论上存在重复回补库存的可能；
-     * 退券失败只记告警，不影响关单结果。</p>
+     * 未命中时当前读区分已取消与已付款。退券失败必须回滚。
      */
     private void cancelInternal(SportOrder order) {
         if (order == null || order.getStatus() == null || order.getStatus() != 0) {
@@ -318,18 +341,22 @@ public class OrderService {
                 .eq(SportOrder::getId, order.getId())
                 .eq(SportOrder::getStatus, 0));
         if (updated == 0) {
-            return;
+            SportOrder latest = orderMapper.lockById(order.getId());
+            if (latest != null && Integer.valueOf(2).equals(latest.getStatus())) return;
+            throw new BizException(ErrorCode.CONFLICT, "订单已付款或状态已变更，无法取消");
         }
         // 按订单明细回补库存：秒杀单回补 seckill_product 与 Redis 秒杀池，普通单回补 product 并删缓存
-        for (SportOrderItem item : itemsOf(order.getId())) {
+        List<SportOrderItem> items = itemsOf(order.getId());
+        if (items.isEmpty()) throw new BizException(ErrorCode.CONFLICT, "订单缺少明细，不能回补库存");
+        for (SportOrderItem item : items) {
             int qty = item.getQuantity() == null ? 1 : item.getQuantity();
             if (order.getSeckillId() != null) {
-                seckillProductMapper.incrStock(order.getSeckillId(), qty);
-                cacheEvictionSupport.afterCommit(() ->
-                        seckillCacheService.rollback(order.getSeckillId(), order.getUserId(), qty));
+                requireChanged(seckillProductMapper.incrStock(order.getSeckillId(), qty));
+                orderMapper.markCancelled(order);
+                cacheEvictionSupport.afterCommit(() -> seckillCacheService.clearLocalSoldOut(order.getSeckillId()));
                 continue;
             }
-            productMapper.incrStock(item.getProductId(), qty);
+            requireChanged(productMapper.incrStock(item.getProductId(), qty));
             cacheEvictionSupport.afterCommit(() -> productCacheService.evictStock(item.getProductId()));
             Product product = productMapper.selectById(item.getProductId());
             if (product != null) {
@@ -338,22 +365,17 @@ public class OrderService {
         }
         // 退还订单使用的用户券：CAS 校验状态 2 → 1 后清空使用时间，成功时才回退券模板核销数量
         if (org.springframework.util.StringUtils.hasText(order.getCouponIds())) {
-            try {
-                Long userCouponId = Long.valueOf(order.getCouponIds());
-                UserCoupon uc = userCouponMapper.selectById(userCouponId);
-                if (uc != null && uc.getStatus() != null && uc.getStatus() == 2) {
-                    int ucUpdated = userCouponMapper.update(null, new LambdaUpdateWrapper<UserCoupon>()
-                            .set(UserCoupon::getStatus, 1)
-                            .set(UserCoupon::getUsedTime, null)
-                            .eq(UserCoupon::getId, userCouponId)
-                            .eq(UserCoupon::getStatus, 2));
-                    if (ucUpdated > 0) {
-                        couponMapper.decrUsedNum(uc.getCouponId(), 1);
-                    }
-                }
-            } catch (Exception e) {
-                log.warn("取消订单退还优惠券失败，orderId={}, couponIds={}", order.getId(), order.getCouponIds(), e);
+            Long userCouponId = Long.valueOf(order.getCouponIds());
+            UserCoupon uc = userCouponMapper.selectById(userCouponId);
+            if (uc == null || !order.getUserId().equals(uc.getUserId())) {
+                throw new BizException(ErrorCode.CONFLICT, "原订单优惠券不存在");
             }
+            requireChanged(userCouponMapper.update(null, new LambdaUpdateWrapper<UserCoupon>()
+                    .set(UserCoupon::getStatus, 1)
+                    .set(UserCoupon::getUsedTime, null)
+                    .eq(UserCoupon::getId, userCouponId)
+                    .eq(UserCoupon::getStatus, 2)));
+            requireChanged(couponMapper.decrUsedNum(uc.getCouponId(), 1));
         }
     }
 
@@ -384,9 +406,10 @@ public class OrderService {
                 .set(SportOrder::getPayTime, now)
                 .set(SportOrder::getUpdateTime, now)
                 .eq(SportOrder::getId, orderId)
+                .apply("expire_at > CURRENT_TIMESTAMP(3)")
                 .eq(SportOrder::getStatus, 0));
         if (updated == 0) {
-            SportOrder latest = orderMapper.selectById(orderId);
+            SportOrder latest = orderMapper.lockById(orderId);
             if (latest != null && latest.getStatus() != null && latest.getStatus() == 1) {
                 return toVO(latest, itemsOf(latest.getId()));
             }
@@ -456,6 +479,7 @@ public class OrderService {
         vo.setStatus(order.getStatus());
         vo.setCreateTime(order.getCreateTime());
         vo.setPayTime(order.getPayTime());
+        vo.setExpireAt(order.getExpireAt());
         vo.setItems(items.stream().map(this::toItemVO).toList());
         return vo;
     }

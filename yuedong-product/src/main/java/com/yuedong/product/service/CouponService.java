@@ -7,6 +7,7 @@
 
 package com.yuedong.product.service;
 
+import lombok.RequiredArgsConstructor;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import com.baomidou.mybatisplus.core.toolkit.IdWorker;
@@ -32,7 +33,6 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.amqp.rabbit.connection.CorrelationData;
 import org.springframework.amqp.rabbit.core.RabbitTemplate;
 import org.springframework.beans.BeanUtils;
-import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -53,6 +53,7 @@ import java.util.stream.Collectors;
  */
 @Slf4j
 @Service
+@RequiredArgsConstructor
 public class CouponService {
 
     private final CouponMapper couponMapper;
@@ -61,25 +62,8 @@ public class CouponService {
     private final RabbitTemplate rabbitTemplate;
     private final CacheEvictionSupport cacheEvictionSupport;
 
-    public CouponService(CouponMapper couponMapper,
-                         UserCouponMapper userCouponMapper,
-                         CouponCacheService couponCacheService,
-                         RabbitTemplate rabbitTemplate) {
-        this(couponMapper, userCouponMapper, couponCacheService, rabbitTemplate, new CacheEvictionSupport());
-    }
-
-    @Autowired
-    public CouponService(CouponMapper couponMapper,
-                         UserCouponMapper userCouponMapper,
-                         CouponCacheService couponCacheService,
-                         RabbitTemplate rabbitTemplate,
-                         CacheEvictionSupport cacheEvictionSupport) {
-        this.couponMapper = couponMapper;
-        this.userCouponMapper = userCouponMapper;
-        this.couponCacheService = couponCacheService;
-        this.rabbitTemplate = rabbitTemplate;
-        this.cacheEvictionSupport = cacheEvictionSupport;
-    }
+    private final PurchaseLedger ledger;
+    private final SingleFlight<Boolean> rebuildSingleFlight = new SingleFlight<>();
 
     /**
      * 查询领券中心优惠券：优先全量走 Redis（active:ids + info + stock + received），零 DB 读压力。
@@ -135,7 +119,9 @@ public class CouponService {
             int receivedCount = receivedMap.getOrDefault(info.getId(), 0);
             boolean inWindow = (info.getIssueBeginTime() == null || !now.isBefore(info.getIssueBeginTime()))
                     && (info.getIssueEndTime() == null || !now.isAfter(info.getIssueEndTime()));
-            return toAvailableVO(info, availableStock, receivedCount > 0, inWindow && availableStock > 0);
+            CouponVO vo = toAvailableVO(info, availableStock, receivedCount > 0, inWindow && availableStock > 0);
+            setEligibility(vo, receivedCount, info.getTermBeginTime(), info.getTermEndTime(), now);
+            return vo;
         }).toList();
     }
 
@@ -143,8 +129,21 @@ public class CouponService {
      * 高并发领取优惠券：校验开关与时间窗 → 本地挡板 → Lua 原子扣减 → 预生成雪花主键与固化有效期 → 发送 RabbitMQ。
      */
     public CouponReceiveVO receive(Long couponId) {
+        return receive(couponId, null);
+    }
+
+    public CouponReceiveVO receive(Long couponId, String key) {
         Long userId = requireUser();
+        boolean hasClientRequestId = key != null && !key.isBlank();
+        String requestId = hasClientRequestId ? key : java.util.UUID.randomUUID().toString();
+        if (hasClientRequestId && requestId.length() > 64) {
+            throw new BizException(ErrorCode.BAD_REQUEST, "请求号过长");
+        }
         if (couponCacheService.isLocalSoldOut(couponId)) {
+            if (hasClientRequestId) {
+                var previous = ledger.cachedPrevious(PurchaseLedger.COUPON, userId, requestId, couponId, 1);
+                if (previous != null) return new CouponReceiveVO(previous.id(), couponId);
+            }
             throw new BizException(ErrorCode.CONFLICT, "优惠券已领完");
         }
         CouponInfoCache info = loadInfo(couponId);
@@ -158,51 +157,50 @@ public class CouponService {
         if (info.getIssueEndTime() != null && now.isAfter(info.getIssueEndTime())) {
             throw new BizException(ErrorCode.CONFLICT, "优惠券发放已结束");
         }
-        if (couponCacheService.readStock(couponId) == null) {
-            reheatIfMissing(couponId);
-        }
 
         int limit = info.getUserLimit() == null ? 1 : info.getUserLimit();
-        long code;
-        try {
-            code = couponCacheService.deduct(couponId, userId, limit);
-        } catch (Exception e) {
-            log.warn("领券扣减 Redis 异常，couponId={}, userId={}", couponId, userId, e);
-            throw new BizException(ErrorCode.SERVER_BUSY, "领取过于频繁，请稍后再试");
-        }
-
-        if (code == -1L) {
-            throw new BizException(ErrorCode.CONFLICT, "优惠券已领完");
-        }
-        if (code == -2L) {
-            throw new BizException(ErrorCode.CONFLICT, "超出每人限领数量");
-        }
-
-        // 发消息前预生成雪花主键 id 并固化本张券的实际有效期，不因 MQ 排队而延后生效
         long userCouponId = IdWorker.getId();
         LocalDateTime termBegin = info.getTermBeginTime() == null ? now : info.getTermBeginTime();
         LocalDateTime termEnd = info.getTermEndTime() == null
                 ? termBegin.plusDays(info.getTermDays() == null || info.getTermDays() <= 0 ? 30 : info.getTermDays())
                 : info.getTermEndTime();
 
+        var request = new PurchaseLedger.Request(
+                userCouponId, PurchaseLedger.COUPON, userId, requestId, couponId, 1, hasClientRequestId);
+        String stockKey = couponCacheService.stockKey(couponId);
+        String receivedKey = couponCacheService.receivedKey(couponId);
+        var reserved = ledger.reserve(request, stockKey, receivedKey, limit);
+        if (reserved.isCacheMissing()) {
+            rebuildSingleFlight.load(couponId, () -> {
+                reheatIfMissing(couponId);
+                return Boolean.TRUE;
+            });
+            reserved = ledger.reserve(request, stockKey, receivedKey, limit);
+        }
+        if (reserved.isSoldOut()) {
+            couponCacheService.markLocalSoldOut(couponId);
+        }
+        if (reserved.isDuplicate()) {
+            return new CouponReceiveVO(reserved.existingId(), couponId);
+        }
+        PurchaseLedger.requireSuccess(PurchaseLedger.COUPON, reserved.code());
+
         CouponReceiveMessage message = CouponReceiveMessage.builder()
                 .userCouponId(userCouponId)
                 .couponId(couponId)
                 .userId(userId)
+                .requestId(requestId)
                 .termBeginTime(termBegin)
                 .termEndTime(termEnd)
                 .build();
-
-        couponCacheService.recordMqPending(userCouponId, couponId, userId);
         CorrelationData correlationData =
                 new CorrelationData(SeckillMqCallbackRegistrar.COUPON_CORRELATION_PREFIX + userCouponId);
         try {
             rabbitTemplate.convertAndSend(
                     RabbitConfig.COUPON_EXCHANGE, RabbitConfig.COUPON_RECEIVE_KEY, message, correlationData);
         } catch (Exception e) {
-            couponCacheService.consumeMqPending(userCouponId);
-            couponCacheService.rollback(couponId, userId);
-            log.error("领券发送 MQ 失败，已回滚 Redis 名额，couponId={}, userId={}", couponId, userId, e);
+            ledger.fail(request, "领券消息发送失败");
+            log.warn("领券消息投递失败 userCouponId={}", userCouponId, e);
             throw new BizException(ErrorCode.SERVER_BUSY, "系统繁忙，请稍后再试");
         }
         return new CouponReceiveVO(userCouponId, couponId);
@@ -211,6 +209,16 @@ public class CouponService {
     /**
      * 分页查询当前用户的优惠券，按领取时间倒序（强一致直查 MySQL，并实时校准过期状态）。
      */
+    public String receipt(Long id) {
+        var row = ledger.receipt(PurchaseLedger.COUPON, requireUser(), id);
+        if (row == null) throw new BizException(ErrorCode.NOT_FOUND, "领券申请不存在");
+        return switch (row.state()) {
+            case "READY" -> "ISSUED";
+            case "FAILED" -> "FAILED";
+            default -> "QUEUING";
+        };
+    }
+
     public PageDTO<UserCouponVO> myCoupons(UserCouponQuery query) {
         Long userId = requireUser();
         LocalDateTime now = LocalDateTime.now();
@@ -219,6 +227,7 @@ public class CouponService {
                 .eq(UserCoupon::getUserId, userId);
         if (Integer.valueOf(1).equals(filterStatus)) {
             wrapper.eq(UserCoupon::getStatus, 1)
+                    .and(w -> w.isNull(UserCoupon::getTermBeginTime).or().le(UserCoupon::getTermBeginTime, now))
                     .and(w -> w.isNull(UserCoupon::getTermEndTime).or().ge(UserCoupon::getTermEndTime, now));
         } else if (Integer.valueOf(3).equals(filterStatus)) {
             wrapper.and(w -> w.eq(UserCoupon::getStatus, 3)
@@ -280,6 +289,9 @@ public class CouponService {
         }
         if (dto.getDiscountType() == 2 && dto.getDiscountValue() >= 100) {
             throw new BizException(ErrorCode.BAD_REQUEST, "折扣率须在 1~99 之间");
+        }
+        if (dto.getTotalNum() == null || dto.getTotalNum() <= 0 || dto.getUserLimit() == null || dto.getUserLimit() <= 0) {
+            throw new BizException(ErrorCode.BAD_REQUEST, "发放数量和限领数量必须为正整数");
         }
         Coupon coupon = new Coupon();
         BeanUtils.copyProperties(dto, coupon);
@@ -433,7 +445,7 @@ public class CouponService {
         int value = coupon.getDiscountValue() == null ? 0 : coupon.getDiscountValue();
         int discount = switch (coupon.getDiscountType()) {
             case 1 -> value;
-            case 2 -> total * (100 - value) / 100;
+            case 2 -> (int) ((long) total * (100 - value) / 100);
             default -> 0;
         };
         return Math.max(0, Math.min(discount, total));
@@ -490,8 +502,17 @@ public class CouponService {
                     - (c.getIssueNum() == null ? 0 : c.getIssueNum());
             vo.setReceived(count > 0);
             vo.setAvailable(inWindow && remain > 0);
+            setEligibility(vo, (int) count, c.getTermBeginTime(), c.getTermEndTime(), now);
             return vo;
         }).toList();
+    }
+
+    private void setEligibility(CouponVO vo, int count, LocalDateTime begin, LocalDateTime end, LocalDateTime now) {
+        int remaining = Math.max(0, (vo.getUserLimit() == null ? 1 : vo.getUserLimit()) - count);
+        vo.setReceivedCount(count);
+        vo.setRemainingLimit(remaining);
+        vo.setCanReceive(Boolean.TRUE.equals(vo.getAvailable()) && remaining > 0);
+        vo.setCanUseNow((begin == null || !begin.isAfter(now)) && (end == null || !end.isBefore(now)));
     }
 
     private void reheatIfMissing(Long couponId) {
@@ -511,24 +532,22 @@ public class CouponService {
         }
     }
 
-    private void reheatFromEntity(Coupon coupon) {
-        int total = coupon.getTotalNum() == null ? 0 : coupon.getTotalNum();
-        int issued = coupon.getIssueNum() == null ? 0 : coupon.getIssueNum();
-        int availableStock = Math.max(total - issued, 0);
-        List<UserCouponMapper.UserReceived> rows = userCouponMapper.listUserReceivedCounts(coupon.getId());
-        Map<Long, Integer> receivedMap = new HashMap<>();
-        if (rows != null) {
-            for (UserCouponMapper.UserReceived row : rows) {
-                if (row.getUserId() != null && row.getCount() != null && row.getCount() > 0) {
-                    receivedMap.put(row.getUserId(), row.getCount());
-                }
+    private void reheatFromEntity(Coupon seed) {
+        ledger.rebuild(PurchaseLedger.COUPON, seed.getId(), ctx -> {
+            Coupon coupon = couponMapper.selectById(seed.getId());
+            if (coupon == null || Integer.valueOf(3).equals(coupon.getStatus()) || Integer.valueOf(4).equals(coupon.getStatus())) {
+                couponCacheService.evictEnded(seed.getId());
+                return;
             }
-        }
-        couponCacheService.preheat(
-                toInfoCache(coupon),
-                availableStock,
-                receivedMap,
-                couponCacheService.ttlFor(coupon.getIssueEndTime()));
+            int remaining = coupon.getTotalNum() - coupon.getIssueNum()
+                    - ctx.legacyPending().values().stream().mapToInt(Integer::intValue).sum();
+            Map<Long, Integer> received = new HashMap<>(ctx.legacyPending());
+            for (var row : userCouponMapper.listUserReceivedCounts(coupon.getId())) {
+                received.merge(row.getUserId(), row.getCount(), Integer::sum);
+            }
+            couponCacheService.preheat(toInfoCache(coupon), remaining, received, ctx.settledIds(),
+                    couponCacheService.ttlFor(coupon.getIssueEndTime()));
+        });
     }
 
     private CouponInfoCache toInfoCache(Coupon c) {

@@ -85,8 +85,8 @@
 </template>
 
 <script setup>
+import { ElButton, ElMessage, ElTable, ElTableColumn } from 'element-plus'
 import { computed, onMounted, ref } from 'vue'
-import { ElMessage } from 'element-plus'
 import { getMyRank, getSignRecords, getSportRecords, getTodayPoints, sign } from '../api'
 
 const today = ref({ totalPoints: 0, items: [] })

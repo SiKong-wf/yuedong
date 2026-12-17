@@ -13,7 +13,7 @@
 
 ## 2. 文件级 Markdown 沙箱工作区（`coach_data/`）
 
-每个用户拥有独立目录 `agent/coach_data/users/{user_id}/`，配合全平台只读静态知识库 `agent/knowledge/{faq.md, sport-rules.md, training-guide.md}`：
+每个用户拥有独立目录 `agent/coach_data/users/{user_id}/`，配合全平台只读静态知识库 `agent/knowledge/`（7 份领域文档 / 28 结构化切片：`faq.md`、`sport-rules.md`、`training-guide.md`、`injury-prevention.md`、`nutrition-hydration.md`、`gear-selection.md`、`mall-and-seckill.md`）：
 
 ```text
 agent/coach_data/users/{user_id}/
@@ -27,7 +27,7 @@ agent/coach_data/users/{user_id}/
 ├── notes/{slug}.md                  # 活跃长期笔记（4 封闭类型：profile / feedback / goal / episode）
 ├── retired/{slug}.md                # 优雅退休笔记回收站（过期或 45 天未引用，可一键恢复）
 └── conversations/
-    ├── index.json                   # 会话列表索引（标题、incognito 无痕开关、/compact 摘要）
+    ├── index.json                   # 会话列表索引（标题、incognito 无痕开关、/compact 摘要、taskState 多轮候选商品态）
     ├── {conv_id}.jsonl              # 单会话消息追加流（一行一条 JSON，断流落盘为 aborted）
     └── {conv_id}.feedback.json      # 逐条消息点赞/点踩反馈
 ```
@@ -43,14 +43,14 @@ agent/coach_data/users/{user_id}/
 ## 3. 核心运行引擎
 
 ### （1）零 Token 开场脉搏（`GET /agent/pulse`，[pulse.py](../agent/app/engine/pulse.py)）
-用户打开教练页面即触发，**不调用大模型（0 Token、<100ms）**：通过 `asyncio.gather` 5 路并发拉取 Java 网关实时状态（今日积分、连签、赛季排名、近 7 天打卡、待付/待领券），结合本地 `PLAN.md` 自动对账、未审批健康提案与待确认 L2 票据，生成顶部状态条与最多 **5 颗智能快捷胶囊**。
+用户打开教练页面即触发，**不调用大模型（0 Token、<100ms）**：通过 `asyncio.gather` 6 路并发拉取 Java 网关实时状态（今日积分、连签、近 7 天打卡、待付订单、赛季排名、用户资料），结合本地 `PLAN.md` 自动对账、未审批健康提案与待确认 L2 票据，生成顶部状态条与最多 **5 颗智能快捷胶囊**。
 
 ### （2）DeepSeek Prefix KV Cache 分层上下文（[context_builder.py](../agent/app/engine/context_builder.py)）
 严格按 **静 → 半静 → 只追加历史 → 队尾动态** 四层组装，最大化多轮对话与工具循环的前缀缓存命中率：
 1. **L1 绝对静态前缀**：固定系统指令 `COACH_POLICY`（无任何动态字段），全平台共享；
 2. **L2 会话内半静态工作区快照**：`<user_workspace_data>` 包裹 `HEALTH.md + PLAN.md + MEMORY.md + 最近 2 条会话摘要`（无痕模式跳过）；
 3. **L3 只追加历史区**：可选 `/compact` 压缩摘要 + 按序追加的对话记录（超预算仅从头部整对丢弃，绝不改写已有前缀）；
-4. **L4 队尾动态注入**：`[当前时间: YYYY-MM-DD HH:MM]` 放在最后一条用户消息尾部而非 System Prompt 头部。
+4. **L4 队尾动态注入**：`[当前时间: YYYY-MM-DD HH:MM]` 与可选的 `[会话商品上下文：候选 #1/#2 ...]` 拼在队尾最后一条用户消息内而非 System Prompt 头部，在不破坏前缀缓存的前提下精准消除多轮指代歧义。
 
 ### （3）真逐 Token 流式编排器（[orchestrator.py](../agent/app/engine/orchestrator.py)）
 单次请求最多执行 **`agent_max_steps = 8` 轮** Tool Calling，客户端断流时经 `asyncio.shield` 将半截回答以 `aborted` 落盘。SSE 输出 **7 类事件帧**：
@@ -65,18 +65,22 @@ agent/coach_data/users/{user_id}/
 |---|---|---|
 | `CORE_TOOLS` (6) | 常驻 | `get_coach_snapshot`(L0)、`get_leaderboard_gap`(L0)、`search_knowledge`(L0)、`check_in_today`(L1)、`create_my_sport`(L1)、`propose_sport_record`(L2) |
 | `MEMORY_TOOLS` (6) | 非无痕模式（`incognito` 物理裁剪） | `read_note`(L0)、`search_notes`(L0)、`save_note`(L1)、`forget_note`(L1)、`update_plan`(L1)、`propose_health_update`(L2) |
-| `SHOP_TOOLS` (4) | 命中 `SHOP_TRIGGER_PATTERN` 正则 | `search_gear_and_deals`(L0)、`calc_best_deal`(L0)、`get_my_orders_and_coupons`(L0)、`propose_shop_action`(L2) |
+| `SHOP_TOOLS` (4) | 多轮上下文路由（[router.py](../agent/app/tools/router.py)：扩展商城词 + 会话 `taskState` 候选商品与指代延续 + 轻量语义兜底 + 显式取消/切话题自动退出） | `search_gear_and_deals`(L0)、`calc_best_deal`(L0)、`get_my_orders_and_coupons`(L0)、`propose_shop_action`(L2) |
 | `ADMIN_TOOLS` (1) | `identity.is_admin == True` | `admin_audit_overview`(L0) |
 
 ### 3 道确定性 Pre-Write 安全 Hook（[hooks.py](../agent/app/engine/hooks.py)）
 - **`check_plan_against_health`**：写 `PLAN.md` 前扫描每天 `sport / note` 与总说明 `notes`，对比 `HEALTH.md` 的 `forbidden_actions`（按标点切句并跳过含 `避免/不要/禁止/改为` 等否定词的短句）；命中禁忌直接阻断落盘并返回冲突项与 `safe_alternatives`，迫使模型在**同一轮内自动重排合规课表**。
 - **`validate_note_content`**：拦截提示词注入、实时动态账本（积分/排名/订单号/Token/PII），以及缺少 `why` 和 `how_to_apply` 的 `feedback` 笔记。
-- **`evaluate_sport_duration`**：硬卡 `1~21600` 秒（6 小时），确定性计算每 10 分钟 1 分阶梯与每日 100 分上限。
+- **`evaluate_sport_duration` + `check_sport_record_batch`**：硬卡单次 `1~21600` 秒（6 小时），确定性计算每 10 分钟 1 分阶梯与每日 100 分上限；并在签发打卡确认卡前做三层确定性防绕过拦截（同调用同运动合并拆单、同轮跨调用累计拆单、用户原文超 6 小时擅自截断）。
 
 ### L2 Action Ticket 人机确认闭环（[ticket_store.py](../agent/app/actions/ticket_store.py)）
 覆盖 **8 类敏感写操作**：`sport_record_create`（支持自动补建运动）、`sport_record_delete`、`health_update`、`coupon_receive`、`order_create`（支持一键先领券再下单，复用 `ticketId` 作为 Java 订单 `requestId` 幂等键）、`order_pay`、`order_cancel`、`seckill_order`。
 - 状态机：`pending → executing → succeeded / cancelled / failed / expired`（900 秒过期）。
-- 用户点击确认调 `POST /agent/actions/{ticketId}/confirm` 后，由确定性 Python 代码直接执行（**<150ms，零 LLM 延迟**）。
+- 用户点击确认调 `POST /agent/actions/{ticketId}/confirm` 后，由确定性 Python 代码直接执行（**<150ms，零 LLM 延迟**；异步领券路径轮询结果累计等待可能长于 150ms）。
+
+### 混合知识检索（Hybrid RAG，[retriever.py](../agent/app/rag/retriever.py)）与自动化评测（[run_eval.py](../agent/evals/run_eval.py)）
+- **五策略可插拔检索管道**：按 Markdown 标题结构化分块（28 切片），默认运行 `hybrid_rerank`——并行执行 **字段加权 Okapi BM25** 与 **领域语义向量检索**，通过 **RRF（k=60）** 融合后再做交叉特征精排，并附带结构化引用 `[文件名 § 小节]`。
+- **可复现评测基线**：[eval-report.md](eval-report.md) 记录了多轮工具路由（`full / keyword / context`）、5 策略 RAG 消融与真实 DeepSeek 端到端评测（任务完成率、工具选对率、参数正确率、TTFT、Token 消耗）的实测对照结果。
 
 ---
 

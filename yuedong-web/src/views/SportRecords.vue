@@ -170,10 +170,14 @@
 </template>
 
 <script setup>
+import {
+  ElButton, ElDialog, ElEmpty, ElForm, ElFormItem, ElInput,
+  ElInputNumber, ElMessage, ElMessageBox, ElOption, ElPagination, ElSelect,
+  ElTable, ElTableColumn, ElTag
+} from 'element-plus'
 // 运动记录页组件职责：分页展示本人运动记录，提供「选择我的运动 + 时长」的提交入口与删除；
 // 同时维护“我的运动”（新增、重命名、停用、启用）。
 import { computed, onMounted, reactive, ref } from 'vue'
-import { ElMessage, ElMessageBox } from 'element-plus'
 import {
   createMySport,
   createSportRecord,
@@ -251,6 +255,7 @@ function rowPoints(row) {
 // 打开新增弹窗：默认选中第一个“我的运动”
 function openCreate() {
   form.userSportId = mySports.value[0]?.id ?? null
+  form.requestId = null
   form.durationMinutes = 30
   dialogVisible.value = true
 }
@@ -264,7 +269,7 @@ async function load() {
   records.value = data?.list || []
   page.total = data?.total || 0
   const sportItem = (today?.items || []).find((item) => item.type === 1)
-  sportToday.value = sportItem?.points || 0
+  sportToday.value = today?.sportNetPoints ?? sportItem?.points ?? 0
   sportCap.value = sportItem?.maxPoints || 0
   await loadRecordPoints()
 }
@@ -289,7 +294,7 @@ const POINTS_POLL_INTERVAL = 700
 
 // 提交后等待异步积分到账：load() 时流水可能还没写入，若不补查页面会一直停在「计算中」，
 // 用户必须手动刷新才能看到分数。这里只轮询可能产生积分的记录，避免无谓请求。
-async function waitForPoints() {
+async function waitForPoints(createdId) {
   const pending = records.value
     .filter((row) => (row.duration || 0) >= 600) // 不足 10 分钟必然 0 分，后端不会写流水
     .filter((row) => pointsMap.value[row.id] === undefined) // 已入账的不再查
@@ -312,9 +317,9 @@ async function waitForPoints() {
   // 同步一次今日积分，保证后续记录的「今日上限」推断使用最新值
   const today = await getTodayPoints()
   const sportItem = (today?.items || []).find((item) => item.type === 1)
-  sportToday.value = sportItem?.points || 0
+  sportToday.value = today?.sportNetPoints ?? sportItem?.points ?? 0
   // 本页第一条即最新提交的记录，到账后给出明确反馈
-  const latest = records.value[0]
+  const latest = records.value.find(r => String(r.id) === String(createdId))
   const gained = latest ? pointsMap.value[latest.id] : undefined
   if (gained > 0) {
     ElMessage.success(`本次运动 +${gained} 分`)
@@ -341,12 +346,19 @@ async function submit() {
     return
   }
   saving.value = true
+  let createdId
   try {
-    await createSportRecord({
+    const fingerprint = [form.userSportId, form.durationMinutes].join('/')
+    if (fingerprint !== form.lastSubmission) form.requestId = null
+    form.lastSubmission = fingerprint
+    form.requestId ||= crypto.randomUUID()
+    createdId = await createSportRecord({
+      requestId: form.requestId,
       userSportId: form.userSportId,
       duration: form.durationMinutes * 60
     })
     ElMessage.success('记录成功，正在计算积分…')
+    form.requestId = null
     dialogVisible.value = false
     page.pageNo = 1
     await load()
@@ -354,7 +366,7 @@ async function submit() {
     saving.value = false
   }
   // 弹窗已关闭，积分要等 MQ 消费后才落库；后台补查结果，不占用按钮 loading 状态
-  waitForPoints().catch(() => {})
+  waitForPoints(createdId).catch(() => {})
 }
 
 // 删除记录：物理删除并同步扣回积分

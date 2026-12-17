@@ -17,5 +17,6 @@ public class SeckillOrderDTO {
     @Min(value = 1, message = "购买数量至少为1")
     private Integer quantity = 1;
 
+    @jakarta.validation.constraints.Size(max = 64)
     private String requestId;
 }

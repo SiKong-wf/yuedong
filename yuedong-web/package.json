@@ -5,6 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
+    "test": "node --test tests/regressions.cjs",
     "build": "vite build",
     "preview": "vite preview"
   },

@@ -20,7 +20,7 @@ spring:
       port: ${REDIS_PORT:6379}
       password: ${REDIS_PASSWORD:}
       database: 0
-  # RabbitMQ：秒杀异步下单削峰；重试 3 次耗尽后转入死信队列补偿 Redis 库存
+  # RabbitMQ：秒杀/领券异步落库削峰；重试 3 次耗尽后转入死信队列标 FAILED+dirty=1，由 PurchaseRecovery 绝对值校准
   rabbitmq:
     host: ${RABBITMQ_HOST:127.0.0.1}
     port: ${RABBITMQ_PORT:5672}

@@ -109,6 +109,7 @@
 </template>
 
 <script setup>
+import { ElMenu, ElMenuItem } from 'element-plus'
 // 布局只负责导航、身份展示和移动端抽屉；业务数据仍由各页面自行加载。
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'

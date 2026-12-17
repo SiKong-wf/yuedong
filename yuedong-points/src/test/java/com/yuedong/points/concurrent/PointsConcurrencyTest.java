@@ -88,10 +88,51 @@ class PointsConcurrencyTest {
     private StringRedisTemplate redisTemplate;
     @Autowired
     private JdbcTemplate jdbcTemplate;
+    @Autowired
+    private org.springframework.transaction.support.TransactionTemplate transactions;
+
+    @Test
+    void rolledBackSignDoesNotPublishBitmapOrScoreAndCanBeRetried() {
+        UserContext.set(SIGN_USER, "concurrency-test", "USER");
+        try {
+            LocalDate today = LocalDate.now();
+            String board = RedisKeys.BOARD_TOTAL + seasonService.forDate(today).getId();
+            String bitmap = RedisKeys.SIGN + SIGN_USER + ":" + today.format(DateTimeFormatter.ofPattern("yyyyMM"));
+            transactions.executeWithoutResult(tx -> {
+                signService.sign();
+                tx.setRollbackOnly();
+            });
+            assertEquals(Boolean.FALSE, redisTemplate.opsForValue().getBit(bitmap, today.getDayOfMonth() - 1L));
+            org.junit.jupiter.api.Assertions.assertNull(redisTemplate.opsForZSet().score(board, member(SIGN_USER)));
+            assertEquals(0, jdbcTemplate.queryForObject(
+                    "SELECT COUNT(*) FROM sport_sign_record WHERE user_id=?", Integer.class, SIGN_USER));
+            signService.sign();
+            assertEquals(Boolean.TRUE, redisTemplate.opsForValue().getBit(bitmap, today.getDayOfMonth() - 1L));
+        } finally {
+            UserContext.clear();
+        }
+    }
+
+    @Test
+    void postingDateSelectsSeasonAndEqualScoresUseAscendingUserId() {
+        var season = seasonService.forDate(DUP_DATE);
+        org.junit.jupiter.api.Assertions.assertNotEquals(seasonService.currentSeason().getId(), season.getId());
+        pointsService.handleCreated(createdEvent(DUP_USER, DUP_DATE, 600, 951000001L));
+        pointsService.handleCreated(createdEvent(CAP_USER, CAP_DATE, 600, 951000002L));
+        String key = RedisKeys.BOARD_TOTAL + season.getId();
+        var board = redisTemplate.opsForZSet();
+        assertTrue(board.reverseRank(key, member(CAP_USER)) < board.reverseRank(key, member(DUP_USER)));
+    }
+
+    private static String member(long id) {
+        return String.format(java.util.Locale.ROOT, "%019d", Long.MAX_VALUE - id);
+    }
 
     @BeforeEach
     @AfterEach
     void cleanTestData() {
+        jdbcTemplate.update("DELETE FROM board_refresh WHERE user_id IN (?, ?, ?, ?)",
+                CAP_USER, DUP_USER, SIGN_USER, CRASH_USER);
         jdbcTemplate.update("DELETE FROM sport_points_record WHERE user_id IN (?, ?, ?, ?)",
                 CAP_USER, DUP_USER, SIGN_USER, CRASH_USER);
         jdbcTemplate.update("DELETE FROM sport_sign_record WHERE user_id = ?", SIGN_USER);
@@ -105,8 +146,8 @@ class PointsConcurrencyTest {
 
         for (Season season : seasonService.list()) {
             redisTemplate.opsForZSet().remove(RedisKeys.BOARD_TOTAL + season.getId(),
-                    String.valueOf(CAP_USER), String.valueOf(DUP_USER),
-                    String.valueOf(SIGN_USER), String.valueOf(CRASH_USER));
+                    member(CAP_USER), member(DUP_USER),
+                    member(SIGN_USER), member(CRASH_USER));
         }
     }
 
@@ -171,22 +212,16 @@ class PointsConcurrencyTest {
         SportRecordCreatedEvent event = createdEvent(DUP_USER, DUP_DATE, 1800, recordId);
 
         // 两个线程同时处理同一条事件；唯一键会挡住后到的那个
-        runConcurrently(2, i -> {
-            try {
-                pointsService.handleCreated(event);
-            } catch (Exception ignored) {
-                // 并发下的唯一键冲突可能在事务层面以其他异常形态出现，最终状态由断言兜住
-            }
-        });
+        runConcurrently(2, i -> pointsService.handleCreated(event));
 
         Integer rows = jdbcTemplate.queryForObject(
                 "SELECT COUNT(*) FROM sport_points_record WHERE user_id = ? AND biz_key = ?",
                 Integer.class, DUP_USER, "sport:" + recordId);
         assertEquals(1, rows, "同一业务键只能有一条流水");
 
-        Integer seasonId = seasonService.currentSeason().getId();
+        Integer seasonId = seasonService.forDate(DUP_DATE).getId();
         Double score = redisTemplate.opsForZSet()
-                .score(RedisKeys.BOARD_TOTAL + seasonId, String.valueOf(DUP_USER));
+                .score(RedisKeys.BOARD_TOTAL + seasonId, member(DUP_USER));
         assertNotNull(score, "榜单里应有该用户");
         assertEquals(3.0, score, "榜单只能加一次分，重复消费不得翻倍");
     }
@@ -242,6 +277,7 @@ class PointsConcurrencyTest {
      */
     private void runConcurrently(int threads, IntConsumer action) throws InterruptedException {
         ExecutorService pool = Executors.newFixedThreadPool(threads);
+        var failure = new java.util.concurrent.atomic.AtomicReference<Throwable>();
         CountDownLatch start = new CountDownLatch(1);
         CountDownLatch finished = new CountDownLatch(threads);
         for (int i = 0; i < threads; i++) {
@@ -250,8 +286,9 @@ class PointsConcurrencyTest {
                 try {
                     start.await();
                     action.accept(index);
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
+                } catch (Throwable e) {
+                    failure.compareAndSet(null, e);
+                    if (e instanceof InterruptedException) Thread.currentThread().interrupt();
                 } finally {
                     finished.countDown();
                 }
@@ -260,5 +297,6 @@ class PointsConcurrencyTest {
         start.countDown();
         assertTrue(finished.await(60, TimeUnit.SECONDS), "并发任务未在 60 秒内完成");
         pool.shutdownNow();
+        if (failure.get() != null) throw new AssertionError("并发任务异常", failure.get());
     }
 }

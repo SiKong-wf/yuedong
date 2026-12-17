@@ -58,7 +58,8 @@ from .workspace.memory_store import (
     save_note,
     toggle_pin,
 )
-from .workspace.plan_store import read_plan, reconcile_plan_with_records, save_plan
+from datetime import datetime
+from .workspace.plan_store import fetch_plan_records, read_plan, reconcile_plan_with_records, save_plan
 from .workspace.sandbox import ConversationBusyError, SandboxViolation
 
 logging.basicConfig(level=logging.INFO)
@@ -422,11 +423,7 @@ async def api_get_plan(identity: UserIdentity = Depends(require_identity)) -> di
     plan = read_plan(identity.user_id)
     records: list[dict[str, Any]] = []
     try:
-        page = await gateway_client.get(
-            "/api/sport/records/page",
-            identity.token,
-            params={"pageNo": 1, "pageSize": 30},
-        )
+        page = await fetch_plan_records(gateway_client, identity.token, plan, datetime.now())
         if isinstance(page, dict) and isinstance(page.get("list"), list):
             records = page["list"]
     except GatewayError:

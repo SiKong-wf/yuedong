@@ -5,12 +5,12 @@
 #   1. MySQL/Redis/RabbitMQ/Nacos 已启动，且已导入 docs/sql 下的建表与种子数据
 #   2. 四个业务服务与网关均已启动并注册到 Nacos
 #   3. 存在种子账号 user/user123、admin/admin123，商品 1001 存在
-# 任一断言失败即退出（exit 1），适合放在部署后自动执行
+# 仅在隔离的测试环境运行，会创建运动流水并模拟支付。日内重复执行复用同一组请求。
 set -euo pipefail
 
 BASE="${1:-http://127.0.0.1:8080}"
-# 时间戳用于生成幂等号，避免重复执行时撞唯一键
-TS="$(date +%s)"
+# 相同测试环境同一天只产生一笔订单，跨日采用业务时区。
+TS="$(TZ=Asia/Shanghai date +%Y%m%d)"
 PASS=0
 
 say() { printf '\n[%s] %s\n' "$1" "$2"; }
@@ -46,18 +46,25 @@ ok "admin works, normal user gets 403"
 
 # 3. 先创建“我的运动”，再提交一条 30 分钟运动记录，随后等待 MQ 异步计分落库
 say 3 "create my sport and record"
-SPORT_ID=$(curl -fsS -X POST "$BASE/api/sport/my-types" \
-  -H 'Content-Type: application/json' \
-  -H "Authorization: Bearer $TOKEN" \
-  -d "{\"name\":\"冒烟运动$TS\",\"icon\":\"🏃\"}" | json_get "['data']")
-RECORD=$(curl -fsS -X POST "$BASE/api/sport/records" \
-  -H 'Content-Type: application/json' \
-  -H "Authorization: Bearer $TOKEN" \
-  -d "{\"userSportId\":$SPORT_ID,\"duration\":1800}")
-printf '%s' "$RECORD" | grep -q '"code":200' || fail "create record"
-# sleep 4：给 RabbitMQ 消费与积分入账留出时间，查看 today 时已包含本条运动积分
-sleep 4
-ok "record created and MQ wait"
+SPORT_ID=$(curl -fsS "$BASE/api/sport/my-types" -H "Authorization: Bearer $TOKEN" \
+  | python -c "import sys,json; print(next((r['id'] for r in json.load(sys.stdin)['data'] if r['name']=='冒烟运动'),''))")
+if [ -z "$SPORT_ID" ]; then
+  SPORT_ID=$(curl -fsS -X POST "$BASE/api/sport/my-types" -H 'Content-Type: application/json' \
+    -H "Authorization: Bearer $TOKEN" -d '{"name":"冒烟运动","icon":"🏃"}' | json_get "['data']")
+fi
+RECORD_ID=$(curl -fsS -X POST "$BASE/api/sport/records" \
+  -H 'Content-Type: application/json' -H "Authorization: Bearer $TOKEN" \
+  -d "{\"userSportId\":$SPORT_ID,\"duration\":1800,\"requestId\":\"smoke-record-$TS\"}" \
+  | json_get "['data']")
+[[ "$RECORD_ID" =~ ^[0-9]+$ ]] || fail "invalid record ID"
+for ((i=0; i<40; i++)); do
+  POINTS=$(curl -fsS "$BASE/api/points/records/sport-points?recordIds=$RECORD_ID" -H "Authorization: Bearer $TOKEN" \
+    | python -c "import sys,json; print(next((r['points'] for r in json.load(sys.stdin)['data'] if str(r['recordId'])==sys.argv[1]),''))" "$RECORD_ID")
+  [ -n "$POINTS" ] && break
+  sleep 0.5
+done
+[ "$POINTS" = "3" ] || fail "record $RECORD_ID expected 3 points, got $POINTS"
+ok "record $RECORD_ID credited 3 points"
 
 # 4. 查询今日积分并签到；40005 表示今日已签到，视为通过（脚本可重复执行）
 say 4 "points and sign-in"
@@ -67,17 +74,20 @@ SIGN=$(curl -sS -X POST "$BASE/api/sign-records" -H "Authorization: Bearer $TOKE
 printf '%s' "$SIGN" | grep -q '"code":200' || printf '%s' "$SIGN" | grep -q '"code":40005' || fail "sign"
 ok "points and sign-in"
 
-# 5. 领券并下单支付：先挑一张未领取且可用的券，领不到则无券下单
-# requestId 同样使用时间戳幂等，避免重复下单
+# 5. 默认选取种子券 2001，等待消费事务完成再下单，复跑时使用原请求号。
 say 5 "coupon and order"
-COUPON_ID=$(curl -fsS "$BASE/api/user-coupons/available" -H "Authorization: Bearer $TOKEN" \
-  | python -c "import sys,json; d=json.load(sys.stdin)['data']; print(next((c['id'] for c in d if not c.get('received') and c.get('available')), ''))" 2>/dev/null || true)
-COUPON_JSON=""
-if [ -n "$COUPON_ID" ]; then
-  RECEIVE=$(curl -fsS -X POST "$BASE/api/user-coupons/$COUPON_ID/receive" -H "Authorization: Bearer $TOKEN")
-  USER_COUPON_ID=$(printf '%s' "$RECEIVE" | json_get "['data']['userCouponId']")
-  COUPON_JSON=",\"userCouponId\":$USER_COUPON_ID"
-fi
+COUPON_ID=2001
+RECEIVE=$(curl -fsS -X POST "$BASE/api/user-coupons/$COUPON_ID/receive?requestId=smoke-coupon-$TS" \
+  -H "Authorization: Bearer $TOKEN")
+USER_COUPON_ID=$(printf '%s' "$RECEIVE" | json_get "['data']['userCouponId']")
+for ((i=0; i<40; i++)); do
+  STATUS=$(curl -fsS "$BASE/api/user-coupons/receipts/$USER_COUPON_ID" -H "Authorization: Bearer $TOKEN" \
+    | json_get "['data']['status']")
+  [ "$STATUS" != "QUEUING" ] && break
+  sleep 0.5
+done
+[ "$STATUS" = "ISSUED" ] || fail "coupon $USER_COUPON_ID: $STATUS"
+COUPON_JSON=",\"userCouponId\":$USER_COUPON_ID"
 ORDER=$(curl -fsS -X POST "$BASE/api/orders" \
   -H 'Content-Type: application/json' \
   -H "Authorization: Bearer $TOKEN" \
@@ -86,6 +96,8 @@ printf '%s' "$ORDER" | grep -q '"code":200' || fail "create order"
 ORDER_ID=$(printf '%s' "$ORDER" | json_get "['data']['id']")
 PAY=$(curl -fsS -X POST "$BASE/api/orders/$ORDER_ID/pay" -H "Authorization: Bearer $TOKEN")
 printf '%s' "$PAY" | grep -q '"code":200' || fail "pay order"
+[ "$(printf '%s' "$PAY" | json_get "['data']['status']")" = "1" ] || fail "order not paid"
+[ "$(printf '%s' "$ORDER" | json_get "['data']['discountAmount']")" = "1000" ] || fail "coupon not applied"
 ok "coupon/order/payment"
 
 # 6. 后台分页查询运动记录，验证管理员数据权限与分页参数

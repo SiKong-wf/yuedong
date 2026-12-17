@@ -131,6 +131,7 @@ public class UserSportService extends ServiceImpl<UserSportMapper, UserSport> {
     /**
      * 重新启用已停用的自定义运动。
      */
+    @Transactional
     public void enable(Long id) {
         Long userId = requireUser();
         requireMine(id, userId);
@@ -141,7 +142,7 @@ public class UserSportService extends ServiceImpl<UserSportMapper, UserSport> {
      * 取当前用户拥有的自定义运动，不存在或不属于本人一律按不存在处理。
      */
     private UserSport requireMine(Long id, Long userId) {
-        UserSport sport = getById(id);
+        UserSport sport = baseMapper.lockById(id);
         if (sport == null || !userId.equals(sport.getUserId())) {
             throw new BizException(ErrorCode.NOT_FOUND, "运动类型不存在");
         }

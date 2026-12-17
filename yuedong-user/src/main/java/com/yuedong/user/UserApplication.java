@@ -26,6 +26,7 @@ public class UserApplication {
 
     /** 应用入口。 */
     public static void main(String[] args) {
+        java.util.TimeZone.setDefault(java.util.TimeZone.getTimeZone("Asia/Shanghai"));
         SpringApplication.run(UserApplication.class, args);
     }
 

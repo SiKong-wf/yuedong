@@ -31,6 +31,7 @@ public class ProductApplication {
      * JVM 启动入口，端口 8084，启动后向 Nacos 注册为 yuedong-product。
      */
     public static void main(String[] args) {
+        java.util.TimeZone.setDefault(java.util.TimeZone.getTimeZone("Asia/Shanghai"));
         SpringApplication.run(ProductApplication.class, args);
     }
 }

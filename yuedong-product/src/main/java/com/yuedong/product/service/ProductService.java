@@ -160,7 +160,7 @@ public class ProductService extends ServiceImpl<ProductMapper, Product> {
     public PageDTO<ProductVO> pageProducts(ProductPageQuery query, boolean admin) {
         if (!admin && query.getCategoryId() != null && !StringUtils.hasText(query.getKeyword())) {
             List<ProductVO> allProducts = productListCacheService.getCategoryProducts(query.getCategoryId());
-            return paginate(allProducts, query.pageNo(), query.pageSize());
+            if (allProducts != null) return paginate(allProducts, query.pageNo(), query.pageSize());
         }
 
         Page<Product> page = new Page<>(query.pageNo(), query.pageSize());
@@ -169,7 +169,7 @@ public class ProductService extends ServiceImpl<ProductMapper, Product> {
                 .eq(admin && query.getStatus() != null, Product::getStatus, query.getStatus())
                 .eq(query.getCategoryId() != null, Product::getCategoryId, query.getCategoryId())
                 .like(StringUtils.hasText(query.getKeyword()), Product::getName, query.getKeyword())
-                .orderByDesc(Product::getCreateTime)
+                .orderByDesc(Product::getCreateTime, Product::getId)
                 .page(page);
         Map<Long, String> categoryNames = categoryNames();
         List<ProductVO> list = page.getRecords().stream()
@@ -286,9 +286,17 @@ public class ProductService extends ServiceImpl<ProductMapper, Product> {
     /**
      * 实体转列表项 VO，并回填分类名称。
      */
+    public ProductVO editForm(Long id) {
+        Product product = getById(id);
+        if (product == null) throw new BizException(ErrorCode.PRODUCT_NOT_FOUND, "商品不存在");
+        ProductVO form = new ProductVO();
+        BeanUtils.copyProperties(product, form);
+        return form;
+    }
+
     private ProductVO toVO(Product p, Map<Long, String> categoryNames) {
         ProductVO vo = new ProductVO();
-        BeanUtils.copyProperties(p, vo);
+        BeanUtils.copyProperties(p, vo, "detail");
         vo.setCategoryName(categoryNames.get(p.getCategoryId()));
         return vo;
     }

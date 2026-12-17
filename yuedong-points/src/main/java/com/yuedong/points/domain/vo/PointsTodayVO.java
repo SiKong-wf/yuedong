@@ -24,4 +24,15 @@ import java.util.List;
 public class PointsTodayVO {
     private Integer totalPoints;
     private List<PointsTypeStatVO> items;
+
+    public int getSportNetPoints() {
+        return items.stream().filter(i -> i.getType() == 1 || i.getType() == 4)
+                .mapToInt(PointsTypeStatVO::getPoints).sum();
+    }
+
+    public int getSportRemainingCap() {
+        int cap = items.stream().filter(i -> i.getType() == 1).mapToInt(PointsTypeStatVO::getMaxPoints)
+                .findFirst().orElse(0);
+        return Math.max(0, cap - getSportNetPoints());
+    }
 }

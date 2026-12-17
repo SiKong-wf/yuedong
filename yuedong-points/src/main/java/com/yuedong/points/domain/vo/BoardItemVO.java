@@ -7,6 +7,8 @@
  */
 package com.yuedong.points.domain.vo;
 
+import com.fasterxml.jackson.databind.annotation.JsonSerialize;
+import com.fasterxml.jackson.databind.ser.std.ToStringSerializer;
 import lombok.Data;
 
 /**
@@ -18,6 +20,7 @@ import lombok.Data;
 @Data
 public class BoardItemVO {
     private Integer rank;
+    @JsonSerialize(using = ToStringSerializer.class)
     private Long userId;
     private String nickname;
     private String avatar;

@@ -26,8 +26,6 @@ import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.stereotype.Service;
 
 import java.time.Duration;
-import java.util.Set;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 
@@ -55,8 +53,8 @@ public class ProductCacheService {
     private final RedissonClient redissonClient;
     private final ProductMapper productMapper;
     private final ProductCategoryMapper categoryMapper;
-    private final Set<Long> rebuildingDetails = ConcurrentHashMap.newKeySet();
-    private final Set<Long> rebuildingStocks = ConcurrentHashMap.newKeySet();
+    private final SingleFlight<ProductSnapshot> details = new SingleFlight<>();
+    private final SingleFlight<ProductStockCache> stocks = new SingleFlight<>();
     /** 商品基础详情本地缓存（TTL 5 秒，不含实时 stock/sold，库存仍直查 Redis）。 */
     private final Cache<Long, ProductDetailCache> localDetailCache = Caffeine.newBuilder()
             .maximumSize(1_000)
@@ -83,7 +81,7 @@ public class ProductCacheService {
         ProductDetailCache detail = readDetail(productId);
         ProductStockCache stock = null;
         if (detail == null) {
-            ProductSnapshot snapshot = loadDetailWithLock(productId);
+            ProductSnapshot snapshot = details.load(productId, () -> loadDetailWithLock(productId));
             if (snapshot == null) {
                 throw notFound();
             }
@@ -94,7 +92,7 @@ public class ProductCacheService {
             stock = readStock(productId);
         }
         if (stock == null) {
-            stock = loadStockWithLock(productId);
+            stock = stocks.load(productId, () -> loadStockWithLock(productId));
         }
         if (stock == null) {
             evictDetail(productId);
@@ -163,43 +161,32 @@ public class ProductCacheService {
     }
 
     private ProductSnapshot loadDetailWithLock(Long productId) {
-        if (!rebuildingDetails.add(productId)) {
-            ProductDetailCache existing = readDetail(productId);
-            if (existing != null) {
-                return new ProductSnapshot(existing, readStock(productId));
-            }
-            return loadDetailFromDatabase(productId, false);
-        }
+        RLock lock = redissonClient.getLock(detailLockKey(productId));
+        boolean locked = false;
         try {
-            RLock lock = redissonClient.getLock(detailLockKey(productId));
-            boolean locked = false;
-            try {
-                locked = lock.tryLock(LOCK_WAIT_MILLIS, TimeUnit.MILLISECONDS);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                log.warn("商品详情缓存重建加锁被中断，productId={}", productId, e);
-            } catch (Exception e) {
-                log.warn("商品详情缓存重建加锁失败，productId={}", productId, e);
-            }
-            if (locked) {
-                try {
-                    ProductDetailCache existing = readDetail(productId);
-                    if (existing != null) {
-                        return new ProductSnapshot(existing, readStock(productId));
-                    }
-                    return loadDetailFromDatabase(productId, true);
-                } finally {
-                    unlockQuietly(lock, "详情", productId);
-                }
-            }
-            ProductDetailCache existing = readDetail(productId);
-            if (existing != null) {
-                return new ProductSnapshot(existing, readStock(productId));
-            }
-            return loadDetailFromDatabase(productId, false);
-        } finally {
-            rebuildingDetails.remove(productId);
+            locked = lock.tryLock(LOCK_WAIT_MILLIS, TimeUnit.MILLISECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            log.warn("商品详情缓存重建加锁被中断，productId={}", productId, e);
+        } catch (Exception e) {
+            log.warn("商品详情缓存重建加锁失败，productId={}", productId, e);
         }
+        if (locked) {
+            try {
+                ProductDetailCache existing = readDetail(productId);
+                if (existing != null) {
+                    return new ProductSnapshot(existing, readStock(productId));
+                }
+                return loadDetailFromDatabase(productId, true);
+            } finally {
+                unlockQuietly(lock, "详情", productId);
+            }
+        }
+        ProductDetailCache existing = readDetail(productId);
+        if (existing != null) {
+            return new ProductSnapshot(existing, readStock(productId));
+        }
+        return loadDetailFromDatabase(productId, false);
     }
 
     private ProductSnapshot loadDetailFromDatabase(Long productId, boolean populateCache) {
@@ -219,43 +206,32 @@ public class ProductCacheService {
     }
 
     private ProductStockCache loadStockWithLock(Long productId) {
-        if (!rebuildingStocks.add(productId)) {
-            ProductStockCache existing = readStock(productId);
-            if (existing != null) {
-                return existing;
-            }
-            return loadStockFromDatabase(productId, false);
-        }
+        RLock lock = redissonClient.getLock(stockLockKey(productId));
+        boolean locked = false;
         try {
-            RLock lock = redissonClient.getLock(stockLockKey(productId));
-            boolean locked = false;
-            try {
-                locked = lock.tryLock(LOCK_WAIT_MILLIS, TimeUnit.MILLISECONDS);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                log.warn("商品库存缓存重建加锁被中断，productId={}", productId, e);
-            } catch (Exception e) {
-                log.warn("商品库存缓存重建加锁失败，productId={}", productId, e);
-            }
-            if (locked) {
-                try {
-                    ProductStockCache existing = readStock(productId);
-                    if (existing != null) {
-                        return existing;
-                    }
-                    return loadStockFromDatabase(productId, true);
-                } finally {
-                    unlockQuietly(lock, "库存", productId);
-                }
-            }
-            ProductStockCache existing = readStock(productId);
-            if (existing != null) {
-                return existing;
-            }
-            return loadStockFromDatabase(productId, false);
-        } finally {
-            rebuildingStocks.remove(productId);
+            locked = lock.tryLock(LOCK_WAIT_MILLIS, TimeUnit.MILLISECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            log.warn("商品库存缓存重建加锁被中断，productId={}", productId, e);
+        } catch (Exception e) {
+            log.warn("商品库存缓存重建加锁失败，productId={}", productId, e);
         }
+        if (locked) {
+            try {
+                ProductStockCache existing = readStock(productId);
+                if (existing != null) {
+                    return existing;
+                }
+                return loadStockFromDatabase(productId, true);
+            } finally {
+                unlockQuietly(lock, "库存", productId);
+            }
+        }
+        ProductStockCache existing = readStock(productId);
+        if (existing != null) {
+            return existing;
+        }
+        return loadStockFromDatabase(productId, false);
     }
 
     private ProductStockCache loadStockFromDatabase(Long productId, boolean populateCache) {

@@ -60,9 +60,9 @@
 </template>
 
 <script setup>
+import { ElButton, ElForm, ElFormItem, ElInput, ElMessage, ElUpload } from 'element-plus'
 import { onBeforeUnmount, reactive, ref } from 'vue'
 import { useRouter } from 'vue-router'
-import { ElMessage } from 'element-plus'
 import { register, uploadAvatar } from '../api'
 import { useAuthStore } from '../store'
 import UserAvatar from '../components/UserAvatar.vue'

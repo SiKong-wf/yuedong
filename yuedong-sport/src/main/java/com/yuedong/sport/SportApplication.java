@@ -26,6 +26,7 @@ import org.springframework.scheduling.annotation.EnableScheduling;
 public class SportApplication {
     /** 应用入口。 */
     public static void main(String[] args) {
+        java.util.TimeZone.setDefault(java.util.TimeZone.getTimeZone("Asia/Shanghai"));
         SpringApplication.run(SportApplication.class, args);
     }
 }

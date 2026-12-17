@@ -220,13 +220,11 @@ class BoardServiceFallbackTest {
         UserContext.set(1002L, "u2", "USER");
 
         // 1. Redis 宕机：increment 不抛异常，记录 dirtySeasons
-        when(zSetOperations.incrementScore(key, "1002", 5))
+        when(redisLock.tryLock(eq(lockKey), any(Duration.class)))
                 .thenThrow(new RedisConnectionFailureException("down"));
         assertDoesNotThrow(() -> boardService.increment(1002L, 5, 6));
 
         // 2. Redis 宕机期间 query：捕获异常并降级查 MySQL（确定性排序：1001=200分第1，1002=100分第2）
-        when(redisLock.tryLock(eq(lockKey), any(Duration.class)))
-                .thenThrow(new RedisConnectionFailureException("down"));
         when(pointsRecordMapper.sumPointsBySeason(6)).thenReturn(List.of(
                 sum(1002L, 100), sum(1001L, 200)));
         when(userClient.listByIds(anyList(), any()))
@@ -242,13 +240,13 @@ class BoardServiceFallbackTest {
         assertEquals(100, fallbackVo.getMyPoints());
 
         // 3. Redis 恢复，哪怕此时 ZSet 已被别的加分写入 1 条（zCard=1），因 dirtySeasons 仍存在，必须强制全量重建
-        when(redisLock.tryLock(eq(lockKey), any(Duration.class))).thenReturn("tok-recover");
+        org.mockito.Mockito.doReturn("tok-recover").when(redisLock).tryLock(eq(lockKey), any(Duration.class));
         when(zSetOperations.zCard(key)).thenReturn(2L);
         when(zSetOperations.reverseRangeWithScores(eq(key), anyLong(), anyLong())).thenReturn(Set.of(
-                new DefaultTypedTuple<>("1001", 200.0),
-                new DefaultTypedTuple<>("1002", 100.0)));
-        when(zSetOperations.reverseRank(key, "1002")).thenReturn(1L);
-        when(zSetOperations.score(key, "1002")).thenReturn(100.0);
+                new DefaultTypedTuple<>(BoardService.member(1001), 200.0),
+                new DefaultTypedTuple<>(BoardService.member(1002), 100.0)));
+        when(zSetOperations.reverseRank(key, BoardService.member(1002))).thenReturn(1L);
+        when(zSetOperations.score(key, BoardService.member(1002))).thenReturn(100.0);
 
         BoardVO recoveredVo = boardService.query(query);
 

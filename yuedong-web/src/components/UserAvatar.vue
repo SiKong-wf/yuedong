@@ -11,6 +11,7 @@
 </template>
 
 <script setup>
+import { ElAvatar } from 'element-plus'
 // 关键逻辑：首字符取名称第一个字符（大写），颜色由名称哈希到固定色板，
 // el-avatar 在 src 为空或加载失败时会自动渲染默认插槽内容。
 import { computed } from 'vue'

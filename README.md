@@ -8,8 +8,8 @@
 
 - **微服务架构与高可用治理**：Spring Cloud Gateway 统一收口，防伪造 JWT 鉴权 + Redis 毫秒级吊销水位线、自愈式 Lua IP 限流、秒杀用户级冷却限流。
 - **可靠事件驱动与积分账本**：运动打卡通过事务发件箱（`mq_outbox`）批量流水线投递 RabbitMQ；积分服务采用不可变账本（Append-Only Ledger）+ Hash Lua 日上限裁剪 + 乱序墓碑拦截；签到走 BitMap 位运算与凌晨游标对账；赛季榜走 ZSet 容灾降级与 Top 100 冷热归档。
-- **高并发商城、优惠券与秒杀**：商品分类「逻辑过期 + 异步重建」、商品详情「静动分离 + 双重检查锁」、秒杀与领券零 DB 读 + 本机售罄挡板 + Pipeline 批读 + Lua 原子预扣 + Confirm/Return 与死信队列反向补偿 + 15 分钟延迟队列自动关单。
-- **AI 运动教练 v2.0（`yuedong-coach 2.0`）**：轻量级单进程 FastAPI 引擎（零 PG / 零向量库 / 零 Agent 侧 MQ），内置每用户 Markdown 沙箱工作区、零 Token 开场脉搏（`/agent/pulse`）、DeepSeek Prefix KV Cache 分层上下文、4 组 17 个渐进式工具、确定性 Pre-Write 伤病红线 Hook、L2 Action Ticket 人机确认闭环，以及后台两阶段 Map-Reduce 闲置记忆整理。
+- **高并发商城、优惠券与秒杀**：商品分类「逻辑过期 + 异步重建」、商品详情「静动分离 + 双重检查锁」、秒杀与领券零 DB 读 + 本机售罄挡板 + Pipeline 批读 + **纯 Redis 单次 Lua 热路径受理（幂等/限购/预扣/在途台账零 DB 写与零行锁）** + `SingleFlight` 缓存缺失防击穿 + Confirm/Return/DLQ/超时扫表触发 `PurchaseRecovery` 绝对值并发安全校准 + 15 分钟延迟队列自动关单。
+- **AI 运动教练 v2.0（`yuedong-coach 2.0`）**：轻量级单进程 FastAPI 引擎（零 PG / 零外置向量库 / 零 Agent 侧 MQ），内置每用户 Markdown 沙箱工作区、零 Token 开场脉搏（`/agent/pulse`）、DeepSeek Prefix KV Cache 分层上下文、4 组 17 个多轮上下文路由工具（含候选商品指代解析与话题切换退出）、混合 RAG（BM25 + 语义向量 + RRF + 精排）、3 道确定性 Pre-Write 安全 Hook（伤病禁忌自愈、防提示词注入、3 层 6h 防拆单/截断）、L2 Action Ticket 人机确认闭环、后台两阶段 Map-Reduce 闲置记忆整理与自动化 Eval 评测体系。
 
 ---
 
@@ -18,8 +18,8 @@
 | 层级 | 核心技术 |
 |---|---|
 | **Java 微服务** | Java 17、Spring Boot 3.2.5、Spring Cloud 2023、Spring Cloud Alibaba（Nacos）、OpenFeign、MyBatis-Plus、Spring Security Crypto + JJWT |
-| **数据与缓存** | MySQL 8.x（四独立业务库、十五表）、Redis 7 + Redisson + Caffeine + Lua 脚本、RabbitMQ 3.x（Topic / TTL / DLX）、阿里云 OSS |
-| **AI 运动教练 v2.0** | Python 3.12、FastAPI、Uvicorn、httpx、OpenAI SDK（DeepSeek 流式）、PyYAML、文件级 Markdown 沙箱工作区（`coach_data/`） |
+| **数据与缓存** | MySQL 8.x（四独立业务库、十九表）、Redis 7 + Redisson + Caffeine + Lua 脚本、RabbitMQ 3.x（Topic / TTL / DLX）、阿里云 OSS |
+| **AI 运动教练 v2.0** | Python 3.11+、FastAPI、Uvicorn、httpx、OpenAI SDK（DeepSeek 流式）、PyYAML、文件级 Markdown 沙箱工作区（`coach_data/`） |
 | **前端** | Vue 3、Vite、Element Plus、Pinia、Vue Router |
 
 ---
@@ -62,6 +62,31 @@ yuedong-gateway (:8080 · WebFlux)
 
 ---
 
+## 性能压测与 AI 评测实测
+
+### 1. 高并发压测与并发一致性（JMeter 5.6.3 · 单机实测）
+
+| 压测场景 | 压测条件 | 实测吞吐 | 关键延迟 | 一致性与错误率 |
+|---|---|---|---|---|
+| **纯 Redis 秒杀热路径** | 500 并发 / 20,000 用户 / 200,000 请求抢 1,000 库存 | **19,000.6 QPS** | P95 **35 ms** / P99 **113 ms** | **0.0% 错误**；落库恰好 **1,000 单**、零超卖零漏单 |
+| **商品分类列表多级缓存** | 500 并发 / 20,000 请求 | **7,246.4 QPS** | Avg **1.7 ms** / P99 **13 ms** | **0.0% 错误**（Caffeine L1 + 逻辑过期异步重建） |
+| **赛季总榜** | 500 并发 / 20,000 请求（标准 JVM） | **5,259.0 QPS** | P99 **114 ms** | **0.0% 错误**（ZSet + 异步补偿 + 原子 `RENAME` 重建） |
+| **并发重建集成测试** | 60 并发抢 10 库存 + 3 并发 `rebuildInventory` | — | — | **5/5 通过**：验证并发重建零丢在途预扣、2min 僵尸自愈 |
+
+完整压测环境、账实核对明细与复现命令见 [性能压测与并发正确性报告](docs/benchmark-report.md)。
+
+### 2. AI 运动教练与混合 RAG 评测（`deepseek-flash` 真机实测）
+
+| 评测维度 | 基线方案 | 优化方案（当前默认） | 核心提升 |
+|---|---|---|---|
+| **多轮工具路由（18 轮）** | `keyword`：准确率 61.1% / 指代 0% | `context`：准确率 **100.0%** / 指代 **100.0%** | 路由准确率 **+38.9pp**，否定切题防误挂 **100%** |
+| **混合知识检索（36 查询）** | `legacy_bigram`：R@3 83.3% / MRR 0.815 | `hybrid_rerank`：R@3 **97.2%** / MRR **0.944** | Recall@3 **+13.9pp**，Src@3 **100%**，延迟 **0.33 ms** |
+| **真实模型端到端（18 任务）** | `keyword`：多轮导购 25% / TTFT 4387ms | `context`：多轮导购 **100%** / TTFT **3769ms** | 多轮导购 **+75pp**，**TTFT -14.1%**，安全合规 **100%** |
+
+完整消融表与失败样例分析见 [AI 教练与混合 RAG 评测报告](docs/eval-report.md)。
+
+---
+
 ## 页面预览
 
 | 登录 | 首页总览 |
@@ -80,12 +105,14 @@ yuedong-gateway (:8080 · WebFlux)
 
 ## 设计与架构文档
 
-仓库 `docs/` 下维护 3 份精简、权威的文档（与当前最新源码保持同步）：
+仓库 `docs/` 下维护 5 份精简、权威的文档（与当前最新源码保持同步）：
 
 - [系统架构、缓存与消息拓扑设计](docs/architecture.md) — 微服务职责、网关过滤链、Caffeine + Redis 多级缓存、Lua 原子脚本、RabbitMQ 拓扑与定时任务
-- [数据库、接口契约与核心业务流程](docs/api-and-database.md) — MySQL 四库十五表 DDL 语义、全量 REST/SSE/Feign 接口表、六大核心业务闭环剖析
-- [AI 运动教练 v2.0 架构设计](docs/ai-coach-v2.md) — 文件级 Markdown 沙箱、零 Token 脉搏、Prefix KV Cache、17 工具分级、Pre-Write 安全 Hook、L2 Action Ticket 与两阶段记忆整理
-- 建表与初始化 SQL：[docs/sql/yuedong-schema.sql](docs/sql/yuedong-schema.sql)、[docs/sql/phase2-seed.sql](docs/sql/phase2-seed.sql)
+- [数据库、接口契约与核心业务流程](docs/api-and-database.md) — MySQL 四库十九表 DDL 语义、全量 REST/SSE/Feign 接口表、五大核心业务闭环剖析
+- [性能压测与并发正确性报告](docs/benchmark-report.md) — JMeter 5.6.3 高并发压测（1.9 万 QPS）、1,000 单账实核对与 60 并发+3 并发重建集成测试记录
+- [AI 运动教练 v2.0 架构设计](docs/ai-coach-v2.md) — 文件级 Markdown 沙箱、零 Token 脉搏、Prefix KV Cache、多轮上下文工具路由、混合 RAG、Pre-Write 安全 Hook、L2 Action Ticket 与两阶段记忆整理
+- [AI 教练与混合 RAG 评测报告](docs/eval-report.md) — 多轮路由离线评测、5 策略 RAG 消融与真实 DeepSeek 端到端对比基线
+- 建表、增量升级与初始化 SQL：[docs/sql/yuedong-schema.sql](docs/sql/yuedong-schema.sql)、[docs/sql/upgrade-20261216.sql](docs/sql/upgrade-20261216.sql)、[docs/sql/phase2-seed.sql](docs/sql/phase2-seed.sql)
 
 ---
 
@@ -103,11 +130,17 @@ yuedong-gateway (:8080 · WebFlux)
 
 ### 2. 初始化 MySQL 数据库
 ```bash
+# 全新环境：执行全量 19 表建表脚本 + 种子数据
 mysql --default-character-set=utf8mb4 -uroot -p < docs/sql/yuedong-schema.sql
 mysql --default-character-set=utf8mb4 -uroot -p < docs/sql/phase2-seed.sql
+
+# 存量老库（15 表）升级至 19 表：执行增量升级脚本
+mysql --default-character-set=utf8mb4 -uroot -p < docs/sql/upgrade-20261216.sql
 ```
 
 ### 3. 启动 Java 微服务集群
+> 本地密钥配置：可通过环境变量（`MYSQL_PASSWORD`、`REDIS_PASSWORD`、`RABBITMQ_PASSWORD`）传入，或在各服务 `src/main/resources/` 下新建 `application-local.yml`（已被 `.gitignore` 忽略）覆盖本地连接密码。
+
 ```bash
 # 编译打包
 mvn -DskipTests package
@@ -163,6 +196,11 @@ npm run dev
 ```bash
 # 1. Java 全模块单元测试（纯单测，不依赖外部中间件）
 mvn test "-Dsurefire.failIfNoSpecifiedTests=false" "-Dtest=!*ConcurrencyTest"
+
+# 1b. 秒杀/领券真实中间件并发集成测试（需本地 MySQL 19 表、Redis、RabbitMQ 在线，且勿与旧 product 进程抢队列）
+# PowerShell:
+#   $env:YD_INTEGRATION='true'; $env:YD_REDIS_INTEGRATION='true'
+#   mvn -pl yuedong-product -am test "-Dtest=PurchaseLedgerConcurrencyTest,PurchaseLuaScriptTest" "-Dsurefire.failIfNoSpecifiedTests=false"
 
 # 2. AI 教练 v2.0 单元测试（沙箱隔离 / Pre-Write Hook / L2 票据 / 记忆生命周期 / API）
 cd agent && uv run pytest -q

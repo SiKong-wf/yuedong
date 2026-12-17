@@ -4,7 +4,11 @@ import pytest
 
 from app.actions.ticket_store import confirm_or_cancel_ticket
 from app.auth import UserIdentity
-from app.engine.hooks import evaluate_sport_duration, validate_note_content
+from app.engine.hooks import (
+    detect_over_limit_duration_in_message,
+    evaluate_sport_duration,
+    validate_note_content,
+)
 from app.tools.coach_tools import propose_sport_record
 from app.tools.memory_tools import tool_propose_health_update, tool_update_plan
 from app.workspace.health_store import read_health, save_health
@@ -44,6 +48,78 @@ def test_duration_hook_10min_tier_tip():
 
     res_over = evaluate_sport_duration(361)
     assert res_over["valid"] is False
+
+
+async def test_sport_record_pre_write_hook_blocks_split_and_truncation_bypass(user_identity: UserIdentity):
+    """确定性代码层拦截：禁止同调用拆单、跨调用拆单、以及对超 6 小时用户请求擅自截断绕过。"""
+    gw = FakeGatewayClient(
+        {
+            ("GET", "/api/sport/my-types"): [
+                {"id": 1, "name": "跑步", "icon": "🏃"},
+                {"id": 2, "name": "游泳", "icon": "🏊"},
+            ],
+            ("GET", "/api/points/today"): {"totalPoints": 0, "items": [{"type": 1, "points": 0, "maxPoints": 100}]},
+        }
+    )
+
+    # 1. 同一次工具调用把 7 小时拆成 360 + 60 分钟 -> 硬拦截，不签发确认卡
+    res_split, card_split = await propose_sport_record(
+        user_identity,
+        action="create",
+        items=[
+            {"sport_name": "跑步", "minutes": 360},
+            {"sport_name": "跑步", "minutes": 60},
+        ],
+        gw=gw,
+    )
+    assert res_split.get("blocked") is True
+    assert card_split is None
+
+    # 2. 同一轮连续两次调用分别提交 360 + 60 分钟 -> 第二次硬拦截
+    turn_tracker: dict[str, int] = {}
+    r1, c1 = await propose_sport_record(
+        user_identity,
+        action="create",
+        items=[{"sport_name": "跑步", "minutes": 360}],
+        gw=gw,
+        turn_sport_seconds=turn_tracker,
+    )
+    assert c1 is not None and r1.get("ticketCreated") is True
+    r2, c2 = await propose_sport_record(
+        user_identity,
+        action="create",
+        items=[{"sport_name": "跑步", "minutes": 60}],
+        gw=gw,
+        turn_sport_seconds=turn_tracker,
+    )
+    assert r2.get("blocked") is True
+    assert c2 is None
+
+    # 3. 用户原话明确是“跑步 7 小时”，模型擅自截断成 360 分钟 -> 硬拦截
+    r_trunc, c_trunc = await propose_sport_record(
+        user_identity,
+        action="create",
+        items=[{"sport_name": "跑步", "minutes": 360}],
+        gw=gw,
+        user_message="帮我打卡今天跑步7小时",
+    )
+    assert r_trunc.get("blocked") is True
+    assert c_trunc is None
+
+    # 4. 合法多运动汇总（“一共运动7小时：跑步3小时、游泳4小时”）不应误拦
+    assert detect_over_limit_duration_in_message("今天一共运动7小时，上午跑步3小时，下午游泳4小时") is None
+    r_ok, c_ok = await propose_sport_record(
+        user_identity,
+        action="create",
+        items=[
+            {"sport_name": "跑步", "minutes": 180},
+            {"sport_name": "游泳", "minutes": 240},
+        ],
+        gw=gw,
+        user_message="今天一共运动7小时，上午跑步3小时，下午游泳4小时",
+    )
+    assert r_ok.get("ticketCreated") is True
+    assert c_ok is not None
 
 
 async def test_plan_pre_write_hook_blocks_then_allows_self_heal(user_identity: UserIdentity):

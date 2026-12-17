@@ -132,8 +132,12 @@
 </template>
 
 <script setup>
+import {
+  ElButton, ElDatePicker, ElDialog, ElForm, ElFormItem, ElInputNumber,
+  ElMessage, ElOption, ElProgress, ElSelect, ElTable, ElTableColumn,
+  ElTag
+} from 'element-plus'
 import { computed, onMounted, reactive, ref } from 'vue'
-import { ElMessage } from 'element-plus'
 import {
   createSeckill,
   getAdminProducts,

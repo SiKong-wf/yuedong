@@ -39,8 +39,8 @@ public class SportController {
      * HTTP：POST /sport/records，需登录；返回新记录 id。
      */
     @PostMapping("/records")
-    public R<Long> createRecord(@Valid @RequestBody SportRecordFormDTO dto) {
-        return R.ok(sportService.createRecord(dto));
+    public R<String> createRecord(@Valid @RequestBody SportRecordFormDTO dto) {
+        return R.ok(sportService.createRecord(dto).toString());
     }
 
     /**

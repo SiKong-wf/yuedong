@@ -67,7 +67,18 @@ public class SportService extends ServiceImpl<SportRecordMapper, SportRecord> {
         if (duration > MAX_DURATION_SEC) {
             throw new BizException(ErrorCode.SPORT_DATA_INVALID, "单次运动时长不能超过6小时");
         }
-        UserSport userSport = userSportMapper.selectById(dto.getUserSportId());
+        UserSport userSport = userSportMapper.lockById(dto.getUserSportId());
+        String requestId = dto.getRequestId();
+        if (requestId != null) {
+            if (requestId.isBlank()) throw new BizException(ErrorCode.BAD_REQUEST, "请求号不能为空");
+            SportRecord previous = baseMapper.findSubmission(userId, requestId);
+            if (previous != null) {
+                if (!dto.getUserSportId().equals(previous.getUserSportId()) || previous.getDurationSec() != duration) {
+                    throw new BizException(ErrorCode.CONFLICT, "请求号已用于不同的运动记录");
+                }
+                return previous.getId();
+            }
+        }
         if (userSport == null || !userId.equals(userSport.getUserId())
                 || userSport.getStatus() == null || userSport.getStatus() != 1) {
             throw new BizException(ErrorCode.BAD_REQUEST, "运动类型不存在或已停用");
@@ -78,6 +89,7 @@ public class SportService extends ServiceImpl<SportRecordMapper, SportRecord> {
         record.setUserSportId(userSport.getId());
         record.setDurationSec(duration);
         save(record);
+        if (requestId != null) baseMapper.remember(record, requestId);
 
         // 事件只带时长，积分服务按“每满 10 分钟 1 分”计算并执行单日上限
         eventOutbox.publishCreated(SportRecordCreatedEvent.builder()

@@ -125,7 +125,7 @@ public class PointsService extends ServiceImpl<PointsRecordMapper, PointsRecord>
         }
         // bizDate 取提交日而非消费日，保证补投/延迟消息仍计入正确日期。
         LocalDate bizDate = event.getBizDate() == null ? LocalDate.now() : event.getBizDate();
-        Season season = seasonService.currentSeason();
+        Season season = seasonService.forDate(bizDate);
         String totalKey = RedisKeys.DAILY_TOTAL + bizDate + ":" + event.getUserId();
         // 单次 Lua 完成「存在性检查 + recordId 幂等占位 + 上限裁剪」，key 缺失时由 evalDailyCap 内部回填并重试。
         int realPoints = evalDailyCap(totalKey, rawPoints, event.getUserId(), event.getRecordId(), bizDate);
@@ -156,7 +156,7 @@ public class PointsService extends ServiceImpl<PointsRecordMapper, PointsRecord>
             }
             return;
         }
-        // 流水提交后再更新榜单 ZSet，保证榜单分值可由流水完全重建。
+        // 同事务记录榜单刷新任务，Redis 仅在提交后更新。
         boardService.increment(event.getUserId(), realPoints, season.getId());
     }
 
@@ -184,7 +184,7 @@ public class PointsService extends ServiceImpl<PointsRecordMapper, PointsRecord>
                 .one();
         if (original == null) {
             LocalDate bizDate = event.getBizDate() == null ? LocalDate.now() : event.getBizDate();
-            Season season = seasonService.currentSeason();
+            Season season = seasonService.forDate(bizDate);
             PointsRecord tombstone = new PointsRecord();
             tombstone.setUserId(event.getUserId());
             tombstone.setSportRecordId(event.getRecordId());
@@ -236,7 +236,7 @@ public class PointsService extends ServiceImpl<PointsRecordMapper, PointsRecord>
                 .eq(PointsRecord::getBizKey, bizKey).count() > 0) {
             return 0;
         }
-        Season season = seasonService.currentSeason();
+        Season season = seasonService.forDate(bizDate);
         PointsRecord record = new PointsRecord();
         record.setUserId(userId);
         record.setBizKey(bizKey);
@@ -322,11 +322,11 @@ public class PointsService extends ServiceImpl<PointsRecordMapper, PointsRecord>
             actual = executeAddPoints(key, rawPoints, recordId);
             if (actual != null && actual == DAILY_KEY_MISSING) {
                 // 回填后仍缺失说明 key 被外部删除，按 0 分处理（宁可少发，不可多发）
-                log.warn("日积分计数回填失败，本次不计分，userId={}, date={}", userId, bizDate);
-                return 0;
+                throw new IllegalStateException("日积分计数回填失败，等待重试");
             }
         }
-        return actual == null ? 0 : actual.intValue();
+        if (actual == null) throw new IllegalStateException("日积分计数无结果，等待重试");
+        return actual.intValue();
     }
 
     /**

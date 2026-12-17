@@ -37,6 +37,7 @@ public class PointsApplication {
      * 启动积分服务进程。
      */
     public static void main(String[] args) {
+        java.util.TimeZone.setDefault(java.util.TimeZone.getTimeZone("Asia/Shanghai"));
         SpringApplication.run(PointsApplication.class, args);
     }
 }

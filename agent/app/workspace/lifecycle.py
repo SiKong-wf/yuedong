@@ -19,7 +19,7 @@ from openai import AsyncOpenAI
 
 from ..config import settings
 from ..engine.hooks import validate_note_content
-from .conv_store import list_conversations, list_messages
+from .conv_store import get_conversation, list_conversations, list_messages
 from .health_store import add_proposal, read_health
 from .memory_store import (
     get_extract_watermark,
@@ -140,9 +140,9 @@ def _is_conversation_eligible(user_id: int, conv: dict[str, Any], now: datetime)
     last_seq = int(conv.get("lastSeq") or 0)
     if last_seq <= watermark:
         return False
-    msgs = list_messages(user_id, conv_id, after_seq=watermark, limit=100)
+    msgs = list_messages(user_id, conv_id, after_seq=watermark, limit=100, exclude_private=True)
     user_turns = sum(1 for m in msgs if m.get("role") == "user")
-    return user_turns >= settings.memory_min_new_user_turns
+    return user_turns >= settings.memory_min_new_user_turns or bool(watermark and msgs)
 
 
 async def extract_session_stage1(
@@ -153,7 +153,12 @@ async def extract_session_stage1(
 ) -> dict[str, Any] | None:
     """Stage 1：读取水位之后完整对话（过滤工具原始 JSON），产出候选并暂存 _stage1/。"""
     watermark = get_extract_watermark(user_id, conv_id)
-    msgs = list_messages(user_id, conv_id, after_seq=watermark, limit=60)
+    conv = get_conversation(user_id, conv_id)
+    stage1_path = safe_join(user_id, "_stage1", f"{conv_id}.json")
+    if not conv or conv.get("incognito") or stage1_path.exists():
+        return None
+    msgs = list_messages(user_id, conv_id, after_seq=watermark, limit=60,
+                         oldest_first=True, exclude_private=True)
     if not msgs:
         return None
 
@@ -175,7 +180,13 @@ async def extract_session_stage1(
     )
     data = await llm_caller(STAGE1_SYSTEM, prompt, 1200)
     max_seq = int(msgs[-1].get("seq") or watermark)
-    await set_extract_watermark(user_id, conv_id, max_seq)
+    if not isinstance(data.get("candidates"), list) or not all(isinstance(c, dict) for c in data["candidates"]):
+        return None
+    if not isinstance(data.get("health_signals", []), list):
+        return None
+    latest = get_conversation(user_id, conv_id)
+    if not latest or latest.get("incognito"):
+        return None
 
     summary = str(data.get("session_summary") or "").strip()
     if summary:
@@ -187,11 +198,9 @@ async def extract_session_stage1(
             await add_proposal(user_id, sig, source=f"stage1:{conv_id}")
 
     candidates = [c for c in (data.get("candidates") or []) if isinstance(c, dict)]
-    if not candidates:
-        return {"candidates": [], "session_summary": summary}
-
-    stage1_path = safe_join(user_id, "_stage1", f"{conv_id}.json")
-    atomic_write_json(stage1_path, {"conversationId": conv_id, "candidates": candidates})
+    if candidates:
+        atomic_write_json(stage1_path, {"conversationId": conv_id, "until": max_seq, "candidates": candidates})
+    await set_extract_watermark(user_id, conv_id, max_seq)
     return {"candidates": candidates, "session_summary": summary}
 
 
@@ -211,6 +220,8 @@ async def consolidate_user_stage2(
     all_candidates: list[dict[str, Any]] = []
     for f in files:
         payload = read_json(f, {})
+        if not isinstance(payload.get("candidates"), list):
+            return 0
         for c in payload.get("candidates") or []:
             if isinstance(c, dict):
                 all_candidates.append(c)
@@ -226,10 +237,13 @@ async def consolidate_user_stage2(
         f"新提取的候选记忆：\n{json.dumps(all_candidates, ensure_ascii=False, indent=2)}"
     )
     result = await llm_caller(STAGE2_SYSTEM, prompt, 1200)
-    ops = result.get("ops") if isinstance(result.get("ops"), list) else []
+    ops = result.get("ops")
+    if not isinstance(ops, list) or not all(isinstance(op, dict)
+            and op.get("op") in {"add", "update", "retire"} for op in ops):
+        return 0
 
     applied = 0
-    for op in ops[:12]:
+    for op in ops:
         if not isinstance(op, dict):
             continue
         action = str(op.get("op") or "").lower()
@@ -261,8 +275,9 @@ async def consolidate_user_stage2(
             )
             applied += 1
 
-    for f in files:
-        f.unlink(missing_ok=True)
+    if applied == len(ops):
+        for f in files:
+            f.unlink(missing_ok=True)
     return applied
 
 
@@ -283,7 +298,7 @@ async def run_lifecycle_pass() -> dict[str, int]:
         user_id = int(entry.name)
         try:
             convs = list_conversations(user_id, limit=50)
-            for conv in convs[:16]:
+            for conv in convs:
                 if _is_conversation_eligible(user_id, conv, now):
                     res = await extract_session_stage1(user_id, conv["id"])
                     if res is not None:

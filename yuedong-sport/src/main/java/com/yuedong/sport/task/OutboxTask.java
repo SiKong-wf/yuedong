@@ -79,12 +79,14 @@ public class OutboxTask {
             return;
         }
         List<InFlightMessage> inFlight = new ArrayList<>(batch.size());
+        String token = java.util.UUID.randomUUID().toString();
         for (MqOutbox row : batch) {
+            row.setClaimToken(token);
             // 认领失败说明已被其它实例抢到，直接跳过
-            if (outboxMapper.claim(row.getId(), LEASE_SECONDS) == 0) {
+            if (outboxMapper.claim(row.getId(), LEASE_SECONDS, token) == 0) {
                 continue;
             }
-            CorrelationData correlation = new CorrelationData(String.valueOf(row.getId()));
+            CorrelationData correlation = new CorrelationData(token + ":" + row.getId());
             try {
                 rabbitTemplate.send(row.getExchange(), row.getRoutingKey(), toMessage(row), correlation);
                 inFlight.add(new InFlightMessage(row, correlation));
@@ -125,7 +127,7 @@ public class OutboxTask {
         }
 
         if (!sentIds.isEmpty()) {
-            markSentBatch(sentIds);
+            markSentBatch(sentIds, token);
         }
     }
 
@@ -144,12 +146,15 @@ public class OutboxTask {
         return new Message(row.getPayload().getBytes(StandardCharsets.UTF_8), props);
     }
 
-    private void markSentBatch(List<Long> ids) {
+    private void markSentBatch(List<Long> ids, String token) {
         outboxMapper.update(null, new LambdaUpdateWrapper<MqOutbox>()
                 .set(MqOutbox::getStatus, MqOutbox.STATUS_SENT)
                 .set(MqOutbox::getSentAt, LocalDateTime.now())
                 .set(MqOutbox::getNextRetryAt, null)
                 .set(MqOutbox::getLastError, null)
+                .eq(MqOutbox::getStatus, MqOutbox.STATUS_SENDING)
+                .eq(MqOutbox::getClaimToken, token)
+                .set(MqOutbox::getClaimToken, null)
                 .in(MqOutbox::getId, ids));
     }
 
@@ -161,6 +166,9 @@ public class OutboxTask {
         LambdaUpdateWrapper<MqOutbox> wrapper = new LambdaUpdateWrapper<MqOutbox>()
                 .set(MqOutbox::getRetryCount, retried)
                 .set(MqOutbox::getLastError, truncate(reason))
+                .eq(MqOutbox::getStatus, MqOutbox.STATUS_SENDING)
+                .eq(MqOutbox::getClaimToken, row.getClaimToken())
+                .set(MqOutbox::getClaimToken, null)
                 .eq(MqOutbox::getId, row.getId());
         if (retried >= MAX_RETRY) {
             wrapper.set(MqOutbox::getStatus, MqOutbox.STATUS_FAILED)
@@ -183,6 +191,9 @@ public class OutboxTask {
                 .set(MqOutbox::getStatus, MqOutbox.STATUS_FAILED)
                 .set(MqOutbox::getNextRetryAt, null)
                 .set(MqOutbox::getLastError, truncate(reason))
+                .eq(MqOutbox::getStatus, MqOutbox.STATUS_SENDING)
+                .eq(MqOutbox::getClaimToken, row.getClaimToken())
+                .set(MqOutbox::getClaimToken, null)
                 .eq(MqOutbox::getId, row.getId()));
         log.error("发件箱消息不可路由，已转失败，id={}, eventId={}, 原因={}",
                 row.getId(), row.getEventId(), reason);

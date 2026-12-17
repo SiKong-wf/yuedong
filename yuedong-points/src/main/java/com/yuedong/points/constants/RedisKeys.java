@@ -20,7 +20,7 @@ package com.yuedong.points.constants;
  */
 public interface RedisKeys {
     String PREFIX = "yuedong:";
-    String BOARD_TOTAL = PREFIX + "board:total:";
+    String BOARD_TOTAL = PREFIX + "board:total:v2:";
     // 日计数 key 由 Lua 脚本 add_points.lua 原子读改写，TTL 在脚本内统一设为 2 天。
     String DAILY_TOTAL = PREFIX + "points:daily:total:";
     String SIGN = PREFIX + "sign:";

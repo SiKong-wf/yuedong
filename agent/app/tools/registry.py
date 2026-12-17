@@ -32,6 +32,12 @@ from .memory_tools import (
     tool_search_notes,
     tool_update_plan,
 )
+from .router import (
+    RouteDecision,
+    SHOP_KEYWORD_PATTERN,
+    build_shop_context_hint,
+    should_mount_shop_tools,
+)
 from .shop_tools import (
     calc_best_deal,
     get_my_orders_and_coupons,
@@ -39,10 +45,7 @@ from .shop_tools import (
     search_gear_and_deals,
 )
 
-SHOP_TRIGGER_PATTERN = re.compile(
-    r"商品|装备|跑鞋|护膝|哑铃|瑜伽垫|筋膜枪|买|购买|商城|优惠券|领券|券|秒杀|折扣|划算|便宜|下单|订单|支付|取消单",
-    re.IGNORECASE,
-)
+SHOP_TRIGGER_PATTERN = SHOP_KEYWORD_PATTERN
 
 
 @dataclass
@@ -226,7 +229,7 @@ SHOP_TOOLS: list[dict[str, Any]] = [
     ),
     _fn(
         "propose_shop_action",
-        "生成商城敏感操作确认卡：领券(receive_coupon)、下单(create_order)、秒杀(seckill)、模拟支付(pay_order)、取消订单(cancel_order)。",
+        "生成商城敏感操作确认卡：领券(receive_coupon)、下单(create_order，若需先领券再用可直接传 coupon_id 一步生成下单卡)、秒杀(seckill)、模拟支付(pay_order)、取消订单(cancel_order)。",
         {
             "action": {
                 "type": "string",
@@ -254,16 +257,66 @@ ADMIN_TOOLS: list[dict[str, Any]] = [
 ]
 
 
-def select_tools(identity: UserIdentity, user_message: str, *, incognito: bool = False) -> list[dict[str, Any]]:
-    """渐进式工具选择 + 权限/无痕物理裁剪。"""
-    tools: list[dict[str, Any]] = list(CORE_TOOLS)
+def route_tools(
+    identity: UserIdentity,
+    user_message: str,
+    *,
+    incognito: bool = False,
+    task_state: dict[str, Any] | None = None,
+    history: list[dict[str, Any]] | None = None,
+    current_seq: int | None = None,
+    strategy: str = "context",
+) -> RouteDecision:
+    """多轮上下文感知的工具路由 + 权限/无痕物理裁剪。"""
+    tools = [t for t in CORE_TOOLS if not incognito or t["function"]["name"] != "get_coach_snapshot"]
     if not incognito:
         tools.extend(MEMORY_TOOLS)
-    if SHOP_TRIGGER_PATTERN.search(user_message or ""):
+
+    shop_mounted, reason, resolved = should_mount_shop_tools(
+        user_message,
+        task_state=task_state,
+        history=history,
+        current_seq=current_seq,
+        strategy=strategy,
+    )
+    if shop_mounted:
         tools.extend(SHOP_TOOLS)
     if identity.is_admin:
         tools.extend(ADMIN_TOOLS)
-    return tools
+
+    context_hint = build_shop_context_hint(task_state, resolved) if shop_mounted else ""
+    candidates = list(task_state.get("candidates") or []) if isinstance(task_state, dict) else []
+    return RouteDecision(
+        tools=tools,
+        shop_mounted=shop_mounted,
+        reason=reason,
+        strategy=strategy,
+        resolved_candidate=resolved,
+        context_hint=context_hint,
+        candidates=candidates,
+    )
+
+
+def select_tools(
+    identity: UserIdentity,
+    user_message: str,
+    *,
+    incognito: bool = False,
+    task_state: dict[str, Any] | None = None,
+    history: list[dict[str, Any]] | None = None,
+    current_seq: int | None = None,
+    strategy: str = "context",
+) -> list[dict[str, Any]]:
+    """渐进式工具选择 + 权限/无痕物理裁剪（兼容旧调用签名）。"""
+    return route_tools(
+        identity,
+        user_message,
+        incognito=incognito,
+        task_state=task_state,
+        history=history,
+        current_seq=current_seq,
+        strategy=strategy,
+    ).tools
 
 
 async def dispatch_tool(
@@ -273,6 +326,8 @@ async def dispatch_tool(
     *,
     incognito: bool = False,
     gw: GatewayClient | None = None,
+    user_message: str = "",
+    turn_sport_seconds: dict[str, int] | None = None,
 ) -> ToolExecResult:
     """统一分发工具调用，把异常转换成结构化 JSON 回灌给模型。"""
     args = arguments if isinstance(arguments, dict) else {}
@@ -280,7 +335,7 @@ async def dispatch_tool(
     card: dict[str, Any] | None = None
 
     # 物理权限与无痕二次硬守门（防止模型幻觉调用被裁剪掉的工具）
-    memory_tool_names = {"read_note", "search_notes", "save_note", "forget_note", "update_plan", "propose_health_update"}
+    memory_tool_names = {"get_coach_snapshot", "read_note", "search_notes", "save_note", "forget_note", "update_plan", "propose_health_update"}
     if incognito and name in memory_tool_names:
         return ToolExecResult(json.dumps({"error": "当前处于无痕模式，禁止读写个人档案与记忆"}, ensure_ascii=False))
     if name == "admin_audit_overview" and not identity.is_admin:
@@ -313,6 +368,8 @@ async def dispatch_tool(
                 record_id=args.get("record_id"),
                 record_label=str(args.get("record_label") or ""),
                 gw=gw,
+                user_message=user_message,
+                turn_sport_seconds=turn_sport_seconds,
             )
         elif name == "search_knowledge":
             data = search_knowledge(str(args.get("query") or ""))

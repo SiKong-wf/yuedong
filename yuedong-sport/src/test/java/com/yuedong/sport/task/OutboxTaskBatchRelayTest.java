@@ -1,5 +1,6 @@
 package com.yuedong.sport.task;
 
+import static org.mockito.ArgumentMatchers.eq;
 import com.baomidou.mybatisplus.core.MybatisConfiguration;
 import com.baomidou.mybatisplus.core.metadata.TableInfoHelper;
 import com.yuedong.sport.domain.entity.MqOutbox;
@@ -44,9 +45,9 @@ class OutboxTaskBatchRelayTest {
         MqOutbox m3 = row(3L);
         when(outboxMapper.recoverStuck()).thenReturn(0);
         when(outboxMapper.selectPending(100)).thenReturn(List.of(m1, m2, m3));
-        when(outboxMapper.claim(1L, 60)).thenReturn(1);
-        when(outboxMapper.claim(2L, 60)).thenReturn(1);
-        when(outboxMapper.claim(3L, 60)).thenReturn(0); // 被其他实例抢先
+        when(outboxMapper.claim(eq(1L), eq(60), anyString())).thenReturn(1);
+        when(outboxMapper.claim(eq(2L), eq(60), anyString())).thenReturn(1);
+        when(outboxMapper.claim(eq(3L), eq(60), anyString())).thenReturn(0); // 被其他实例抢先
 
         doAnswer(inv -> {
             CorrelationData cd = inv.getArgument(3);

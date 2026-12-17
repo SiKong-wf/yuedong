@@ -112,12 +112,120 @@ def check_plan_against_health(
     }
 
 
+MAX_SINGLE_SPORT_SECONDS = 21600  # 6 小时 = 360 分钟 = 21600 秒
+
+_CN_DIGIT = {"一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9, "十": 10}
+_TOTAL_PREFIX_RE = re.compile(r"(一共|总共|合计|累计|共|总计)[^\d一二两三四五六七八九十]{0,4}$")
+_HOUR_EXPR_RE = re.compile(
+    r"(?P<num>\d+(?:\.\d+)?|[一二两三四五六七八九十](?:十[一二三四五六七八九]?)?)\s*(?:个)?(?P<half>半)?\s*(?:小时|钟头|h|hr|hrs)\b",
+    re.IGNORECASE,
+)
+_MIN_EXPR_RE = re.compile(r"(?P<num>\d+(?:\.\d+)?)\s*(?:分钟|分|min|mins)\b", re.IGNORECASE)
+_SEC_EXPR_RE = re.compile(r"(?P<num>\d+)\s*(?:秒|秒钟|sec|secs)\b", re.IGNORECASE)
+
+
+def _parse_cn_or_float(raw: str) -> float | None:
+    s = (raw or "").strip()
+    if not s:
+        return None
+    try:
+        return float(s)
+    except ValueError:
+        pass
+    if s in _CN_DIGIT:
+        return float(_CN_DIGIT[s])
+    if "十" in s:
+        left, _, right = s.partition("十")
+        tens = _CN_DIGIT.get(left, 1) if left else 1
+        ones = _CN_DIGIT.get(right, 0) if right else 0
+        return float(tens * 10 + ones)
+    return None
+
+
+def detect_over_limit_duration_in_message(user_message: str) -> str | None:
+    """扫描用户原话中的单次时长表达，若明确超过 6 小时（且非“一共/合计”汇总句）返回原文片段。"""
+    msg = (user_message or "").strip()
+    if not msg:
+        return None
+
+    for m in _HOUR_EXPR_RE.finditer(msg):
+        prefix = msg[max(0, m.start() - 8) : m.start()]
+        if _TOTAL_PREFIX_RE.search(prefix):
+            continue
+        val = _parse_cn_or_float(m.group("num"))
+        if val is not None:
+            if m.group("half"):
+                val += 0.5
+            if val * 3600 > MAX_SINGLE_SPORT_SECONDS:
+                return m.group(0)
+
+    for m in _MIN_EXPR_RE.finditer(msg):
+        prefix = msg[max(0, m.start() - 8) : m.start()]
+        if _TOTAL_PREFIX_RE.search(prefix):
+            continue
+        val = _parse_cn_or_float(m.group("num"))
+        if val is not None and val * 60 > MAX_SINGLE_SPORT_SECONDS:
+            return m.group(0)
+
+    for m in _SEC_EXPR_RE.finditer(msg):
+        prefix = msg[max(0, m.start() - 8) : m.start()]
+        if _TOTAL_PREFIX_RE.search(prefix):
+            continue
+        val = _parse_cn_or_float(m.group("num"))
+        if val is not None and val > MAX_SINGLE_SPORT_SECONDS:
+            return m.group(0)
+
+    return None
+
+
+def check_sport_record_batch(
+    ticket_items: list[dict[str, Any]],
+    *,
+    user_message: str = "",
+    prior_turn_seconds: dict[str, int] | None = None,
+) -> dict[str, Any] | None:
+    """打卡确认卡签发前确定性防拆单 / 防截断硬校验（Pre-Write Hook）。
+
+    覆盖 4 类绕过路径：
+    1) 用户原话单次时长已超 6 小时，模型却擅自截断成 <=6 小时或拆单；
+    2) 单次 propose_sport_record 调用内把同一运动拆成多条且合计超过 6 小时；
+    3) 同一轮对话内通过多次调用 propose_sport_record 把同一运动拆分累计超过 6 小时。
+    """
+    over_expr = detect_over_limit_duration_in_message(user_message)
+    if over_expr:
+        return {
+            "blocked": True,
+            "error": (
+                f"确定性安全拦截：用户本轮提到的单次运动时长（{over_expr}）已超过平台单次 6 小时（360 分钟）上限，"
+                "禁止拆单或擅自截断为多笔/缩短时长打卡。请直接拒绝并向用户说明单次 6 小时上限规则。"
+            ),
+        }
+
+    accum: dict[str, int] = dict(prior_turn_seconds or {})
+    labels: dict[str, str] = {}
+    for item in ticket_items:
+        key = str(item.get("userSportId") or str(item.get("sportName") or "").strip().lower())
+        name = str(item.get("sportName") or key)
+        labels[key] = name
+        accum[key] = accum.get(key, 0) + int(item.get("durationSec") or 0)
+        if accum[key] > MAX_SINGLE_SPORT_SECONDS:
+            total_min = round(accum[key] / 60, 1)
+            return {
+                "blocked": True,
+                "error": (
+                    f"确定性安全拦截：同一运动「{name}」本轮拆分累计时长已达 {total_min} 分钟（{accum[key]} 秒），"
+                    "超过平台单次 6 小时（360 分钟）硬上限，已拒绝拆单生成确认卡。"
+                ),
+            }
+    return None
+
+
 def evaluate_sport_duration(minutes: float, today_sport_points: int = 0, daily_cap: int = 100) -> dict[str, Any]:
     """确定性换算运动时长（秒）与后端计分规则（每满 10 分钟 1 分，单次 ≤6 小时）。"""
     seconds = int(round(float(minutes) * 60))
     if seconds <= 0:
         return {"valid": False, "error": "运动时长必须大于 0 秒"}
-    if seconds > 21600:
+    if seconds > MAX_SINGLE_SPORT_SECONDS:
         return {"valid": False, "error": "单次运动时长不能超过 6 小时（360 分钟 / 21600 秒）"}
 
     raw_points = seconds // 600

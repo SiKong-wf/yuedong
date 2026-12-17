@@ -14,4 +14,13 @@ import com.yuedong.sport.domain.entity.SportRecord;
  * 由启动类 @MapperScan 注册；插入时可能因 uk_user_client 唯一索引抛出 DuplicateKeyException。
  */
 public interface SportRecordMapper extends BaseMapper<SportRecord> {
+    @org.apache.ibatis.annotations.Select("SELECT record_id AS id, user_sport_id, duration_sec FROM sport_submission "
+            + "WHERE user_id=#{userId} AND request_id=#{requestId} FOR UPDATE")
+    SportRecord findSubmission(@org.apache.ibatis.annotations.Param("userId") Long userId,
+                               @org.apache.ibatis.annotations.Param("requestId") String requestId);
+
+    @org.apache.ibatis.annotations.Insert("INSERT INTO sport_submission(user_id,request_id,record_id,user_sport_id,duration_sec) "
+            + "VALUES(#{row.userId},#{requestId},#{row.id},#{row.userSportId},#{row.durationSec})")
+    void remember(@org.apache.ibatis.annotations.Param("row") SportRecord row,
+                  @org.apache.ibatis.annotations.Param("requestId") String requestId);
 }

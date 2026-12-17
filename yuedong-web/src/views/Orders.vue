@@ -106,10 +106,10 @@
 </template>
 
 <script setup>
+import { ElButton, ElMessage, ElPagination, ElTable, ElTableColumn, ElTag } from 'element-plus'
 // 我的订单页组件职责：按状态分页展示订单，对待支付订单提供模拟支付与取消。
 // 关键状态：orders（当前页订单）、status（状态过滤：0 待支付、1 已支付、2 已取消、3 已完成）、page（分页参数）。
 import { computed, onMounted, reactive, ref } from 'vue'
-import { ElMessage } from 'element-plus'
 import { cancelOrder, getOrders, payOrder } from '../api'
 
 const orders = ref([])

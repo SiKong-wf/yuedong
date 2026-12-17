@@ -20,7 +20,7 @@ jobs:
         run: uv run pytest -q
       - name: Compile
         working-directory: agent
-        run: uv run python -m compileall -q app tests
+        run: uv run python -m compileall -q app evals tests
       - name: Compose config
         run: |
           cp .env.compose.example .env.compose

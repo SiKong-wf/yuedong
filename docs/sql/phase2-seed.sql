@@ -33,8 +33,8 @@ INSERT IGNORE INTO coupon
  total_num, issue_num, used_num, user_limit, issue_begin_time, issue_end_time,
  term_days, term_begin_time, term_end_time, status)
 VALUES (2001, '无门槛10元券', 1, 1000,
-        500, 0, 0, 1, '2026-11-01 00:00:00', '2026-12-31 23:59:59',
+        500, 0, 0, 1, NOW() - INTERVAL 1 DAY, NOW() + INTERVAL 60 DAY,
         15, NULL, NULL, 2),
        (2002, '运动装备8折券', 2, 80,
-        1000, 0, 0, 1, '2026-11-01 00:00:00', '2026-12-31 23:59:59',
+        1000, 0, 0, 1, NOW() - INTERVAL 1 DAY, NOW() + INTERVAL 60 DAY,
         30, NULL, NULL, 2);

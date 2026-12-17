@@ -23,6 +23,7 @@ public class GatewayApplication {
      * 启动网关应用。
      */
     public static void main(String[] args) {
+        java.util.TimeZone.setDefault(java.util.TimeZone.getTimeZone("Asia/Shanghai"));
         SpringApplication.run(GatewayApplication.class, args);
     }
 }

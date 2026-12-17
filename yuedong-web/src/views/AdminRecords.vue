@@ -90,6 +90,7 @@
 </template>
 
 <script setup>
+import { ElButton, ElDatePicker, ElInput, ElPagination, ElTable, ElTableColumn } from 'element-plus'
 // 管理端运动记录页职责：只读展示全量记录，支持按用户 ID 与时间范围筛选。
 import { computed, onMounted, reactive, ref } from 'vue'
 import { getAdminRecords } from '../api'
@@ -114,7 +115,7 @@ async function load() {
   const data = await getAdminRecords({
     pageNo: page.pageNo,
     pageSize: page.pageSize,
-    userId: query.userId ? Number(query.userId) : undefined,
+    userId: query.userId ? query.userId.trim() : undefined,
     beginTime: range.value?.[0] || undefined,
     endTime: range.value?.[1] || undefined
   })

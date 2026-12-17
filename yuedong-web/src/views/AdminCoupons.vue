@@ -115,11 +115,15 @@
 </template>
 
 <script setup>
+import {
+  ElButton, ElDatePicker, ElDialog, ElForm, ElFormItem, ElInput,
+  ElInputNumber, ElMessage, ElOption, ElProgress, ElSelect, ElTable,
+  ElTableColumn, ElTag
+} from 'element-plus'
 // 优惠券管理组件职责：创建优惠券并控制发放状态（开始发放 / 暂停）。
 // 关键状态：coupons（券列表）、form（创建表单：优惠类型、优惠值、总量、限领、有效天数、发放时段）、
 // dialogVisible/saving（弹窗与提交状态）。
 import { computed, onMounted, reactive, ref } from 'vue'
-import { ElMessage } from 'element-plus'
 import { getAdminCoupons, issueCoupon, pauseCoupon, preheatCoupon, reheatCoupon, saveCoupon } from '../api'
 
 const coupons = ref([])

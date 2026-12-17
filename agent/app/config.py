@@ -26,6 +26,7 @@ class Settings(BaseSettings):
     # 文件记忆与静态知识路径
     data_dir: str = "coach_data"
     knowledge_dir: str = "knowledge"
+    rag_mode: str = "hybrid_rerank"
 
     # 对话与工具循环控制
     agent_max_steps: int = 8

@@ -55,7 +55,7 @@
           </div>
           <el-tag :type="season.status === 1 ? 'success' : 'info'" size="small">{{ seasonStatus(season.status) }}</el-tag>
           <el-button v-if="season.status === 1" text type="danger" @click="close(season)">结束赛季</el-button>
-          <span v-else class="season-placeholder">已归档</span>
+          <span v-else class="season-placeholder">{{ season.status === 0 ? '未开始' : '已归档' }}</span>
         </article>
       </div>
       <el-empty v-else description="还没有赛季" :image-size="72" />
@@ -82,11 +82,14 @@
 </template>
 
 <script setup>
+import {
+  ElButton, ElDatePicker, ElDialog, ElEmpty, ElForm, ElFormItem,
+  ElInput, ElMessage, ElTag
+} from 'element-plus'
 // 赛季管理组件职责：创建赛季并结束进行中的赛季（赛季决定总榜统计边界）。
 // 关键状态：seasons（赛季列表）、dialogVisible/saving（创建弹窗与提交状态）、
 // form（名称与起止日期）；列表状态由行内 status 决定（1 进行中、0 未开始、其他已结束）。
 import { computed, onMounted, reactive, ref } from 'vue'
-import { ElMessage } from 'element-plus'
 import { closeSeason, createSeason, getAdminSeasons } from '../api'
 
 const seasons = ref([])
@@ -95,7 +98,7 @@ const saving = ref(false)
 const form = reactive({ name: '', beginDate: '', endDate: '' })
 const seasonStats = computed(() => ({
   active: seasons.value.filter((season) => season.status === 1).length,
-  ended: seasons.value.filter((season) => season.status !== 1).length
+  ended: seasons.value.filter((season) => season.status === 2).length
 }))
 
 function seasonDays(season) {

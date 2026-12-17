@@ -72,11 +72,11 @@
 </template>
 
 <script setup>
+import { ElButton, ElForm, ElFormItem, ElInput, ElMessage, ElUpload } from 'element-plus'
 // 资料页组件职责：上传头像、保存昵称、修改密码。
 // 关键状态：uploading/savingNickname/savingPassword（各操作提交中）、
 // nicknameForm（昵称表单）、passwordForm（密码表单）。
 import { computed, reactive, ref } from 'vue'
-import { ElMessage } from 'element-plus'
 import { changePassword, updateMyProfile, uploadAvatar } from '../api'
 import { useAuthStore } from '../store'
 import UserAvatar from '../components/UserAvatar.vue'

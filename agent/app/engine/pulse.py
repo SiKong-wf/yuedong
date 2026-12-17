@@ -13,7 +13,7 @@ from ..auth import UserIdentity
 from ..gateway_client import GatewayClient, gateway_client
 from ..tools.coach_tools import _extract_today_sport_points, _next_sign_milestone
 from ..workspace.health_store import list_proposals, read_health
-from ..workspace.plan_store import read_plan, reconcile_plan_with_records
+from ..workspace.plan_store import fetch_plan_records, read_plan, reconcile_plan_with_records
 
 
 def _parse_dt(raw: Any) -> datetime | None:
@@ -36,12 +36,12 @@ async def build_coach_pulse(
     """构建零 Token 动态欢迎页数据：状态摘要 + 智能胶囊 + 待处理提案/确认卡数。"""
     client = gw or gateway_client
     ref_now = now or datetime.now()
-    week_begin = (ref_now - timedelta(days=7)).strftime("%Y-%m-%d 00:00:00")
+    plan = read_plan(identity.user_id)
 
     results = await asyncio.gather(
         client.get("/api/points/today", identity.token),
         client.get("/api/sign-records", identity.token),
-        client.get("/api/sport/records/page", identity.token, params={"pageNo": 1, "pageSize": 20, "beginTime": week_begin}),
+        fetch_plan_records(client, identity.token, plan, ref_now),
         client.get("/api/orders/page", identity.token, params={"pageNo": 1, "pageSize": 5, "status": 0}),
         client.get("/api/boards/total/my-rank", identity.token),
         client.get("/api/user/me", identity.token),
@@ -62,7 +62,6 @@ async def build_coach_pulse(
     milestone = _next_sign_milestone(continuous, signed_today, ref_now)
 
     records = rec_page.get("list") if isinstance(rec_page.get("list"), list) else []
-    plan = read_plan(identity.user_id)
     plan_progress = reconcile_plan_with_records(plan, records, now=ref_now)
     health = read_health(identity.user_id)
     pending_proposals = list_proposals(identity.user_id, only_pending=True)

@@ -57,6 +57,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -115,16 +116,31 @@ class SeckillServiceTest {
         TableInfoHelper.initTableInfo(assistant, SportOrderItem.class);
     }
 
+    @Mock private PurchaseLedger ledger;
+
     @BeforeEach
+    @SuppressWarnings("unchecked")
     void setUp() {
+        lenient().doAnswer(inv -> {
+            java.util.function.Consumer<PurchaseLedger.RebuildContext> writer = inv.getArgument(2);
+            writer.accept(PurchaseLedger.RebuildContext.empty());
+            return null;
+        }).when(ledger).rebuild(anyString(), anyLong(), any());
+        lenient().when(ledger.claim(anyString(), anyLong(), anyLong(), anyLong(), any(), anyInt())).thenReturn(true);
+        lenient().when(ledger.reserve(any(), anyString(), anyString(), anyInt())).thenAnswer(inv -> {
+            PurchaseLedger.Request request = inv.getArgument(0);
+            return new PurchaseLedger.ReserveResult(1L, request.id());
+        });
         objectMapper = new ObjectMapper().registerModule(new JavaTimeModule());
         lenient().when(redisTemplate.opsForValue()).thenReturn(valueOperations);
         lenient().when(redisTemplate.opsForHash()).thenReturn(hashOperations);
         lenient().when(redisTemplate.opsForZSet()).thenReturn(zSetOperations);
 
+        lenient().when(valueOperations.get(org.mockito.ArgumentMatchers.startsWith("yuedong:seckill:stock:")))
+                .thenReturn("1");
         cacheService = new SeckillCacheService(redisTemplate, objectMapper);
         seckillService = new SeckillService(
-                seckillProductMapper, productMapper, orderMapper, orderItemMapper, cacheService, rabbitTemplate);
+                seckillProductMapper, productMapper, orderMapper, orderItemMapper, cacheService, rabbitTemplate, new CacheEvictionSupport(), ledger);
         TransactionTemplate txTemplate = new TransactionTemplate() {
             @Override
             public <T> T execute(org.springframework.transaction.support.TransactionCallback<T> action) {
@@ -132,8 +148,8 @@ class SeckillServiceTest {
             }
         };
         consumer = new SeckillOrderConsumer(
-                seckillProductMapper, orderMapper, orderItemMapper, cacheService, orderService, rabbitTemplate, txTemplate);
-        mqCallbackRegistrar = new SeckillMqCallbackRegistrar(rabbitTemplate, cacheService);
+                seckillProductMapper, orderMapper, orderItemMapper, ledger, orderService, rabbitTemplate, txTemplate);
+        mqCallbackRegistrar = new SeckillMqCallbackRegistrar(rabbitTemplate, ledger);
         UserContext.set(1001L, "runner", "USER");
     }
 
@@ -149,11 +165,18 @@ class SeckillServiceTest {
         when(seckillProductMapper.selectById(10L)).thenReturn(activity);
         when(productMapper.selectById(1001L)).thenReturn(onSaleProduct(1001L));
 
+        when(seckillProductMapper.update(eq(null), any())).thenAnswer(inv -> {
+            activity.setStatus(1);
+            return 1;
+        });
         seckillService.publish(10L);
 
         verify(seckillProductMapper).update(eq(null), any());
         verify(valueOperations).set(eq("yuedong:seckill:info:10"), anyString(), any(Duration.class));
-        verify(valueOperations).set(eq("yuedong:seckill:stock:10"), eq("50"), any(Duration.class));
+        verify(redisTemplate).execute(any(RedisScript.class),
+                eq(List.of("yuedong:seckill:stock:10", "yuedong:seckill:bought:10",
+                        PurchaseLedger.pendingKey(PurchaseLedger.SALE, 10L), PurchaseLedger.ACTIVE_PENDING_KEY)),
+                anyString(), eq("50"), eq("SALE:10"), eq("0"));
         verify(zSetOperations).add(eq(SeckillCacheService.ACTIVE_IDS_KEY), eq("10"), anyDouble());
     }
 
@@ -191,12 +214,8 @@ class SeckillServiceTest {
     }
 
     @Test
-    @SuppressWarnings("unchecked")
-    void submitOrderShouldDeductRedisRecordPendingAndSendMqWithCorrelation() throws Exception {
+    void submitOrderShouldReserveViaRedisOnlyWithoutRedundantStockGetOrDb() throws Exception {
         when(valueOperations.get("yuedong:seckill:info:10")).thenReturn(activeInfoJson(10L, 2));
-        when(redisTemplate.execute(any(RedisScript.class),
-                eq(List.of("yuedong:seckill:stock:10", "yuedong:seckill:bought:10")),
-                eq("1001"), eq("1"), eq("2"))).thenReturn(1L);
 
         SeckillOrderDTO dto = new SeckillOrderDTO();
         dto.setQuantity(1);
@@ -212,72 +231,86 @@ class SeckillServiceTest {
                 msgCaptor.capture(),
                 corrCaptor.capture());
         assertEquals("order:" + result.getOrderId(), corrCaptor.getValue().getId());
-        SeckillCacheService.MqPendingContext pending = cacheService.consumeMqPending(result.getOrderId());
-        assertNotNull(pending);
-        assertEquals(10L, pending.getSeckillId());
-        assertEquals(1001L, pending.getUserId());
-        assertEquals(1, pending.getQuantity());
-        verify(valueOperations, never()).set(
-                eq("yuedong:seckill:mq:pending:" + result.getOrderId()), anyString(), any(Duration.class));
+        verify(ledger).reserve(org.mockito.ArgumentMatchers.argThat(r ->
+                r.id() == result.getOrderId() && r.targetId() == 10L && r.userId() == 1001L && r.qty() == 1
+                        && !r.explicitRequestId()),
+                eq("yuedong:seckill:stock:10"), eq("yuedong:seckill:bought:10"), eq(2));
+        verify(valueOperations, never()).get("yuedong:seckill:stock:10");
+        verify(seckillProductMapper, never()).selectById(any());
         assertEquals(10L, msgCaptor.getValue().getSeckillId());
         assertEquals(1001L, msgCaptor.getValue().getUserId());
     }
 
     @Test
-    @SuppressWarnings("unchecked")
-    void submitOrderShouldMarkLocalSoldOutWhenRedisOutOfStock() throws Exception {
+    void submitOrderShouldRebuildOnceAndRetryWhenRedisStockMissing() throws Exception {
+        when(valueOperations.get("yuedong:seckill:info:13")).thenReturn(activeInfoJson(13L, 2));
+        SeckillProduct activity = activeEntity(13L, 1001L, 10, 2);
+        when(seckillProductMapper.selectById(13L)).thenReturn(activity);
+        when(productMapper.selectById(1001L)).thenReturn(onSaleProduct(1001L));
+        when(orderMapper.listUserBoughtInSeckill(13L)).thenReturn(List.of());
+        when(ledger.reserve(any(), eq("yuedong:seckill:stock:13"), eq("yuedong:seckill:bought:13"), eq(2)))
+                .thenReturn(new PurchaseLedger.ReserveResult(-4L, null))
+                .thenAnswer(inv -> {
+                    PurchaseLedger.Request req = inv.getArgument(0);
+                    return new PurchaseLedger.ReserveResult(1L, req.id());
+                });
+
+        SeckillOrderSubmitVO result = seckillService.submitOrder(13L, new SeckillOrderDTO());
+
+        assertEquals("QUEUING", result.getStatus());
+        verify(ledger, times(1)).rebuild(eq(PurchaseLedger.SALE), eq(13L), any());
+        verify(ledger, times(2)).reserve(any(), eq("yuedong:seckill:stock:13"), eq("yuedong:seckill:bought:13"), eq(2));
+        verify(rabbitTemplate, times(1)).convertAndSend(
+                eq(RabbitConfig.SECKILL_EXCHANGE), eq(RabbitConfig.SECKILL_ORDER_KEY), any(Object.class), any(CorrelationData.class));
+    }
+
+    @Test
+    void submitOrderShouldMarkLocalSoldOutAndReuseCachedIdempotencyOnRetry() throws Exception {
         when(valueOperations.get("yuedong:seckill:info:11")).thenReturn(activeInfoJson(11L, 1));
-        when(redisTemplate.execute(any(RedisScript.class),
-                eq(List.of("yuedong:seckill:stock:11", "yuedong:seckill:bought:11")),
-                eq("1001"), eq("1"), eq("1"))).thenReturn(-1L);
+        when(ledger.reserve(any(), eq("yuedong:seckill:stock:11"), eq("yuedong:seckill:bought:11"), eq(1)))
+                .thenReturn(new PurchaseLedger.ReserveResult(-1L, null));
 
         assertThrows(BizException.class, () -> seckillService.submitOrder(11L, new SeckillOrderDTO()));
         assertTrue(cacheService.isLocalSoldOut(11L));
 
         assertThrows(BizException.class, () -> seckillService.submitOrder(11L, new SeckillOrderDTO()));
-        verify(redisTemplate, times(1)).execute(
-                any(RedisScript.class),
-                eq(List.of("yuedong:seckill:stock:11", "yuedong:seckill:bought:11")),
-                eq("1001"), eq("1"), eq("1"));
+        verify(ledger, times(1)).reserve(any(), eq("yuedong:seckill:stock:11"), eq("yuedong:seckill:bought:11"), eq(1));
         verify(rabbitTemplate, never()).convertAndSend(
                 anyString(), anyString(), any(Object.class), any(CorrelationData.class));
+
+        when(ledger.cachedPrevious(PurchaseLedger.SALE, 1001L, "retry-1", 11L, 1))
+                .thenReturn(new PurchaseLedger.Receipt(7777L, 11L, 1, "QUEUING", null));
+        SeckillOrderDTO retryDto = new SeckillOrderDTO();
+        retryDto.setRequestId("retry-1");
+        retryDto.setQuantity(1);
+        SeckillOrderSubmitVO reused = seckillService.submitOrder(11L, retryDto);
+        assertEquals(7777L, reused.getOrderId());
+        assertEquals("QUEUING", reused.getStatus());
     }
 
     @Test
-    @SuppressWarnings("unchecked")
-    void submitOrderWhenMqFailsShouldRollbackRedisAndMarkFailed() throws Exception {
+    void submitOrderWhenMqFailsShouldRequestRepairAndMarkFailed() throws Exception {
         when(valueOperations.get("yuedong:seckill:info:12")).thenReturn(activeInfoJson(12L, 1));
-        when(redisTemplate.execute(any(RedisScript.class),
-                eq(List.of("yuedong:seckill:stock:12", "yuedong:seckill:bought:12")),
-                eq("1001"), eq("1"), eq("1"))).thenReturn(1L);
         doThrow(new RuntimeException("MQ down")).when(rabbitTemplate)
                 .convertAndSend(anyString(), anyString(), any(Object.class), any(CorrelationData.class));
 
         assertThrows(BizException.class, () -> seckillService.submitOrder(12L, new SeckillOrderDTO()));
 
-        verify(redisTemplate).execute(any(RedisScript.class),
-                eq(List.of("yuedong:seckill:stock:12", "yuedong:seckill:bought:12")),
-                eq("1001"), eq("1"));
-        verify(valueOperations).set(anyString(), eq("系统繁忙，请重新抢购"), eq(Duration.ofMinutes(10)));
+        verify(ledger).fail(any(PurchaseLedger.Request.class), anyString());
     }
 
     @Test
     @SuppressWarnings("unchecked")
-    void mqConfirmNackShouldRollbackRedisAndMarkOrderFailed() throws Exception {
-        cacheService.recordMqPending(8001L, 10L, 1001L, 1);
+    void mqConfirmNackShouldRequestRepairAndMarkOrderFailed() throws Exception {
 
         mqCallbackRegistrar.onConfirm(new CorrelationData("order:8001"), false, "broker reject");
 
-        verify(redisTemplate).execute(any(RedisScript.class),
-                eq(List.of("yuedong:seckill:stock:10", "yuedong:seckill:bought:10")),
-                eq("1001"), eq("1"));
-        verify(valueOperations).set(eq("yuedong:seckill:order:fail:8001"), anyString(), eq(Duration.ofMinutes(10)));
+        verify(ledger).fail(eq(8001L), anyString());
     }
 
     @Test
     @SuppressWarnings("unchecked")
     void mqReturnedMessageShouldRollbackOnceAndIgnoreFollowingAckTrue() throws Exception {
-        cacheService.recordMqPending(8002L, 10L, 1001L, 2);
 
         MessageProperties props = new MessageProperties();
         props.setHeader("spring_returned_message_correlation", "order:8002");
@@ -286,9 +319,7 @@ class SeckillServiceTest {
         mqCallbackRegistrar.onReturned(returned);
         mqCallbackRegistrar.onConfirm(new CorrelationData("order:8002"), true, null);
 
-        verify(redisTemplate, times(1)).execute(any(RedisScript.class),
-                eq(List.of("yuedong:seckill:stock:10", "yuedong:seckill:bought:10")),
-                eq("1001"), eq("2"));
+        verify(ledger).fail(eq(8002L), anyString());
     }
 
     @Test
@@ -306,6 +337,7 @@ class SeckillServiceTest {
         assertEquals(10L, orderCaptor.getValue().getSeckillId());
         assertEquals(9900, orderCaptor.getValue().getPayAmount());
         verify(orderItemMapper).insert(any(SportOrderItem.class));
+        verify(ledger).completeInCache(PurchaseLedger.SALE, 10L, 9001L);
         verify(rabbitTemplate).convertAndSend(
                 RabbitConfig.SECKILL_EXCHANGE, RabbitConfig.SECKILL_ORDER_DELAY_KEY, 9001L);
     }
@@ -319,15 +351,11 @@ class SeckillServiceTest {
 
         assertThrows(AmqpRejectAndDontRequeueException.class, () -> consumer.onSeckillOrder(msg));
         verify(seckillProductMapper, never()).decrStock(any(), anyInt());
-        verify(valueOperations).set(
-                eq("yuedong:seckill:order:fail:9002"), eq("超出秒杀每人限购数量"), eq(Duration.ofMinutes(10)));
-
-        when(valueOperations.get("yuedong:seckill:order:fail:9002")).thenReturn("超出秒杀每人限购数量");
+        verify(ledger, never()).completeInCache(anyString(), anyLong(), anyLong());
         consumer.onSeckillOrderDlq(msg);
-        verify(redisTemplate).execute(any(RedisScript.class),
-                eq(List.of("yuedong:seckill:stock:10", "yuedong:seckill:bought:10")),
-                eq("1001"), eq("1"));
-
+        verify(ledger).fail(org.mockito.ArgumentMatchers.argThat(r -> r.id() == 9002L && r.targetId() == 10L), anyString());
+        when(ledger.receipt("SALE", 1001L, 9002L)).thenReturn(
+                new PurchaseLedger.Receipt(9002L, 10L, 1, "FAILED", "超出秒杀每人限购数量"));
         when(orderMapper.selectById(9002L)).thenReturn(null);
         SeckillOrderResultVO failed = seckillService.queryOrderResult(9002L);
         assertEquals("FAILED", failed.getStatus());
@@ -337,7 +365,8 @@ class SeckillServiceTest {
     @Test
     void queryOrderResultShouldReturnQueuingUntilPersisted() {
         when(orderMapper.selectById(7001L)).thenReturn(null);
-        when(valueOperations.get("yuedong:seckill:order:fail:7001")).thenReturn(null);
+        when(ledger.receipt("SALE", 1001L, 7001L)).thenReturn(
+                new PurchaseLedger.Receipt(7001L, 10L, 1, "QUEUING", null));
         SeckillOrderResultVO queuing = seckillService.queryOrderResult(7001L);
         assertEquals("QUEUING", queuing.getStatus());
 
@@ -372,9 +401,10 @@ class SeckillServiceTest {
 
         seckillService.reheat(10L);
 
-        verify(valueOperations).set(eq("yuedong:seckill:stock:10"), eq("17"), any(Duration.class));
-        verify(redisTemplate).delete("yuedong:seckill:bought:10");
-        verify(hashOperations).putAll(eq("yuedong:seckill:bought:10"), eq(Map.of("1001", "2", "1002", "1")));
+        verify(redisTemplate).execute(any(RedisScript.class),
+                eq(List.of("yuedong:seckill:stock:10", "yuedong:seckill:bought:10",
+                        PurchaseLedger.pendingKey(PurchaseLedger.SALE, 10L), PurchaseLedger.ACTIVE_PENDING_KEY)),
+                anyString(), eq("17"), eq("SALE:10"), eq("0"), anyString(), anyString(), anyString(), anyString());
     }
 
     @Test

@@ -7,6 +7,8 @@
  */
 package com.yuedong.points.service;
 
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.github.benmanes.caffeine.cache.Cache;
@@ -140,16 +142,16 @@ public class BoardService {
             if (dirtySeasons.contains(season.getId()) && !rebuildSeasonWithLock(season.getId(), true)) {
                 return myRankFromDatabase(season, userId);
             }
-            Long rank = redisTemplate.opsForZSet().reverseRank(key, userId.toString());
-            Double score = redisTemplate.opsForZSet().score(key, userId.toString());
+            Long rank = redisTemplate.opsForZSet().reverseRank(key, member(userId));
+            Double score = redisTemplate.opsForZSet().score(key, member(userId));
             if (rank == null && !isInEmptyCooldown(season.getId())) {
                 Long total = redisTemplate.opsForZSet().zCard(key);
                 if (total == null || total == 0) {
                     if (!rebuildSeasonWithLock(season.getId(), false)) {
                         return myRankFromDatabase(season, userId);
                     }
-                    rank = redisTemplate.opsForZSet().reverseRank(key, userId.toString());
-                    score = redisTemplate.opsForZSet().score(key, userId.toString());
+                    rank = redisTemplate.opsForZSet().reverseRank(key, member(userId));
+                    score = redisTemplate.opsForZSet().score(key, member(userId));
                 }
             }
             return buildMyRankVO(season, rank == null ? 0 : rank.intValue() + 1,
@@ -177,30 +179,71 @@ public class BoardService {
         }).toList();
     }
 
-    /**
-     * 累加（或扣减）用户在赛季榜上的积分，必须在积分流水落库后调用。
-     *
-     * <p>已结束归档的赛季不再写入 Redis，防止已删除的老赛季 Key 重新出现；
-     * Redis 异常时记录 {@link #dirtySeasons} 并降级跳过，避免拖垮已落库的积分流水事务。
-     *
-     * @param points 正数加分、负数扣回；为 0 或赛季为空时跳过
-     */
+    // ZREVRANGE 同分时按字典序倒排，用定宽反码使较小的正整数 ID 在前。
+    static String member(long uid) {
+        return String.format(java.util.Locale.ROOT, "%019d", Long.MAX_VALUE - uid);
+    }
+
+    private static long userOf(String member) {
+        return Long.MAX_VALUE - Long.parseLong(member);
+    }
+
+    /** 与账本一起写入待刷新项。提交后的即时刷新失败也可从数据库恢复。 */
     public void increment(Long userId, int points, Integer seasonId) {
-        if (seasonId == null || points == 0) {
-            return;
+        if (seasonId == null || points == 0) return;
+        pointsRecordMapper.queueRefresh(seasonId, userId);
+        if (TransactionSynchronizationManager.isSynchronizationActive()) {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override public void afterCommit() {
+                    refreshUser(seasonId, userId, false);
+                }
+            });
+        } else {
+            refreshUser(seasonId, userId, false);
         }
-        Season season = seasonService.getById(seasonId);
-        if (isArchivedSeason(season)) {
-            return;
+    }
+
+    @Scheduled(fixedDelay = 1000)
+    public void flushBoardChanges() {
+        for (var change : pointsRecordMapper.pendingRefreshes()) {
+            if (refreshUser(change.seasonId(), change.userId(), true)) {
+                // 同一用户可能已有更新的流水，旧任务不能删除新版本。
+                pointsRecordMapper.acknowledge(change);
+            }
         }
-        String key = RedisKeys.BOARD_TOTAL + seasonId;
+    }
+
+    private boolean refreshUser(Integer sid, Long uid, boolean background) {
         try {
-            redisTemplate.opsForZSet().incrementScore(key, userId.toString(), points);
-            emptyCooldown.remove(seasonId);
-        } catch (DataAccessException e) {
-            dirtySeasons.add(seasonId);
-            log.warn("累加 Redis 赛季榜单失败，已标记待重建，seasonId={}, userId={}, points={}",
-                    seasonId, userId, points, e);
+            Season season = seasonService.getById(sid);
+            if (isArchivedSeason(season)) {
+                if (!background) return false;
+                seasonService.refreshArchive(season);
+                return true;
+            }
+            String token = redisLock.tryLock(REBUILD_LOCK_KEY, REBUILD_LOCK_TTL);
+            if (token == null) return false;
+            try {
+                String key = RedisKeys.BOARD_TOTAL + sid;
+                if (!Boolean.TRUE.equals(redisTemplate.hasKey(key))) {
+                    doRebuildSeason(sid);
+                } else {
+                    Integer score = pointsRecordMapper.sumUserPointsBySeason(sid, uid);
+                    if (score == null || score == 0) {
+                        redisTemplate.opsForZSet().remove(key, member(uid));
+                    } else {
+                        redisTemplate.opsForZSet().add(key, member(uid), score);
+                    }
+                    emptyCooldown.remove(sid);
+                }
+                return true;
+            } finally {
+                redisLock.unlock(REBUILD_LOCK_KEY, token);
+            }
+        } catch (RuntimeException e) {
+            dirtySeasons.add(sid);
+            log.warn("榜单刷新失败，保留待刷新项 seasonId={}, userId={}", sid, uid, e);
+            return false;
         }
     }
 
@@ -232,7 +275,7 @@ public class BoardService {
         List<BoardItemVO> list = new ArrayList<>();
         if (tuples != null && !tuples.isEmpty()) {
             List<Long> userIds = tuples.stream()
-                    .map(t -> t.getValue() == null ? null : Long.valueOf(t.getValue()))
+                    .map(t -> t.getValue() == null ? null : userOf(t.getValue()))
                     .filter(id -> id != null)
                     .toList();
             Map<Long, UserBriefDTO> userMap = fetchUserMap(userIds);
@@ -242,7 +285,7 @@ public class BoardService {
                 if (tuple.getValue() == null) {
                     continue;
                 }
-                Long userId = Long.valueOf(tuple.getValue());
+                Long userId = userOf(tuple.getValue());
                 int score = tuple.getScore() == null ? 0 : tuple.getScore().intValue();
                 list.add(toBoardItem(rank++, userId, score, userMap.get(userId)));
             }
@@ -251,8 +294,8 @@ public class BoardService {
         BoardVO vo = buildPageVO(season, total, pages, list);
         Long userId = UserContext.getUserId();
         if (userId != null) {
-            Long rank = redisTemplate.opsForZSet().reverseRank(key, userId.toString());
-            Double score = redisTemplate.opsForZSet().score(key, userId.toString());
+            Long rank = redisTemplate.opsForZSet().reverseRank(key, member(userId));
+            Double score = redisTemplate.opsForZSet().score(key, member(userId));
             vo.setMyRank(rank == null ? 0 : rank.intValue() + 1);
             vo.setMyPoints(score == null ? 0 : score.intValue());
         }
@@ -381,7 +424,7 @@ public class BoardService {
         redisTemplate.delete(tempKey);
         Set<ZSetOperations.TypedTuple<String>> tuples = sums.stream()
                 .filter(sum -> sum.getUserId() != null && sum.getTotal() != null)
-                .map(sum -> ZSetOperations.TypedTuple.of(sum.getUserId().toString(), sum.getTotal().doubleValue()))
+                .map(sum -> ZSetOperations.TypedTuple.of(member(sum.getUserId()), sum.getTotal().doubleValue()))
                 .collect(Collectors.toSet());
         if (!tuples.isEmpty()) {
             // 批量 ZADD + 原子 RENAME 覆盖，不出现目标 key 消失的空档

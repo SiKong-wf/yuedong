@@ -60,7 +60,9 @@ export const getSeckillOrderResult = (orderId) => request.get(`/seckill/orders/$
 
 // 优惠券（用户端）：可领取列表、领取、我的优惠券分页
 export const getAvailableCoupons = () => request.get('/user-coupons/available')
-export const receiveCoupon = (couponId) => request.post(`/user-coupons/${couponId}/receive`)
+export const receiveCoupon = (couponId, requestId) =>
+  request.post('/user-coupons/' + couponId + '/receive', null, { params: { requestId } })
+export const getCouponReceipt = (id) => request.get('/user-coupons/receipts/' + id)
 export const getMyCoupons = (params) => request.get('/user-coupons/page', { params })
 
 // 订单：创建、支付（模拟）、取消、分页、详情
@@ -71,6 +73,7 @@ export const getOrders = (params) => request.get('/orders/page', { params })
 export const getOrder = (orderId) => request.get(`/orders/${orderId}`)
 
 // 管理端：商品维护、增量调库存与上下架（status/delta 通过 query 传递，请求体为空）
+export const getAdminProduct = id => request.get('/admin/products/' + id)
 export const getAdminProducts = (params) => request.get('/admin/products/page', { params })
 export const saveProduct = (data) => request.post('/admin/products', data)
 export const updateProduct = (id, data) => request.put(`/admin/products/${id}`, data)

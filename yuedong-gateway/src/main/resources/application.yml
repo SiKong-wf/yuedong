@@ -58,9 +58,9 @@ spring:
             - Path=/api/products/**,/api/user-coupons/**,/api/orders/**,/api/seckill/**,/api/admin/products/**,/api/admin/coupons/**,/api/admin/seckill/**
           filters:
             - StripPrefix=1
-        # Python Agent 服务：直连本机 8090，不经过 Nacos，且不做 StripPrefix（Agent 自身以 /agent 为前缀）
+        # Python Agent 服务：默认直连本机 8090，可用 COACH_BASE_URL 覆盖，不经过 Nacos，且不做 StripPrefix（Agent 自身以 /agent 为前缀）
         - id: yuedong-agent
-          uri: http://127.0.0.1:8090
+          uri: ${COACH_BASE_URL:http://127.0.0.1:8090}
           predicates:
             - Path=/agent/**
       # 全局跨域：开发期放开所有来源，生产环境应收紧 allowed-origin-patterns

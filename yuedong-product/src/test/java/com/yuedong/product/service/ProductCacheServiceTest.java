@@ -266,6 +266,32 @@ class ProductCacheServiceTest {
         verify(categoryMapper, never()).selectById(1L);
     }
 
+    @Test
+    void coldReadsShareOneDatabaseQuery() throws Exception {
+        when(redisTemplate.opsForValue()).thenReturn(valueOperations);
+        when(categoryMapper.selectById(1L)).thenReturn(category());
+        stubDetailLockAcquired();
+        int callers = 12;
+        var readers = new java.util.concurrent.CountDownLatch(callers + 1);
+        when(valueOperations.get(DETAIL_KEY)).thenAnswer(inv -> {
+            readers.countDown();
+            return null;
+        });
+        when(productMapper.selectById(PRODUCT_ID)).thenAnswer(inv -> {
+            org.junit.jupiter.api.Assertions.assertTrue(readers.await(5, TimeUnit.SECONDS));
+            return product();
+        });
+        var pool = java.util.concurrent.Executors.newFixedThreadPool(callers);
+        try {
+            var results = java.util.stream.IntStream.range(0, callers)
+                    .mapToObj(i -> pool.submit(() -> cacheService.getDetail(PRODUCT_ID))).toList();
+            for (var result : results) assertEquals(12, result.get(10, TimeUnit.SECONDS).getStock());
+            verify(productMapper).selectById(PRODUCT_ID);
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
     private void stubDetailLockAcquired() throws Exception {
         when(redissonClient.getLock(DETAIL_LOCK_KEY)).thenReturn(lock);
         when(lock.tryLock(50, TimeUnit.MILLISECONDS)).thenReturn(true);

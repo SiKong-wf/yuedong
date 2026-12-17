@@ -9,8 +9,6 @@ package com.yuedong.points.service;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.extension.service.impl.ServiceImpl;
-import com.github.benmanes.caffeine.cache.Cache;
-import com.github.benmanes.caffeine.cache.Caffeine;
 import com.yuedong.common.exception.BizException;
 import com.yuedong.common.exception.ErrorCode;
 import com.yuedong.points.domain.dto.SeasonFormDTO;
@@ -21,116 +19,81 @@ import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
-import java.time.Duration;
 import java.time.LocalDate;
 import java.time.format.DateTimeFormatter;
 import java.util.List;
 
-/**
- * 赛季配置服务，赛季状态取值为 0 未开始、1 进行中、2 已结束。
- *
- * <p>关键约束：系统允许「无进行中赛季」时自动按自然月补建，赛季名称固定为 {@code yyyy年MM月赛季}，
- * 由 {@code uk_name} 唯一索引兜底并发重复创建；调用方（积分、榜单）默认总是能拿到一个赛季。
- */
+/** 以业务日期匹配赛季。仅新建、关闭及补建时串行修改日历。 */
 @Service
 @RequiredArgsConstructor
 public class SeasonService extends ServiceImpl<SeasonMapper, Season> {
-
-    private static final String CURRENT_SEASON_KEY = "CURRENT";
-
     private final BoardArchiveService boardArchiveService;
 
-    /** 当前进行中赛季本地缓存（TTL 30 秒），避免每次查榜和发积分都查 sport_season 表。 */
-    private final Cache<String, Season> currentSeasonCache = Caffeine.newBuilder()
-            .maximumSize(1)
-            .expireAfterWrite(Duration.ofSeconds(30))
-            .build();
-
-    /** 按赛季 ID 缓存赛季元信息（TTL 1 分钟）。 */
-    private final Cache<Integer, Season> seasonByIdCache = Caffeine.newBuilder()
-            .maximumSize(100)
-            .expireAfterWrite(Duration.ofMinutes(1))
-            .build();
-
-    /**
-     * 取当前进行中的赛季（status=1，id 最大者）；不存在则按当前自然月自动创建。
-     *
-     * <p>注意：自动创建失败（并发唯一键冲突）时会按名称回查，若另一事务尚未提交则可能返回 null。
-     */
+    @Transactional
     public Season currentSeason() {
-        Season cached = currentSeasonCache.getIfPresent(CURRENT_SEASON_KEY);
-        if (cached != null) {
-            return cached;
-        }
-        Season season = lambdaQuery()
-                .eq(Season::getStatus, 1)
-                .orderByDesc(Season::getId)
-                .last("limit 1")
-                .one();
-        if (season == null) {
-            season = createCurrentMonthSeason();
-        }
-        if (season != null) {
-            currentSeasonCache.put(CURRENT_SEASON_KEY, season);
-            if (season.getId() != null) {
-                seasonByIdCache.put(season.getId(), season);
+        return forDate(LocalDate.now());
+    }
+
+    @Transactional
+    public Season forDate(LocalDate date) {
+        var match = new LambdaQueryWrapper<Season>()
+                .le(Season::getBeginDate, date).ge(Season::getEndDate, date)
+                .ne(!date.isBefore(LocalDate.now()), Season::getStatus, 2)
+                .orderByDesc(Season::getId).last("limit 1");
+        Season found = baseMapper.selectOne(match);
+        if (found != null) return effectiveStatus(found);
+
+        baseMapper.lockCalendar();
+        List<Season> seasons = baseMapper.selectList(new LambdaQueryWrapper<Season>()
+                .orderByDesc(Season::getId).last("FOR UPDATE"));
+        LocalDate begin = date.withDayOfMonth(1);
+        LocalDate end = date.withDayOfMonth(date.lengthOfMonth());
+        for (Season s : seasons) {
+            if (s.getEndDate().isBefore(date)) {
+                if (!s.getEndDate().isBefore(begin)) begin = s.getEndDate().plusDays(1);
+            } else if (s.getBeginDate().isAfter(date)) {
+                if (!s.getBeginDate().isAfter(end)) end = s.getBeginDate().minusDays(1);
+            } else if (s.getStatus() != 2 || date.isBefore(LocalDate.now())) {
+                return effectiveStatus(s);
+            } else {
+                begin = date; // 手工提前关赛，本日之后另开一段
             }
         }
-        return season;
-    }
-
-    /**
-     * 按 id 取赛季，id 为空或 0 时回退到当前赛季。
-     *
-     * @throws BizException 赛季不存在（SEASON_NOT_FOUND）
-     */
-    public Season getSeason(Integer seasonId) {
-        if (seasonId == null || seasonId == 0) {
-            return currentSeason();
-        }
-        Season cached = seasonByIdCache.getIfPresent(seasonId);
-        if (cached != null) {
-            return cached;
-        }
-        Season season = getById(seasonId);
-        if (season == null) {
-            throw new BizException(ErrorCode.SEASON_NOT_FOUND, "赛季不存在");
-        }
-        seasonByIdCache.put(seasonId, season);
-        return season;
-    }
-
-    /**
-     * 查询全部赛季，按 id 倒序（新赛季在前），供前端赛季下拉。
-     */
-    public List<Season> listSeasons() {
-        return lambdaQuery().orderByDesc(Season::getId).list();
-    }
-
-    /**
-     * 按自然月创建进行中的赛季；并发冲突时回查已存在记录。
-     */
-    private Season createCurrentMonthSeason() {
-        LocalDate first = LocalDate.now().withDayOfMonth(1);
-        LocalDate last = first.withDayOfMonth(first.lengthOfMonth());
-        String name = first.format(DateTimeFormatter.ofPattern("yyyy年MM月")) + "赛季";
+        String name = date.format(DateTimeFormatter.ofPattern("yyyy年MM月")) + "赛季";
+        var names = seasons.stream().map(Season::getName).collect(java.util.stream.Collectors.toSet());
+        String candidate = name;
+        for (int i = 2; names.contains(candidate); i++) candidate = name + "-" + i;
         Season season = new Season();
-        season.setName(name);
-        season.setBeginDate(first);
-        season.setEndDate(last);
+        season.setName(candidate);
+        season.setBeginDate(begin);
+        season.setEndDate(end);
         season.setStatus(1);
-        try {
-            save(season);
-            return season;
-        } catch (DuplicateKeyException e) {
-            // 多实例同时触发懒创建时，唯一索引保证只有一个成功，其余按名称取已有记录。
-            return lambdaQuery().eq(Season::getName, name).one();
-        }
+        save(season);
+        return effectiveStatus(season);
     }
 
-    /**
-     * 按赛季名称精确查询，未找到返回 null。
-     */
+    private Season effectiveStatus(Season season) {
+        if (season.getStatus() != 2) season.setStatus(season.getBeginDate().isAfter(LocalDate.now()) ? 0 : 1);
+        return season;
+    }
+
+    @Transactional
+    public Season getSeason(Integer seasonId) {
+        if (seasonId == null || seasonId == 0) return currentSeason();
+        Season season = getById(seasonId);
+        if (season == null) throw new BizException(ErrorCode.SEASON_NOT_FOUND, "赛季不存在");
+        return effectiveStatus(season);
+    }
+
+    public List<Season> listSeasons() {
+        return lambdaQuery().orderByDesc(Season::getBeginDate).orderByDesc(Season::getId)
+                .list().stream().map(this::effectiveStatus).toList();
+    }
+
+    public void refreshArchive(Season season) {
+        boardArchiveService.archiveAndClose(season);
+    }
+
     public Season getByName(String name) {
         return lambdaQuery().eq(Season::getName, name).one();
     }
@@ -139,7 +102,7 @@ public class SeasonService extends ServiceImpl<SeasonMapper, Season> {
      * 无条件查询全部赛季（管理端使用，含已结束赛季）。
      */
     public List<Season> listAll() {
-        return getBaseMapper().selectList(new LambdaQueryWrapper<>());
+        return listSeasons();
     }
 
     /**
@@ -152,6 +115,12 @@ public class SeasonService extends ServiceImpl<SeasonMapper, Season> {
         if (dto.getEndDate().isBefore(dto.getBeginDate())) {
             throw new BizException(ErrorCode.BAD_REQUEST, "赛季结束日期不能早于开始日期");
         }
+        baseMapper.lockCalendar();
+        if (!baseMapper.selectList(new LambdaQueryWrapper<Season>()
+                .le(Season::getBeginDate, dto.getEndDate()).ge(Season::getEndDate, dto.getBeginDate())
+                .last("LIMIT 1 FOR UPDATE")).isEmpty()) {
+            throw new BizException(ErrorCode.CONFLICT, "日期与已有赛季重叠");
+        }
         Season season = new Season();
         season.setName(dto.getName());
         season.setBeginDate(dto.getBeginDate());
@@ -159,7 +128,6 @@ public class SeasonService extends ServiceImpl<SeasonMapper, Season> {
         season.setStatus(1);
         try {
             save(season);
-            evictLocalCaches();
         } catch (DuplicateKeyException e) {
             throw new BizException(ErrorCode.CONFLICT, "赛季名称已存在");
         }
@@ -172,6 +140,7 @@ public class SeasonService extends ServiceImpl<SeasonMapper, Season> {
      */
     @Transactional
     public void closeSeason(Integer id) {
+        baseMapper.lockCalendar();
         Season season = getById(id);
         if (season == null) {
             throw new BizException(ErrorCode.SEASON_NOT_FOUND, "赛季不存在");
@@ -181,12 +150,12 @@ public class SeasonService extends ServiceImpl<SeasonMapper, Season> {
             return;
         }
         // 先归档前 N 名再改状态，保证「已结束」与「已归档」同时成立
+        LocalDate today = LocalDate.now();
+        if (season.getBeginDate().isAfter(today)) throw new BizException(ErrorCode.CONFLICT, "赛季尚未开始");
+        if (season.getEndDate().isAfter(today)) {
+            season.setEndDate(today);
+            updateById(season);
+        }
         boardArchiveService.archiveAndClose(season);
-        evictLocalCaches();
-    }
-
-    private void evictLocalCaches() {
-        currentSeasonCache.invalidateAll();
-        seasonByIdCache.invalidateAll();
     }
 }

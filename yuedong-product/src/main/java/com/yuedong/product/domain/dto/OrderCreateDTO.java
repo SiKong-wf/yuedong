@@ -30,5 +30,6 @@ public class OrderCreateDTO {
     private Integer quantity = 1;
     private Long userCouponId;
     @NotBlank(message = "下单请求id不能为空")
+    @jakarta.validation.constraints.Size(max = 64)
     private String requestId;
 }

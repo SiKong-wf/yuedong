@@ -53,7 +53,7 @@
             <p>{{ couponText(c) }}</p>
             <small>有效期至 {{ c.issueEndTime || '长期' }}</small>
           </div>
-          <el-button type="primary" :disabled="c.received || !c.available" @click="receive(c)">
+          <el-button type="primary" :disabled="!c.canReceive || receiving.has(c.id)" @click="receive(c)">
             {{ couponBtnText(c) }}
           </el-button>
         </article>
@@ -267,12 +267,16 @@
 </template>
 
 <script setup>
+import {
+  ElButton, ElDialog, ElEmpty, ElForm, ElFormItem, ElImage,
+  ElInputNumber, ElMessage, ElMessageBox, ElOption, ElPagination, ElProgress,
+  ElSelect, ElTag
+} from 'element-plus'
 // 商城页组件职责：展示可领取优惠券与商品列表，支持领券、选券下单与模拟支付。
 // 关键状态：categories/products（分类与商品分页）、coupons（可领取券）、myCoupons（下单可选券）、
 // categoryId/page（筛选与分页）、selected + buyForm（购买弹窗：数量、所选券、幂等 requestId）。
 import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
 import { useRouter } from 'vue-router'
-import { ElMessage, ElMessageBox } from 'element-plus'
 import {
   createOrder,
   getAvailableCoupons,
@@ -283,6 +287,7 @@ import {
   getSeckillOrderResult,
   payOrder,
   receiveCoupon,
+  getCouponReceipt,
   submitSeckillOrder
 } from '../api'
 
@@ -295,6 +300,7 @@ const grabbingId = ref(null)
 const nowMs = ref(Date.now())
 let clockTimer = null
 let pollTimer = null
+let pollVersion = 0
 let pointerFrame = 0
 const seckillDialog = reactive({
   visible: false,
@@ -361,7 +367,8 @@ function isSupportedCoupon(coupon) {
 
 // 领券按钮文案：区分已领取、未到发放开始时间、已领完、可领取
 function couponBtnText(c) {
-  if (c.received) return '已领取'
+  if (receiving.has(c.id)) return '处理中'
+  if (c.remainingLimit === 0) return '已达限额'
   if (c.issueBeginTime && nowMs.value < new Date(c.issueBeginTime).getTime()) return '未开始'
   return c.available ? '领取' : '已领完'
 }
@@ -452,10 +459,30 @@ async function loadCoupons() {
 }
 
 // 领取优惠券：成功后刷新可领取列表（按钮状态变为已领取/已领完）
+const receiving = reactive(new Set())
+const couponRequests = new Map()
 async function receive(c) {
-  await receiveCoupon(c.id)
-  ElMessage.success('领取成功')
-  await loadCoupons()
+  if (receiving.has(c.id)) return
+  receiving.add(c.id)
+  const key = couponRequests.get(c.id) || crypto.randomUUID()
+  couponRequests.set(c.id, key)
+  try {
+    const { userCouponId } = await receiveCoupon(c.id, key)
+    for (let i = 0; i < 12; i++) {
+      const result = await getCouponReceipt(userCouponId)
+      if (result.status !== 'QUEUING') {
+        couponRequests.delete(c.id)
+        if (result.status === 'ISSUED') ElMessage.success('优惠券已到账')
+        else ElMessage.error('领券未成功，请稍后重试')
+        await loadCoupons()
+        return
+      }
+      await new Promise(resolve => setTimeout(resolve, 500))
+    }
+    ElMessage.info('领券仍在处理中，请稍后查看我的优惠券')
+  } finally {
+    receiving.delete(c.id)
+  }
 }
 
 // 打开购买弹窗：记录商品、重置数量与选券，生成 requestId 作为下单幂等号，
@@ -561,15 +588,19 @@ function grabBtnText(s) {
 }
 
 function stopPoll() {
+  pollVersion++
   if (pollTimer) {
     clearTimeout(pollTimer)
     pollTimer = null
   }
 }
 
-async function pollResult(orderId, attempt) {
+async function pollResult(orderId, attempt, version = pollVersion) {
+  const current = () => version === pollVersion && seckillDialog.visible && seckillDialog.orderId === orderId
+  if (!current()) return
   try {
     const res = await getSeckillOrderResult(orderId)
+    if (!current()) return
     if (res?.status === 'CREATED' && res.order) {
       seckillDialog.state = 'CREATED'
       seckillDialog.order = res.order
@@ -585,22 +616,31 @@ async function pollResult(orderId, attempt) {
   } catch (e) {
     // 忽略单次轮询抖动，继续下次重试
   }
+  if (!current()) return
   if (attempt >= 15) {
     seckillDialog.state = 'TIMEOUT'
     await loadSeckill()
     return
   }
-  pollTimer = setTimeout(() => pollResult(orderId, attempt + 1), 600)
+  pollTimer = setTimeout(() => pollResult(orderId, attempt + 1, version), 600)
 }
 
+const saleRequests = new Map()
 async function grabSeckill(s) {
+  if (grabbingId.value) return
+  const version = pollVersion
   grabbingId.value = s.id
   try {
     const qty = s.perUserLimit > 1 ? (seckillQty[s.id] || 1) : 1
+    const key = JSON.stringify([s.id, qty])
+    const requestId = saleRequests.get(key) || crypto.randomUUID()
+    saleRequests.set(key, requestId)
     const res = await submitSeckillOrder(s.id, {
       quantity: qty,
-      requestId: crypto.randomUUID()
+      requestId
     })
+    saleRequests.delete(key)
+    if (version !== pollVersion) return
     seckillDialog.orderId = res.orderId
     seckillDialog.order = null
     seckillDialog.failReason = ''
@@ -614,10 +654,12 @@ async function grabSeckill(s) {
 }
 
 async function paySeckillOrder() {
-  if (!seckillDialog.order) return
+  if (!seckillDialog.order || seckillDialog.order.id !== seckillDialog.orderId) return
+  const version = pollVersion
   seckillDialog.paying = true
   try {
     await payOrder(seckillDialog.order.id)
+    if (version !== pollVersion) return
     ElMessage.success('模拟支付成功')
     seckillDialog.visible = false
     await loadSeckill()

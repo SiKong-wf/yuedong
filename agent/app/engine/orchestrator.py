@@ -22,8 +22,15 @@ from openai import AsyncOpenAI
 from ..auth import UserIdentity
 from ..config import settings
 from ..gateway_client import GatewayClient
-from ..tools.registry import dispatch_tool, select_tools
-from ..workspace.conv_store import append_message, create_conversation, get_conversation
+from ..tools.registry import dispatch_tool, route_tools
+from ..tools.router import update_task_state_from_turn
+from ..workspace.conv_store import (
+    append_message,
+    create_conversation,
+    get_conversation,
+    list_messages,
+    update_task_state,
+)
 from ..workspace.sandbox import ConversationBusyError, conversation_generation_guard
 from .context_builder import build_messages
 
@@ -53,6 +60,7 @@ async def stream_coach_chat(
     client_message_id: str | None = None,
     llm_client: Any | None = None,
     gw: GatewayClient | None = None,
+    routing_strategy: str = "context",
 ) -> AsyncIterator[dict[str, Any]]:
     """执行一次完整的真流式对话生命周期。"""
     user_id = identity.user_id
@@ -98,15 +106,37 @@ async def stream_coach_chat(
             },
         }
 
-        messages = build_messages(user_id, conv, message.strip())
-        tools = select_tools(identity, message.strip(), incognito=is_incognito)
+        recent_history = list_messages(
+            user_id,
+            conv_id,
+            after_seq=max(int(conv.get("compactUntilSeq") or 0), int(conv.get("modeStartSeq") or 0)),
+            limit=8,
+        )
+        route_decision = route_tools(
+            identity,
+            message.strip(),
+            incognito=is_incognito,
+            task_state=conv.get("taskState"),
+            history=recent_history,
+            current_seq=int(user_msg.get("seq") or 0),
+            strategy=routing_strategy,
+        )
+        tools = route_decision.tools
+        messages = build_messages(
+            user_id,
+            conv,
+            message.strip(),
+            extra_tail_hint=route_decision.context_hint,
+        )
         client = llm_client or _default_llm_client()
 
         steps: list[dict[str, Any]] = []
         notices: list[dict[str, Any]] = []
         action_cards: list[dict[str, Any]] = []
+        turn_sport_seconds: dict[str, int] = {}
         usage_total = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
         accumulated_text: list[str] = []
+        first_token_ms: int | None = None
         saved_assistant = False
 
         try:
@@ -135,6 +165,8 @@ async def stream_coach_chat(
                         continue
                     delta = chunk.choices[0].delta
                     if getattr(delta, "content", None):
+                        if first_token_ms is None:
+                            first_token_ms = elapsed_ms()
                         turn_content.append(delta.content)
                         accumulated_text.append(delta.content)
                         yield {"event": "delta", "data": {"content": delta.content}}
@@ -167,6 +199,14 @@ async def stream_coach_chat(
                         usage=usage_total,
                     )
                     saved_assistant = True
+                    next_task_state = update_task_state_from_turn(
+                        conv.get("taskState"),
+                        user_message=message.strip(),
+                        steps=steps,
+                        current_seq=int(assistant_msg.get("seq") or 0),
+                        resolved_candidate=route_decision.resolved_candidate,
+                    )
+                    await update_task_state(user_id, conv_id, next_task_state)
                     yield {
                         "event": "done",
                         "data": {
@@ -179,6 +219,10 @@ async def stream_coach_chat(
                             "user_message_id": user_msg["id"],
                             "assistant_message_id": assistant_msg["id"],
                             "elapsed_ms": assistant_msg.get("elapsedMs"),
+                            "ttft_ms": first_token_ms,
+                            "route_reason": route_decision.reason,
+                            "tools_count": len(tools),
+                            "shop_mounted": route_decision.shop_mounted,
                         },
                     }
                     return
@@ -219,6 +263,8 @@ async def stream_coach_chat(
                         identity,
                         incognito=is_incognito,
                         gw=gw,
+                        user_message=message.strip(),
+                        turn_sport_seconds=turn_sport_seconds,
                     )
                     steps.append({
                         "tool": tool_name,
@@ -253,6 +299,14 @@ async def stream_coach_chat(
                 usage=usage_total,
             )
             saved_assistant = True
+            next_task_state = update_task_state_from_turn(
+                conv.get("taskState"),
+                user_message=message.strip(),
+                steps=steps,
+                current_seq=int(assistant_msg.get("seq") or 0),
+                resolved_candidate=route_decision.resolved_candidate,
+            )
+            await update_task_state(user_id, conv_id, next_task_state)
             yield {
                 "event": "done",
                 "data": {
@@ -265,6 +319,10 @@ async def stream_coach_chat(
                     "user_message_id": user_msg["id"],
                     "assistant_message_id": assistant_msg["id"],
                     "elapsed_ms": assistant_msg.get("elapsedMs"),
+                    "ttft_ms": first_token_ms,
+                    "route_reason": route_decision.reason,
+                    "tools_count": len(tools),
+                    "shop_mounted": route_decision.shop_mounted,
                 },
             }
         except asyncio.CancelledError:
@@ -313,6 +371,7 @@ async def run_coach_chat(
     client_message_id: str | None = None,
     llm_client: Any | None = None,
     gw: GatewayClient | None = None,
+    routing_strategy: str = "context",
 ) -> dict[str, Any]:
     """非流式封装（兼容 /agent/chat）。"""
     done_data: dict[str, Any] = {}
@@ -324,6 +383,7 @@ async def run_coach_chat(
         client_message_id=client_message_id,
         llm_client=llm_client,
         gw=gw,
+        routing_strategy=routing_strategy,
     ):
         if event["event"] == "done":
             done_data = event["data"]

@@ -121,11 +121,14 @@
 </template>
 
 <script setup>
+import {
+  ElButton, ElMessage, ElOption, ElPagination, ElSelect, ElTable,
+  ElTableColumn
+} from 'element-plus'
 // 积分与签到页组件职责：展示今日积分、连续签到与本月签到日历，并按类型分页查看积分流水。
 // 关键状态：today（今日积分）、signInfo（本月签到信息与连续天数）、records（积分流水）、
 // type（流水类型过滤：1 运动积分、2 签到、4 调整）、page（分页参数）、signing（签到中）。
 import { computed, onMounted, reactive, ref } from 'vue'
-import { ElMessage } from 'element-plus'
 import { getPointsRecords, getSignRecords, getTodayPoints, sign } from '../api'
 
 const today = ref({ totalPoints: 0 })

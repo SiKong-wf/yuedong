@@ -57,8 +57,14 @@ public class UserCouponController {
      * @return 新生成的用户券 id 与其券模板 id
      */
     @PostMapping("/{couponId}/receive")
-    public R<CouponReceiveVO> receive(@PathVariable("couponId") Long couponId) {
-        return R.ok(couponService.receive(couponId));
+    public R<CouponReceiveVO> receive(@PathVariable("couponId") Long couponId,
+            @org.springframework.web.bind.annotation.RequestParam(name = "requestId", required = false) String requestId) {
+        return R.ok(couponService.receive(couponId, requestId));
+    }
+
+    @GetMapping("/receipts/{id}")
+    public R<java.util.Map<String, String>> receipt(@PathVariable("id") Long id) {
+        return R.ok(java.util.Map.of("status", couponService.receipt(id)));
     }
 
     /**

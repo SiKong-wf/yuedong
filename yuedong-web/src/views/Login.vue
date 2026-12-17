@@ -52,9 +52,9 @@
 </template>
 
 <script setup>
+import { ElButton, ElForm, ElFormItem, ElInput, ElMessage } from 'element-plus'
 import { reactive, ref } from 'vue'
 import { useRouter } from 'vue-router'
-import { ElMessage } from 'element-plus'
 import { useAuthStore } from '../store'
 
 const router = useRouter()

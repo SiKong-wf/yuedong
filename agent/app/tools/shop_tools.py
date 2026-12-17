@@ -1,11 +1,21 @@
 """商城装备导购、秒杀比价与最优优惠券精算工具（按需挂载）。"""
 
 import asyncio
+from datetime import datetime
 from typing import Any
 
 from ..actions.ticket_store import create_ticket
 from ..auth import UserIdentity
 from ..gateway_client import GatewayClient, gateway_client
+
+
+def _active(row: dict, begin: str, end: str) -> bool:
+    now = datetime.now()
+    try:
+        return (not row.get(begin) or datetime.fromisoformat(row[begin]) <= now) and (
+            not row.get(end) or datetime.fromisoformat(row[end]) >= now)
+    except (TypeError, ValueError):
+        return False
 
 
 def _fmt_yuan(fen: int) -> str:
@@ -55,7 +65,7 @@ async def search_gear_and_deals(
     seckill_by_pid = {
         int(s["productId"]): s
         for s in seckills
-        if isinstance(s, dict) and s.get("productId") is not None
+        if isinstance(s, dict) and s.get("productId") is not None and _active(s, "startTime", "endTime")
     }
 
     items: list[dict[str, Any]] = []
@@ -137,7 +147,7 @@ async def calc_best_deal(
         avail_stock = int(sk.get("availableStock") or 0)
         limit = int(sk.get("perUserLimit") or 1)
         bought = int(sk.get("myBought") or 0)
-        if avail_stock >= qty and (bought + qty) <= limit:
+        if _active(sk, "startTime", "endTime") and avail_stock >= qty and (bought + qty) <= limit:
             sk_total = int(sk.get("seckillPrice") or 0) * qty
             options.append({
                 "strategy": "seckill",
@@ -151,7 +161,7 @@ async def calc_best_deal(
 
     # 2. 评估用户已领未使用券
     for uc in my_coupons:
-        if not isinstance(uc, dict) or uc.get("status") != 1:
+        if not isinstance(uc, dict) or uc.get("status") != 1 or not _active(uc, "termBeginTime", "termEndTime"):
             continue
         disc = calculate_coupon_discount(
             int(uc.get("discountType") or 0),
@@ -172,7 +182,9 @@ async def calc_best_deal(
 
     # 3. 评估领券中心尚未领取的可领券
     for c in avail_coupons:
-        if not isinstance(c, dict) or not c.get("available") or c.get("received"):
+        if not isinstance(c, dict) or not c.get("canReceive", c.get("available") and not c.get("received")):
+            continue
+        if not c.get("canUseNow", True) or not _active(c, "termBeginTime", "termEndTime"):
             continue
         disc = calculate_coupon_discount(
             int(c.get("discountType") or 0),

@@ -6,6 +6,7 @@
  */
 package com.yuedong.product.service;
 
+import lombok.RequiredArgsConstructor;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import com.baomidou.mybatisplus.core.toolkit.IdWorker;
@@ -34,7 +35,6 @@ import com.yuedong.product.service.SeckillCacheService.SeckillInfoCache;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.amqp.rabbit.connection.CorrelationData;
 import org.springframework.amqp.rabbit.core.RabbitTemplate;
-import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -55,6 +55,7 @@ import java.util.stream.Collectors;
  */
 @Slf4j
 @Service
+@RequiredArgsConstructor
 public class SeckillService {
 
     private final SeckillProductMapper seckillProductMapper;
@@ -65,32 +66,8 @@ public class SeckillService {
     private final RabbitTemplate rabbitTemplate;
     private final CacheEvictionSupport cacheEvictionSupport;
 
-    public SeckillService(SeckillProductMapper seckillProductMapper,
-                          ProductMapper productMapper,
-                          SportOrderMapper orderMapper,
-                          SportOrderItemMapper orderItemMapper,
-                          SeckillCacheService seckillCacheService,
-                          RabbitTemplate rabbitTemplate) {
-        this(seckillProductMapper, productMapper, orderMapper, orderItemMapper,
-                seckillCacheService, rabbitTemplate, new CacheEvictionSupport());
-    }
-
-    @Autowired
-    public SeckillService(SeckillProductMapper seckillProductMapper,
-                          ProductMapper productMapper,
-                          SportOrderMapper orderMapper,
-                          SportOrderItemMapper orderItemMapper,
-                          SeckillCacheService seckillCacheService,
-                          RabbitTemplate rabbitTemplate,
-                          CacheEvictionSupport cacheEvictionSupport) {
-        this.seckillProductMapper = seckillProductMapper;
-        this.productMapper = productMapper;
-        this.orderMapper = orderMapper;
-        this.orderItemMapper = orderItemMapper;
-        this.seckillCacheService = seckillCacheService;
-        this.rabbitTemplate = rabbitTemplate;
-        this.cacheEvictionSupport = cacheEvictionSupport;
-    }
+    private final PurchaseLedger ledger;
+    private final SingleFlight<Boolean> rebuildSingleFlight = new SingleFlight<>();
 
     /**
      * 管理端查询全部秒杀活动（按创建时间倒序）。
@@ -144,6 +121,13 @@ public class SeckillService {
 
         return validInfos.stream().map(info -> {
             Integer liveStock = stockMap.get(info.getId());
+            if (liveStock == null) {
+                rebuildSingleFlight.load(info.getId(), () -> {
+                    rebuildInventory(info.getId());
+                    return Boolean.TRUE;
+                });
+                liveStock = seckillCacheService.readStock(info.getId());
+            }
             int available = liveStock == null ? 0 : Math.max(liveStock, 0);
             int bought = boughtMap.getOrDefault(info.getId(), 0);
             return toVO(info, available, bought);
@@ -184,7 +168,7 @@ public class SeckillService {
         if (activity == null) {
             throw new BizException(ErrorCode.PRODUCT_NOT_FOUND, "秒杀活动不存在");
         }
-        Product product = requireOnSaleProduct(activity.getProductId());
+        requireOnSaleProduct(activity.getProductId());
         if (activity.getEndTime().isBefore(LocalDateTime.now())) {
             throw new BizException(ErrorCode.CONFLICT, "活动结束时间已过，无法发布");
         }
@@ -192,10 +176,7 @@ public class SeckillService {
                 .set(SeckillProduct::getStatus, 1)
                 .eq(SeckillProduct::getId, seckillId));
 
-        SeckillInfoCache info = toInfoCache(activity, product, 1);
-        int availableStock = activity.getAvailableStock();
-        Duration ttl = ttlToBuffer(activity.getEndTime());
-        cacheEvictionSupport.afterCommit(() -> seckillCacheService.preheat(info, availableStock, ttl));
+        cacheEvictionSupport.afterCommit(() -> rebuildInventory(seckillId));
     }
 
     /**
@@ -212,18 +193,28 @@ public class SeckillService {
         if (activity.getEndTime().isBefore(LocalDateTime.now())) {
             throw new BizException(ErrorCode.CONFLICT, "活动已过期，无法校准预热");
         }
-        Product product = requireOnSaleProduct(activity.getProductId());
-        List<SportOrderMapper.UserBought> rows = orderMapper.listUserBoughtInSeckill(seckillId);
-        Map<Long, Integer> boughtMap = new HashMap<>();
-        if (rows != null) {
-            for (SportOrderMapper.UserBought row : rows) {
-                if (row.getUserId() != null && row.getQuantity() != null && row.getQuantity() > 0) {
-                    boughtMap.put(row.getUserId(), row.getQuantity());
-                }
+        requireOnSaleProduct(activity.getProductId());
+        rebuildInventory(seckillId);
+    }
+
+    public void rebuildInventory(Long id) {
+        ledger.rebuild(PurchaseLedger.SALE, id, ctx -> {
+            SeckillProduct activity = seckillProductMapper.selectById(id);
+            if (activity == null || !Integer.valueOf(1).equals(activity.getStatus())
+                    || !activity.getEndTime().isAfter(LocalDateTime.now())) {
+                seckillCacheService.evictActivity(id);
+                return;
             }
-        }
-        SeckillInfoCache info = toInfoCache(activity, product, 1);
-        seckillCacheService.reheat(info, activity.getAvailableStock(), boughtMap, ttlToBuffer(activity.getEndTime()));
+            Product product = productMapper.selectById(activity.getProductId());
+            int legacyReserved = ctx.legacyPending().values().stream().mapToInt(Integer::intValue).sum();
+            Map<Long, Integer> bought = new HashMap<>(ctx.legacyPending());
+            for (var row : orderMapper.listUserBoughtInSeckill(id)) {
+                bought.merge(row.getUserId(), row.getQuantity(), Integer::sum);
+            }
+            seckillCacheService.reheat(toInfoCache(activity, product, 1),
+                    activity.getAvailableStock() - legacyReserved, bought, ctx.settledIds(),
+                    ttlToBuffer(activity.getEndTime()));
+        });
     }
 
     /**
@@ -269,7 +260,7 @@ public class SeckillService {
     }
 
     /**
-     * 秒杀抢购入口：活动校验 → 本地售罄挡板 → Lua 原子限购+预扣 → 带确认投递 RabbitMQ。
+     * 秒杀抢购入口：本地售罄挡板 → 活动校验 → 纯 Redis Lua 原子幂等+限购+预扣+在途登记 → 带确认投递 RabbitMQ（热路径零 MySQL）。
      */
     public SeckillOrderSubmitVO submitOrder(Long seckillId, SeckillOrderDTO dto) {
         Long userId = requireUser();
@@ -277,7 +268,16 @@ public class SeckillService {
         if (quantity < 1) {
             throw new BizException(ErrorCode.BAD_REQUEST, "购买数量至少为1");
         }
+        boolean hasClientRequestId = dto != null && StringUtils.hasText(dto.getRequestId());
+        String requestId = hasClientRequestId ? dto.getRequestId() : UUID.randomUUID().toString();
+        if (hasClientRequestId && requestId.length() > 64) {
+            throw new BizException(ErrorCode.BAD_REQUEST, "请求号过长");
+        }
         if (seckillCacheService.isLocalSoldOut(seckillId)) {
+            if (hasClientRequestId) {
+                var previous = ledger.cachedPrevious(PurchaseLedger.SALE, userId, requestId, seckillId, quantity);
+                if (previous != null) return new SeckillOrderSubmitVO(previous.id(), "QUEUING");
+            }
             throw new BizException(ErrorCode.CONFLICT, "商品已抢光");
         }
         SeckillInfoCache info = loadInfo(seckillId);
@@ -293,28 +293,27 @@ public class SeckillService {
         }
 
         int limit = info.getPerUserLimit() == null ? 1 : info.getPerUserLimit();
-        long code;
-        try {
-            code = seckillCacheService.deduct(seckillId, userId, quantity, limit);
-        } catch (Exception e) {
-            log.warn("秒杀扣减 Redis 异常，seckillId={}, userId={}", seckillId, userId, e);
-            throw new BizException(ErrorCode.SERVER_BUSY, "活动太火爆，请稍后再试");
-        }
-
-        if (code == -1L) {
-            throw new BizException(ErrorCode.CONFLICT, "商品已抢光");
-        }
-        if (code == -2L) {
-            throw new BizException(ErrorCode.CONFLICT, "超出每人限购数量（限购 " + limit + " 件）");
-        }
-        if (code != 1L) {
-            throw new BizException(ErrorCode.BAD_REQUEST, "抢购参数异常");
-        }
-
+        OrderService.checkedTotal(info.getSeckillPrice(), quantity);
         long orderId = IdWorker.getId();
-        String requestId = (dto != null && StringUtils.hasText(dto.getRequestId()))
-                ? dto.getRequestId()
-                : "seckill:" + orderId + ":" + UUID.randomUUID().toString().substring(0, 8);
+        var request = new PurchaseLedger.Request(
+                orderId, PurchaseLedger.SALE, userId, requestId, seckillId, quantity, hasClientRequestId);
+        String stockKey = seckillCacheService.stockKey(seckillId);
+        String boughtKey = seckillCacheService.boughtKey(seckillId);
+        var reserved = ledger.reserve(request, stockKey, boughtKey, limit);
+        if (reserved.isCacheMissing()) {
+            rebuildSingleFlight.load(seckillId, () -> {
+                rebuildInventory(seckillId);
+                return Boolean.TRUE;
+            });
+            reserved = ledger.reserve(request, stockKey, boughtKey, limit);
+        }
+        if (reserved.isSoldOut()) {
+            seckillCacheService.markLocalSoldOut(seckillId);
+        }
+        if (reserved.isDuplicate()) {
+            return new SeckillOrderSubmitVO(reserved.existingId(), "QUEUING");
+        }
+        PurchaseLedger.requireSuccess(PurchaseLedger.SALE, reserved.code());
         SeckillOrderMessage message = SeckillOrderMessage.builder()
                 .orderId(orderId)
                 .seckillId(seckillId)
@@ -328,16 +327,13 @@ public class SeckillService {
                 .requestId(requestId)
                 .build();
 
-        seckillCacheService.recordMqPending(orderId, seckillId, userId, quantity);
         CorrelationData correlationData = new CorrelationData(SeckillMqCallbackRegistrar.ORDER_CORRELATION_PREFIX + orderId);
         try {
             rabbitTemplate.convertAndSend(
                     RabbitConfig.SECKILL_EXCHANGE, RabbitConfig.SECKILL_ORDER_KEY, message, correlationData);
         } catch (Exception e) {
-            seckillCacheService.consumeMqPending(orderId);
-            seckillCacheService.rollback(seckillId, userId, quantity);
-            seckillCacheService.markOrderFailed(orderId, "系统繁忙，请重新抢购");
-            log.error("秒杀订单发送 MQ 失败，已回滚 Redis 预扣，seckillId={}, userId={}", seckillId, userId, e);
+            ledger.fail(request, "下单未完成，请重新提交");
+            log.warn("秒杀消息投递失败 orderId={}", orderId, e);
             throw new BizException(ErrorCode.SERVER_BUSY, "系统繁忙，请重新抢购");
         }
         return new SeckillOrderSubmitVO(orderId, "QUEUING");
@@ -354,10 +350,9 @@ public class SeckillService {
                     new LambdaQueryWrapper<SportOrderItem>().eq(SportOrderItem::getOrderId, orderId));
             return new SeckillOrderResultVO("CREATED", toOrderVO(order, items));
         }
-        String failReason = seckillCacheService.readOrderFailReason(orderId);
-        if (StringUtils.hasText(failReason)) {
-            return SeckillOrderResultVO.failed(failReason);
-        }
+        var receipt = ledger.receipt(PurchaseLedger.SALE, userId, orderId);
+        if (receipt == null) return SeckillOrderResultVO.failed("未找到该申请");
+        if ("FAILED".equals(receipt.state())) return SeckillOrderResultVO.failed(receipt.reason());
         return new SeckillOrderResultVO("QUEUING", null);
     }
 
@@ -404,6 +399,9 @@ public class SeckillService {
                     v.getEndTime(),
                     v.getStatus())).toList();
             seckillCacheService.replaceActiveCache(infos);
+            for (var entry : infos) {
+                if (seckillCacheService.readStock(entry.getId()) == null) rebuildInventory(entry.getId());
+            }
         }
         return vos;
     }
@@ -486,6 +484,7 @@ public class SeckillService {
         vo.setStatus(order.getStatus());
         vo.setCreateTime(order.getCreateTime());
         vo.setPayTime(order.getPayTime());
+        vo.setExpireAt(order.getExpireAt());
         vo.setItems(items.stream().map(item -> {
             OrderItemVO itemVO = new OrderItemVO();
             itemVO.setProductId(item.getProductId());

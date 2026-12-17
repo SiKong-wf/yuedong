@@ -83,8 +83,19 @@ CREATE TABLE IF NOT EXISTS `sport_record`
 -- 事务发件箱：与业务数据同事务写入，由投递任务扫描后发送到 RabbitMQ。
 -- 目的：解决「数据库提交成功但消息没发出去」的静默丢分；
 -- status：0 待发、3 发送中（已被某个实例认领）、1 已发（Broker 已确认落盘）、2 失败（重试超限，需人工）。
+-- 删除运动记录后仍需识别以前的请求，防止网络重试复活记录。
+CREATE TABLE IF NOT EXISTS sport_submission (
+    user_id BIGINT NOT NULL,
+    request_id VARCHAR(64) COLLATE utf8mb4_bin NOT NULL,
+    record_id BIGINT NOT NULL,
+    user_sport_id BIGINT NOT NULL,
+    duration_sec INT NOT NULL,
+    PRIMARY KEY (user_id, request_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
 CREATE TABLE IF NOT EXISTS `mq_outbox`
 (
+    claim_token VARCHAR(36) NULL,
     `id`            bigint       NOT NULL AUTO_INCREMENT COMMENT '主键',
     `event_id`      varchar(64)  NOT NULL COMMENT '事件唯一id，用于去重与排查',
     `exchange`      varchar(100) NOT NULL COMMENT '目标交换机',
@@ -112,6 +123,21 @@ CREATE DATABASE IF NOT EXISTS `yuedong_points`
 USE `yuedong_points`;
 
 -- 赛季
+
+CREATE TABLE IF NOT EXISTS season_calendar (
+    id TINYINT PRIMARY KEY
+) ENGINE=InnoDB;
+INSERT IGNORE INTO season_calendar (id) VALUES (1);
+
+CREATE TABLE IF NOT EXISTS board_refresh (
+    season_id INT NOT NULL,
+    user_id BIGINT NOT NULL,
+    version VARCHAR(36) NOT NULL,
+    updated_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3),
+    PRIMARY KEY (season_id, user_id),
+    KEY idx_refresh (updated_at)
+) ENGINE=InnoDB;
+
 CREATE TABLE IF NOT EXISTS `sport_season`
 (
     `id`          int      NOT NULL AUTO_INCREMENT COMMENT '赛季id',
@@ -140,7 +166,7 @@ CREATE TABLE IF NOT EXISTS `sport_board`
 ) ENGINE = InnoDB
   DEFAULT CHARSET = utf8mb4 COMMENT ='赛季总榜归档';
 
--- 签到记录：Redis BitMap 为签到事实来源，本表落库审计
+-- 签到记录：MySQL 写路径权威事实源（与签到积分同事务提交），Redis BitMap 仅加速读并每日凌晨单向对账
 CREATE TABLE IF NOT EXISTS `sport_sign_record`
 (
     `id`          bigint   NOT NULL AUTO_INCREMENT COMMENT '签到记录id',
@@ -271,7 +297,7 @@ CREATE TABLE IF NOT EXISTS `sport_order`
 (
     `id`              bigint      NOT NULL COMMENT '订单id',
     `order_no`        varchar(32) NOT NULL COMMENT '订单号',
-    `request_id`      varchar(64) DEFAULT NULL COMMENT '下单请求id，用于幂等',
+    `request_id`      varchar(64) COLLATE utf8mb4_bin DEFAULT NULL COMMENT '下单请求id，用于幂等',
     `user_id`         bigint      NOT NULL COMMENT '用户id',
     `total_amount`    int         NOT NULL COMMENT '商品总额，分',
     `discount_amount` int         NOT NULL DEFAULT 0 COMMENT '优惠金额，分',
@@ -279,13 +305,15 @@ CREATE TABLE IF NOT EXISTS `sport_order`
     `coupon_ids`      varchar(255) DEFAULT NULL COMMENT '使用的用户券id，逗号分隔',
     `seckill_id`      bigint       DEFAULT NULL COMMENT '秒杀活动id，普通订单为空',
     `status`          tinyint     NOT NULL DEFAULT 0 COMMENT '状态：0待支付 1已支付 2已取消 3已完成 4已退款',
+    expire_at DATETIME(3) NOT NULL,
     `pay_time`        datetime    DEFAULT NULL COMMENT '支付时间',
     `close_time`      datetime    DEFAULT NULL COMMENT '关闭时间',
     `create_time`     datetime    NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
     `update_time`     datetime    NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
     PRIMARY KEY (`id`),
     UNIQUE KEY `uk_order_no` (`order_no`),
-    UNIQUE KEY `uk_request_id` (`request_id`),
+    UNIQUE KEY `uk_request_id` (`user_id`, `request_id`),
+    KEY idx_expiry (status,expire_at),
     KEY `idx_user_status` (`user_id`, `status`),
     KEY `idx_seckill_user` (`seckill_id`, `user_id`),
     KEY `idx_create_time` (`create_time`)
@@ -330,3 +358,20 @@ CREATE TABLE IF NOT EXISTS `sport_order_item`
     KEY `idx_product_id` (`product_id`)
 ) ENGINE = InnoDB
   DEFAULT CHARSET = utf8mb4 COMMENT ='运动产品订单明细';
+
+CREATE TABLE IF NOT EXISTS purchase_request (
+    id BIGINT PRIMARY KEY,
+    kind VARCHAR(12) NOT NULL,
+    user_id BIGINT NOT NULL,
+    request_id VARCHAR(64) COLLATE utf8mb4_bin NOT NULL,
+    target_id BIGINT NOT NULL,
+    qty INT NOT NULL,
+    state VARCHAR(16) NOT NULL,
+    reason VARCHAR(160),
+    dirty BOOLEAN NOT NULL DEFAULT FALSE,
+    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE KEY uk_purchase (kind,user_id,request_id),
+    KEY idx_pending (kind,target_id,state,user_id),
+    KEY idx_recover (state,created_at),
+    KEY idx_dirty (dirty,created_at)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;

@@ -21,4 +21,6 @@ public class SportRecordFormDTO {
     @NotNull(message = "运动时长不能为空")
     @Min(value = 1, message = "运动时长必须大于0")
     private Integer duration;
+    @jakarta.validation.constraints.Size(min = 1, max = 64)
+    private String requestId;
 }

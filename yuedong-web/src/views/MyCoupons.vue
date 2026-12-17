@@ -87,6 +87,7 @@
 </template>
 
 <script setup>
+import { ElButton, ElEmpty, ElPagination, ElTag } from 'element-plus'
 // 我的优惠券页组件职责：分页展示已领取的优惠券，并按状态过滤。
 // 关键状态：coupons（当前页优惠券）、status（1 未使用、2 已使用、3 已过期）、page（分页参数）。
 import { computed, onMounted, reactive, ref } from 'vue'

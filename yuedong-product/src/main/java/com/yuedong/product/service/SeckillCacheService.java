@@ -2,7 +2,7 @@
  * 职责：秒杀 Redis 缓存与 Lua 原子预扣/补偿组件，并维护活跃列表缓存、穿透空值占位、MQ 上下文、失败标记与本机售罄挡板。
  * 所属层：service（缓存与并发控制组件）
  * 被谁调用：SeckillService、SeckillOrderConsumer、OrderService、RabbitConfig
- * 依赖：StringRedisTemplate、ObjectMapper、lua/seckill_deduct.lua、lua/seckill_rollback.lua
+ * 依赖：StringRedisTemplate、ObjectMapper、InventorySnapshot（inventory_replace.lua）
  */
 package com.yuedong.product.service;
 
@@ -13,12 +13,10 @@ import lombok.AllArgsConstructor;
 import lombok.Data;
 import lombok.NoArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
-import org.springframework.core.io.ClassPathResource;
 import org.springframework.data.redis.connection.StringRedisConnection;
 import org.springframework.data.redis.core.RedisCallback;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.ZSetOperations;
-import org.springframework.data.redis.core.script.RedisScript;
 import org.springframework.stereotype.Service;
 import org.springframework.util.StringUtils;
 
@@ -26,6 +24,7 @@ import java.time.Duration;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -44,37 +43,22 @@ public class SeckillCacheService {
     public static final String BOUGHT_KEY_PREFIX = "yuedong:seckill:bought:";
     public static final String ACTIVE_IDS_KEY = "yuedong:seckill:active:ids";
     public static final String ACTIVE_EMPTY_KEY = "yuedong:seckill:active:empty";
-    public static final String ORDER_FAIL_KEY_PREFIX = "yuedong:seckill:order:fail:";
-    public static final String MQ_PENDING_KEY_PREFIX = "yuedong:seckill:mq:pending:";
 
     private static final Duration NULL_INFO_TTL = Duration.ofSeconds(60);
     private static final Duration ACTIVE_EMPTY_TTL = Duration.ofSeconds(30);
-    private static final Duration ORDER_FAIL_TTL = Duration.ofMinutes(10);
-    private static final Duration MQ_PENDING_TTL = Duration.ofMinutes(5);
-
-    private static final RedisScript<Long> DEDUCT_SCRIPT =
-            RedisScript.of(new ClassPathResource("lua/seckill_deduct.lua"), Long.class);
-    private static final RedisScript<Long> ROLLBACK_SCRIPT =
-            RedisScript.of(new ClassPathResource("lua/seckill_rollback.lua"), Long.class);
 
     private final StringRedisTemplate redisTemplate;
     private final ObjectMapper objectMapper;
     /** 本机售罄挡板（Caffeine 限容并带兜底过期，防止残留永久脏标记）。 */
     private final Cache<Long, Boolean> soldOutCache = Caffeine.newBuilder()
             .maximumSize(1_000)
-            .expireAfterWrite(Duration.ofMinutes(10))
+            .expireAfterWrite(Duration.ofSeconds(2))
             .build();
     /** 活动只读元信息本地缓存（TTL 5 秒，前置在 Redis 之前，省去高频 JSON 反序列化）。 */
     private final Cache<Long, SeckillInfoCache> localInfoCache = Caffeine.newBuilder()
             .maximumSize(500)
             .expireAfterWrite(Duration.ofSeconds(5))
             .build();
-    /** MQ 发送确认上下文（Confirm/Return 仅回调当前发送实例，本机 Caffeine 暂存免去写 Redis）。 */
-    private final Cache<Long, MqPendingContext> mqPendingCache = Caffeine.newBuilder()
-            .maximumSize(10_000)
-            .expireAfterWrite(MQ_PENDING_TTL)
-            .build();
-
     public SeckillCacheService(StringRedisTemplate redisTemplate, ObjectMapper objectMapper) {
         this.redisTemplate = redisTemplate;
         this.objectMapper = objectMapper;
@@ -83,48 +67,40 @@ public class SeckillCacheService {
     /**
      * 预热活动信息与秒杀库存到 Redis，加入活跃索引，并清除旧售罄与空值标记。
      */
-    public void preheat(SeckillInfoCache info, int availableStock, Duration ttl) {
+    public void reheat(SeckillInfoCache info, int availableStock, Map<Long, Integer> boughtMap, Duration ttl) {
+        reheat(info, availableStock, boughtMap, Set.of(), ttl);
+    }
+
+    /**
+     * 并发安全地校准/预热秒杀库存：在 Redis Lua 内剔除已终态订单并保留并发在途预扣。
+     */
+    public void reheat(SeckillInfoCache info, int availableStock, Map<Long, Integer> boughtMap,
+                       Collection<Long> settledOrderIds, Duration ttl) {
         Duration effectiveTtl = normalizeTtl(ttl);
+        int finalAvailable;
         try {
             redisTemplate.delete(List.of(nullInfoKey(info.getId()), ACTIVE_EMPTY_KEY));
             redisTemplate.opsForValue().set(
                     infoKey(info.getId()), objectMapper.writeValueAsString(info), effectiveTtl);
-            redisTemplate.opsForValue().set(
-                    stockKey(info.getId()), String.valueOf(Math.max(availableStock, 0)), effectiveTtl);
-            redisTemplate.expire(boughtKey(info.getId()), effectiveTtl);
+            finalAvailable = InventorySnapshot.replace(
+                    redisTemplate,
+                    stockKey(info.getId()),
+                    boughtKey(info.getId()),
+                    PurchaseLedger.pendingKey(PurchaseLedger.SALE, info.getId()),
+                    PurchaseLedger.ACTIVE_PENDING_KEY,
+                    PurchaseLedger.targetMember(PurchaseLedger.SALE, info.getId()),
+                    availableStock,
+                    boughtMap,
+                    settledOrderIds,
+                    effectiveTtl);
             addActiveId(info.getId(), info.getStartTime());
             localInfoCache.put(info.getId(), info);
         } catch (Exception e) {
             throw new IllegalStateException("秒杀活动预热 Redis 失败", e);
         }
-        updateLocalSoldOut(info.getId(), availableStock);
+        updateLocalSoldOut(info.getId(), finalAvailable);
     }
 
-    /**
-     * 校准预热：在预热信息与库存基础上，用数据库真实有效购买汇总重建用户已购 Hash。
-     */
-    public void reheat(SeckillInfoCache info, int availableStock, Map<Long, Integer> boughtMap, Duration ttl) {
-        preheat(info, availableStock, ttl);
-        Duration effectiveTtl = normalizeTtl(ttl);
-        String bKey = boughtKey(info.getId());
-        try {
-            redisTemplate.delete(bKey);
-            if (boughtMap != null && !boughtMap.isEmpty()) {
-                Map<String, String> hashValues = new HashMap<>(boughtMap.size());
-                boughtMap.forEach((uid, qty) -> {
-                    if (uid != null && qty != null && qty > 0) {
-                        hashValues.put(String.valueOf(uid), String.valueOf(qty));
-                    }
-                });
-                if (!hashValues.isEmpty()) {
-                    redisTemplate.opsForHash().putAll(bKey, hashValues);
-                    redisTemplate.expire(bKey, effectiveTtl);
-                }
-            }
-        } catch (Exception e) {
-            throw new IllegalStateException("校准重建秒杀已购记录失败", e);
-        }
-    }
 
     /**
      * 下线或删除活动缓存并移出活跃列表。
@@ -429,89 +405,9 @@ public class SeckillCacheService {
         }
     }
 
-    /**
-     * 执行秒杀 Lua 脚本原子校验限购并预扣库存。
-     *
-     * @return 1 成功 / -1 库存不足 / -2 超出限购 / -3 参数非法
-     */
-    public long deduct(Long seckillId, Long userId, int quantity, int perUserLimit) {
-        Long res = redisTemplate.execute(
-                DEDUCT_SCRIPT,
-                List.of(stockKey(seckillId), boughtKey(seckillId)),
-                String.valueOf(userId),
-                String.valueOf(quantity),
-                String.valueOf(perUserLimit));
-        long code = res == null ? -1L : res;
-        if (code == -1L) {
+    public void markLocalSoldOut(Long seckillId) {
+        if (seckillId != null) {
             soldOutCache.put(seckillId, Boolean.TRUE);
-        }
-        return code;
-    }
-
-    /**
-     * 反向补偿：还回 Redis 秒杀库存并扣减用户已购计数，同时清理本机售罄挡板。
-     */
-    public void rollback(Long seckillId, Long userId, int quantity) {
-        if (seckillId == null || userId == null || quantity <= 0) {
-            return;
-        }
-        soldOutCache.invalidate(seckillId);
-        try {
-            redisTemplate.execute(
-                    ROLLBACK_SCRIPT,
-                    List.of(stockKey(seckillId), boughtKey(seckillId)),
-                    String.valueOf(userId),
-                    String.valueOf(quantity));
-        } catch (Exception e) {
-            log.warn("秒杀 Redis 库存补偿失败，seckillId={}, userId={}, qty={}",
-                    seckillId, userId, quantity, e);
-        }
-    }
-
-    /**
-     * 暂存 MQ 发送确认上下文到本机 Caffeine，用于在 Confirm ack=false 或 Return 时单次原子取出并回滚。
-     */
-    public void recordMqPending(Long orderId, Long seckillId, Long userId, int quantity) {
-        if (orderId == null) {
-            return;
-        }
-        mqPendingCache.put(orderId, new MqPendingContext(seckillId, userId, quantity));
-    }
-
-    /**
-     * 原子消费本机 MQ 发送确认上下文，避免 Confirm 与 Return 同时触发重复回滚。
-     */
-    public MqPendingContext consumeMqPending(Long orderId) {
-        if (orderId == null) {
-            return null;
-        }
-        return mqPendingCache.asMap().remove(orderId);
-    }
-
-    /**
-     * 记录秒杀异步下单失败原因，让前端轮询在 1 秒内感知并停止等待。
-     */
-    public void markOrderFailed(Long orderId, String reason) {
-        if (orderId == null) {
-            return;
-        }
-        String text = StringUtils.hasText(reason) ? reason : "抢购失败，名额已释放";
-        try {
-            redisTemplate.opsForValue().set(orderFailKey(orderId), text, ORDER_FAIL_TTL);
-        } catch (Exception e) {
-            log.warn("写入秒杀失败状态标记失败，orderId={}", orderId, e);
-        }
-    }
-
-    public String readOrderFailReason(Long orderId) {
-        if (orderId == null) {
-            return null;
-        }
-        try {
-            return redisTemplate.opsForValue().get(orderFailKey(orderId));
-        } catch (Exception e) {
-            log.warn("读取秒杀失败状态标记失败，orderId={}", orderId, e);
-            return null;
         }
     }
 
@@ -546,21 +442,15 @@ public class SeckillCacheService {
         return INFO_NULL_KEY_PREFIX + seckillId;
     }
 
-    private String stockKey(Long seckillId) {
+    String stockKey(Long seckillId) {
         return STOCK_KEY_PREFIX + seckillId;
     }
 
-    private String boughtKey(Long seckillId) {
+    String boughtKey(Long seckillId) {
         return BOUGHT_KEY_PREFIX + seckillId;
     }
 
-    private String orderFailKey(Long orderId) {
-        return ORDER_FAIL_KEY_PREFIX + orderId;
-    }
 
-    private String mqPendingKey(Long orderId) {
-        return MQ_PENDING_KEY_PREFIX + orderId;
-    }
 
     /**
      * 活动静态元信息缓存载体。
@@ -585,12 +475,4 @@ public class SeckillCacheService {
     /**
      * MQ 发送确认回滚上下文。
      */
-    @Data
-    @NoArgsConstructor
-    @AllArgsConstructor
-    public static class MqPendingContext {
-        private Long seckillId;
-        private Long userId;
-        private Integer quantity;
-    }
 }

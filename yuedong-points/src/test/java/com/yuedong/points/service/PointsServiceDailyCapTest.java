@@ -85,7 +85,7 @@ class PointsServiceDailyCapTest {
         LocalDate bizDate = LocalDate.of(2026, 12, 2);
         String key = RedisKeys.DAILY_TOTAL + bizDate + ":101";
         Season season = season(7);
-        when(seasonService.currentSeason()).thenReturn(season);
+        when(seasonService.forDate(any())).thenReturn(season);
         when(pointsRecordMapper.selectOne(any())).thenReturn(null);
         when(redisTemplate.execute(any(RedisScript.class), eq(List.of(key)),
                 eq("3"), eq("100"), eq("5001"))).thenReturn(3L);
@@ -105,7 +105,7 @@ class PointsServiceDailyCapTest {
         LocalDate bizDate = LocalDate.of(2026, 12, 2);
         String key = RedisKeys.DAILY_TOTAL + bizDate + ":102";
         Season season = season(7);
-        when(seasonService.currentSeason()).thenReturn(season);
+        when(seasonService.forDate(any())).thenReturn(season);
         when(pointsRecordMapper.selectOne(any())).thenReturn(null);
 
         PointsRecord oldRecord = new PointsRecord();
@@ -134,7 +134,7 @@ class PointsServiceDailyCapTest {
         LocalDate bizDate = LocalDate.of(2026, 12, 2);
         String key = RedisKeys.DAILY_TOTAL + bizDate + ":103";
         Season season = season(7);
-        when(seasonService.currentSeason()).thenReturn(season);
+        when(seasonService.forDate(any())).thenReturn(season);
         when(pointsRecordMapper.selectOne(any())).thenReturn(null);
         when(pointsRecordMapper.selectList(any())).thenReturn(List.of());
         when(redisTemplate.opsForHash()).thenReturn(hashOperations);
@@ -186,7 +186,7 @@ class PointsServiceDailyCapTest {
 
         // 2) 失效先于创建到达：写入 0 分墓碑，随后创建事件到达时直接跳过计分
         when(pointsRecordMapper.selectOne(any())).thenReturn(null);
-        when(seasonService.currentSeason()).thenReturn(season(7));
+        when(seasonService.forDate(any())).thenReturn(season(7));
 
         pointsService.handleInvalidated(SportRecordInvalidatedEvent.builder()
                 .eventId("inv-6002")

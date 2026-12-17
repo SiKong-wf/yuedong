@@ -131,14 +131,19 @@
 </template>
 
 <script setup>
+import {
+  ElButton, ElDialog, ElForm, ElFormItem, ElImage, ElInput,
+  ElInputNumber, ElMessage, ElMessageBox, ElOption, ElPagination, ElSelect,
+  ElSwitch, ElTable, ElTableColumn, ElTag
+} from 'element-plus'
 // 商品管理组件职责：分页维护商城商品，支持新增/编辑与上下架。
 // 关键状态：products（当前页商品）、categories（分类字典）、page（分页参数）、
 // form（商品表单，价格以元录入、提交时换算为分；id 为空表示新增）、saving（提交中）。
 import { computed, onMounted, reactive, ref } from 'vue'
-import { ElMessage, ElMessageBox } from 'element-plus'
 import {
   adjustProductStock,
   changeProductStatus,
+  getAdminProduct,
   getAdminProducts,
   getProductCategories,
   saveProduct,
@@ -185,19 +190,25 @@ function reset() {
 
 // 打开新增弹窗
 function openCreate() {
+  editVersion++
   reset()
   dialogVisible.value = true
 }
 
-// 打开编辑弹窗：把分价格换算为元填入表单，详情接口未返回故置空
-function openEdit(row) {
+// 后台详情也支持已下架商品。未改动的详情不参与更新。
+let editVersion = 0
+async function openEdit(item) {
+  const version = ++editVersion
+  const row = await getAdminProduct(item.id)
+  if (version !== editVersion) return
   form.id = row.id
   form.categoryId = row.categoryId
   form.name = row.name
   form.priceYuan = (row.price || 0) / 100
   form.stock = row.stock
   form.coverUrl = row.coverUrl
-  form.detail = ''
+  form.detail = row.detail ?? ''
+  form.originalDetail = form.detail
   form.status = row.status
   dialogVisible.value = true
 }
@@ -219,7 +230,7 @@ async function submit() {
       price: Math.round(form.priceYuan * 100),
       stock: form.stock,
       coverUrl: form.coverUrl,
-      detail: form.detail,
+      detail: form.id && form.detail === form.originalDetail ? undefined : form.detail,
       status: form.status
     }
     if (form.id) {

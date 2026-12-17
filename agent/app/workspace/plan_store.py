@@ -36,6 +36,49 @@ def current_week_monday(now: datetime | None = None) -> str:
     return monday.strftime("%Y-%m-%d")
 
 
+def _legacy_notes(body: str, count: int) -> str:
+    lines = body.splitlines()
+    if not lines or not lines[0].startswith("# "):
+        return body
+    start = 1
+    if len(lines) > start and lines[start].startswith("周期目标："):
+        start += 1
+    if len(lines) > start and not lines[start]:
+        start += 1
+    return "\n".join(lines[start+count:]).strip()
+
+
+async def fetch_records(client, token: str, begin: datetime, end: datetime) -> dict:
+    """读取完整区间，课表面板、教练与开场脉搏共用相同的分页逻辑。"""
+    rows = []
+    page = 1
+    while True:
+        data = await client.get("/api/sport/records/page", token, params={
+            "pageNo": page, "pageSize": 100,
+            "beginTime": begin.strftime("%Y-%m-%d 00:00:00"),
+            "endTime": end.strftime("%Y-%m-%d 23:59:59"),
+        }) or {}
+        batch = data.get("list") or []
+        rows.extend(batch)
+        if not batch or page >= int(data.get("pages") or 1):
+            return {"list": rows}
+        page += 1
+
+
+def week_start_for(plan: PlanData, now: datetime) -> datetime:
+    try:
+        start = datetime.fromisoformat(plan.week_of) if plan.week_of else now
+    except ValueError:
+        start = now
+    return (start - timedelta(days=start.weekday())).replace(
+        hour=0, minute=0, second=0, microsecond=0, tzinfo=None)
+
+
+async def fetch_plan_records(client, token: str, plan: PlanData, now: datetime) -> dict:
+    start = week_start_for(plan, now)
+    return await fetch_records(client, token, start, start + timedelta(days=6))
+
+
 def read_plan(user_id: int) -> PlanData:
     """读取并解析用户当前 PLAN.md；无课表时返回空对象。"""
     path = _plan_path(user_id)
@@ -67,7 +110,7 @@ def read_plan(user_id: int) -> PlanData:
         week_of=str(meta.get("week_of") or "").strip(),
         goal=str(meta.get("goal") or "").strip(),
         items=items,
-        notes=body,
+        notes=str(meta.get("notes", _legacy_notes(body, len(items)))),
         updated_at=str(meta.get("updated_at") or "").strip(),
         raw_markdown=raw,
     )
@@ -116,6 +159,7 @@ async def save_plan(
             "title": plan.title,
             "week_of": plan.week_of,
             "goal": plan.goal,
+            "notes": plan.notes,
             "updated_at": plan.updated_at,
             "items": [
                 {
@@ -170,9 +214,8 @@ def reconcile_plan_with_records(
 ) -> dict[str, Any]:
     """用确定性代码将本周真实运动记录与 PLAN.md 逐项对账。"""
     ref_now = now or datetime.now()
-    week_start = (ref_now - timedelta(days=ref_now.weekday())).replace(
-        hour=0, minute=0, second=0, microsecond=0
-    )
+    week_start = week_start_for(plan, ref_now)
+    week_end = week_start + timedelta(days=7)
     today_weekday = ref_now.weekday() + 1  # 1..7
     today_label = DAY_LABELS[today_weekday]
 
@@ -181,7 +224,7 @@ def reconcile_plan_with_records(
         if not isinstance(rec, dict):
             continue
         dt = _parse_submit_dt(rec.get("submitTime") or rec.get("createTime"))
-        if dt is not None and dt < week_start:
+        if dt is None or not week_start <= dt < week_end:
             continue
         week_records.append(rec)
 
@@ -219,7 +262,7 @@ def reconcile_plan_with_records(
             completed_count += 1
         total_done_capped += min(item.target_min, int(round(done_min)))
         day_num = DAY_ORDER.get(item.day)
-        is_today = day_num == today_weekday
+        is_today = day_num == today_weekday and week_start <= ref_now < week_end
         entry = {
             "day": item.day,
             "sport": item.sport,
@@ -242,7 +285,7 @@ def reconcile_plan_with_records(
     return {
         "hasPlan": bool(plan.items),
         "title": plan.title,
-        "weekOf": plan.week_of or current_week_monday(ref_now),
+        "weekOf": week_start.date().isoformat(),
         "todayLabel": today_label,
         "totalTargetMin": total_target,
         "totalActualWeekMin": total_actual_week_min,

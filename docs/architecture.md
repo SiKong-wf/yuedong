@@ -45,13 +45,14 @@
 | `yuedong:product:categories:enabled` | String | 30m | Product | 启用分类列表，前置 Caffeine 30s |
 | `yuedong:product:category:{cid}` | String | 物理 5m / 逻辑 45~75s | Product | 分类列表**逻辑过期缓存**（前置 Caffeine 5s），过期即返旧值 + Redisson 非阻塞锁异步重建 |
 | `yuedong:product:detail:{pid}` / `stock:{pid}` | String | 30m+随机5m / 5s | Product | 商品详情**静动分离**（下单仅删 5s `stock`，30m 图文详情零穿透 + 双重检查锁） |
-| `yuedong:seckill:active:ids` / `info` / `stock` / `bought` | ZSet / String / Hash | `endTime+1d` | Product | 零 DB 读秒杀体系 + 本机 Caffeine 10m 售罄挡板 + `executePipelined` 批读已购数 |
-| `yuedong:seckill:order:fail:{oid}` | String | 10m | Product | 异步落库失败/死信原因标记，供前端轮询快速终止 |
+| `yuedong:seckill:active:ids` / `info` / `stock` / `bought` | ZSet / String / Hash | `endTime+1d` | Product | 零 DB 读秒杀体系 + 本机 Caffeine 2s 售罄挡板 / 5s 元信息缓存 + `executePipelined` 批读已购数 |
+| `yuedong:purchase:pending:{kind}:{tid}` / `receipt:{oid}` / `idem:{kind}:{uid}:{reqId}` | Hash / Hash / String | `>= 24h` | Product | 秒杀/领券纯 Redis 热路径在途台账、回执状态与请求幂等键，受理零 DB 读写与行锁 |
 | `yuedong:coupon:active:ids` / `info` / `stock` / `received` | ZSet / String / Hash | `issueEnd+1d` | Product | 零 DB 读领券中心；`pause` 时刻意保留 `received` Hash 防止恢复后突破限领 |
 
 ### 核心 Lua 脚本要点
-- **`seckill_deduct.lua` / `coupon_receive.lua`**：单线程原子校验库存（不足返 `-1` 触发本机售罄挡板）与每人限购/限领（超限返 `-2`），通过则原子 `DECRBY + HINCRBY` 返回 `1`。
-- **`seckill_rollback.lua` / `coupon_rollback.lua`**：回补前检查 `EXISTS stockKey == 1`，仅当活动未下线清理时才 `INCRBY` 防止复活无 TTL 残键；个人已购归零时 `HDEL` 清理内存。
+- **`purchase_reserve.lua`**：统一秒杀与领券的纯 Redis 单次 RTT 原子受理脚本；一次性完成幂等校验（命中返 `2:<prevId>`、改活动/数量返 `-6`）、缓存缺失检测（`-4` 触发 SingleFlight 重建重试）、库存/限购校验（`-1`/`-2`/`-5`）、扣减与在途 `pending` + `receipt` 写入，零 MySQL 访问。
+- **`inventory_replace.lua`**：并发安全的库存绝对值重建脚本；在 Redis 单线程内剔除已终态（`READY`/`FAILED`/`CANCELLED`）的 `pending` 项，保留并叠加并发进入的在途预扣后覆盖库存与用户限购计数，避免重建与热路径预扣互相覆盖。
+- **`purchase_complete.lua` / `purchase_fail_receipt.lua` / `purchase_sweep_pending.lua`**：分别负责消费端落库后清理在途与推进回执 `READY`、条件标记回执 `FAILED`（绝不覆盖 `READY`），以及定时扫描超时孤儿预扣触发绝对值校准。
 - **`add_points.lua`**：`EXISTS` 为 0 返回 `-1` 强制 Java 先从数据库账本净值（`points_type IN (1, 4)`）回填 Hash；同一 `recordId` 重投直接返回原占位值防重复扣额度。
 
 ---
@@ -63,9 +64,9 @@
 | 消息域 | 主交换机 & RoutingKey | 业务 / 延迟队列 | 死信 / 到期目标 | 可靠性机制 |
 |---|---|---|---|---|
 | **运动计分域** | `yuedong.sport.topic` (`sport.record.created / invalidated`) | `yuedong.points.sport.created.queue`、`...invalidated.queue` | `yuedong.dlx.topic` → `...created.dlq / ...invalidated.dlq` | `mq_outbox` 本地事务发件箱 + 批量流水线 Confirm + `DlqHealthCheck` 监控 |
-| **秒杀异步下单** | `yuedong.seckill.topic` (`seckill.order.create`) | `yuedong.seckill.order.queue` | `yuedong.seckill.dlx.topic` → `...order.dlq` | Confirm/Return 全局原子回调 + DLQ 自动 Lua 回补名额并写 `order:fail` |
-| **秒杀 15m 延迟关单** | `yuedong.seckill.topic` (`seckill.order.delay`) | `yuedong.seckill.order.delay.queue`（无消费者，TTL 900s） | `yuedong.seckill.close.topic` → `...order.close.queue` | 15 分钟到期 CAS 关闭 `status=0` 秒杀单并回补 DB + Redis 库存 |
-| **优惠券异步发券** | `yuedong.coupon.topic` (`coupon.receive`) | `yuedong.coupon.receive.queue` | `yuedong.coupon.dlx.topic` → `...receive.dlq` | 生产端预分配雪花 ID + 固化有效期，消费端主键冲突幂等，DLQ 自动回补 Redis |
+| **秒杀异步下单** | `yuedong.seckill.topic` (`seckill.order.create`) | `yuedong.seckill.order.queue` | `yuedong.seckill.dlx.topic` → `...order.dlq` | 热路径纯 Redis `purchase_reserve.lua` 受理；Confirm/Return/DLQ 写入 `purchase_request(FAILED, dirty=1)`，由 `PurchaseRecovery` 按 DB 绝对值重建校准 |
+| **秒杀 15m 延迟关单** | `yuedong.seckill.topic` (`seckill.order.delay`) | `yuedong.seckill.order.delay.queue`（无消费者，TTL 900s） | `yuedong.seckill.close.topic` → `...order.close.queue` | 15 分钟到期 CAS 关闭 `status=0` 秒杀单，回补 DB 库存并标记 `purchase_request(CANCELLED, dirty=1)` 触发校准 |
+| **优惠券异步发券** | `yuedong.coupon.topic` (`coupon.receive`) | `yuedong.coupon.receive.queue` | `yuedong.coupon.dlx.topic` → `...receive.dlq` | 热路径纯 Redis `purchase_reserve.lua` 受理并预分配雪花 ID；消费端 `PurchaseLedger.claim` 幂等落库，失败进 DLQ 触发 `PurchaseRecovery` 绝对值校准 |
 
 ---
 
@@ -75,10 +76,12 @@
 |---|---|---|---|---|
 | `yuedong-sport` | `OutboxTask#relay` | 每 `2s` | DB 行级 CAS (`0→3`) | 回收超时租约，批量异步发送并共享 5s 等待 Confirm，单条 SQL 批量置已发 |
 | `yuedong-sport` | `OutboxTask#cleanup` | 每日 `05:00` | 分批删 (`limit 1000`) | 清理 7 天前已发记录，巡检 `status=2` 彻底失败行告警 |
+| `yuedong-points` | `BoardService#flushBoardChanges` | 每 `1s` | `RedisLock` + 版本 `acknowledge` | 消费 `board_refresh` 待刷新项，按库净积分覆盖 `ZADD` 补偿同步失败的榜单变更 |
 | `yuedong-points` | `BoardService#rebuildCurrentSeason` | 每日 `03:00` | `RedisLock (5m)` | 账本全量核对并原子 `RENAME` 重建当前赛季榜 |
 | `yuedong-points` | `SignReconcileService#reconcileDaily` | 每日 `03:20` | `RedisLock (10m)` | 游标扫描当月签到审计表，单向修补残缺 BitMap |
 | `yuedong-points` | `BoardArchiveService#archiveEndedSeasons` | 每日 `03:40` | `RedisLock (10m)` | 固化已结束赛季 Top 100 至 `sport_board`，关闭赛季并删旧 ZSet |
 | `yuedong-points` | `SignRecordCleanupService` | 每月 1 日凌晨 | 分批条件删除 | 清理历史月 `sport_sign_record`，控制表体积 |
+| `yuedong-product` | `PurchaseRecovery#recover` | 每 `1s` | 活动行锁（仅隔离消费/取消，不阻塞热路径） | 扫描超时在途 `pending`（>2m）与 `purchase_request.dirty=1`，经 `inventory_replace.lua` 按数据库绝对值并发安全校准秒杀/优惠券库存 |
 | `yuedong-product` | `SeckillService#closeExpiredActivities` | 每 `60s` | CAS (`1→2`) | 自动下线已过 `end_time` 秒杀活动并清缓存 |
 | `yuedong-product` | `CouponService#closeExpiredCoupons` | 每 `60s` | CAS (`2→4`) | 下线过期券模板并批量推进过期用户券为 `status=3` |
 | `yuedong-product` | `OrderService#cancelTimeoutOrders` | 每 `5m` | 游标 + 单笔事务 + CAS | 兜底取消满 30 分钟未支付订单，退库存与 CAS 退券 |
