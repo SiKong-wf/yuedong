@@ -1,5 +1,6 @@
 package com.yuedong.gateway.filter;
 
+import com.yuedong.gateway.config.RateLimitProperties;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -38,11 +39,11 @@ class SeckillRateLimitFilterTest {
     void setUp() {
         lenient().when(redisTemplate.opsForValue()).thenReturn(valueOperations);
         lenient().when(chain.filter(any())).thenReturn(Mono.empty());
-        filter = new SeckillRateLimitFilter(redisTemplate);
+        filter = new SeckillRateLimitFilter(redisTemplate, new RateLimitProperties());
     }
 
     @Test
-    void allowsFirstRequestAndBlocksRepeatedRequestWithinCooldown() {
+    void allowsFirstSeckillRequestAndBlocksRepeatedRequestWithinCooldown() {
         MockServerWebExchange first = MockServerWebExchange.from(
                 MockServerHttpRequest.post("/api/seckill/9001/order")
                         .header("X-User-Id", "1001")
@@ -62,11 +63,37 @@ class SeckillRateLimitFilterTest {
 
         filter.filter(second, chain).block();
         assertEquals(HttpStatus.TOO_MANY_REQUESTS, second.getResponse().getStatusCode());
+        assertEquals("2", second.getResponse().getHeaders().getFirst("Retry-After"));
         verify(chain, never()).filter(second);
     }
 
     @Test
-    void ignoresNonSeckillOrderRequests() {
+    void allowsFirstCouponReceiveAndBlocksRepeatedRequestWithinCooldown() {
+        MockServerWebExchange first = MockServerWebExchange.from(
+                MockServerHttpRequest.post("/api/user-coupons/5001/receive")
+                        .header("X-User-Id", "1001")
+                        .build());
+        when(valueOperations.setIfAbsent("yuedong:rate:coupon:1001:5001", "1", Duration.ofSeconds(2)))
+                .thenReturn(Mono.just(true));
+
+        filter.filter(first, chain).block();
+        verify(chain).filter(first);
+
+        MockServerWebExchange second = MockServerWebExchange.from(
+                MockServerHttpRequest.post("/api/user-coupons/5001/receive")
+                        .header("X-User-Id", "1001")
+                        .build());
+        when(valueOperations.setIfAbsent("yuedong:rate:coupon:1001:5001", "1", Duration.ofSeconds(2)))
+                .thenReturn(Mono.just(false));
+
+        filter.filter(second, chain).block();
+        assertEquals(HttpStatus.TOO_MANY_REQUESTS, second.getResponse().getStatusCode());
+        assertEquals("2", second.getResponse().getHeaders().getFirst("Retry-After"));
+        verify(chain, never()).filter(second);
+    }
+
+    @Test
+    void ignoresNonPurchaseWriteRequests() {
         MockServerWebExchange listReq = MockServerWebExchange.from(
                 MockServerHttpRequest.get("/api/seckill/list").build());
 

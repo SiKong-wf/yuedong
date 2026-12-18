@@ -184,7 +184,7 @@ async def calc_best_deal(
     for c in avail_coupons:
         if not isinstance(c, dict) or not c.get("canReceive", c.get("available") and not c.get("received")):
             continue
-        if not c.get("canUseNow", True) or not _active(c, "termBeginTime", "termEndTime"):
+        if not c.get("canUseNow", True):
             continue
         disc = calculate_coupon_discount(
             int(c.get("discountType") or 0),

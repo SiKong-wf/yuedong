@@ -31,10 +31,10 @@ VALUES (1001, 1, '轻量缓震跑鞋', 29900, 100, 0,
 INSERT IGNORE INTO coupon
 (id, name, discount_type, discount_value,
  total_num, issue_num, used_num, user_limit, issue_begin_time, issue_end_time,
- term_days, term_begin_time, term_end_time, status)
+ term_days, status)
 VALUES (2001, '无门槛10元券', 1, 1000,
         500, 0, 0, 1, NOW() - INTERVAL 1 DAY, NOW() + INTERVAL 60 DAY,
-        15, NULL, NULL, 2),
+        15, 2),
        (2002, '运动装备8折券', 2, 80,
         1000, 0, 0, 1, NOW() - INTERVAL 1 DAY, NOW() + INTERVAL 60 DAY,
-        30, NULL, NULL, 2);
+        30, 2);

@@ -6,6 +6,7 @@
  */
 package com.yuedong.product.service;
 
+import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
@@ -508,6 +509,7 @@ public class CouponCacheService {
     @Data
     @NoArgsConstructor
     @AllArgsConstructor
+    @JsonIgnoreProperties(ignoreUnknown = true)
     public static class CouponInfoCache {
         private Long id;
         private String name;
@@ -518,8 +520,6 @@ public class CouponCacheService {
         private LocalDateTime issueBeginTime;
         private LocalDateTime issueEndTime;
         private Integer termDays;
-        private LocalDateTime termBeginTime;
-        private LocalDateTime termEndTime;
         private Integer status;
         private LocalDateTime createTime;
     }

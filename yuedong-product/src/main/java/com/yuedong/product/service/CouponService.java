@@ -120,7 +120,7 @@ public class CouponService {
             boolean inWindow = (info.getIssueBeginTime() == null || !now.isBefore(info.getIssueBeginTime()))
                     && (info.getIssueEndTime() == null || !now.isAfter(info.getIssueEndTime()));
             CouponVO vo = toAvailableVO(info, availableStock, receivedCount > 0, inWindow && availableStock > 0);
-            setEligibility(vo, receivedCount, info.getTermBeginTime(), info.getTermEndTime(), now);
+            setEligibility(vo, receivedCount);
             return vo;
         }).toList();
     }
@@ -160,10 +160,9 @@ public class CouponService {
 
         int limit = info.getUserLimit() == null ? 1 : info.getUserLimit();
         long userCouponId = IdWorker.getId();
-        LocalDateTime termBegin = info.getTermBeginTime() == null ? now : info.getTermBeginTime();
-        LocalDateTime termEnd = info.getTermEndTime() == null
-                ? termBegin.plusDays(info.getTermDays() == null || info.getTermDays() <= 0 ? 30 : info.getTermDays())
-                : info.getTermEndTime();
+        int termDays = (info.getTermDays() == null || info.getTermDays() <= 0) ? 30 : info.getTermDays();
+        LocalDateTime termBegin = now;
+        LocalDateTime termEnd = termBegin.plusDays(termDays);
 
         var request = new PurchaseLedger.Request(
                 userCouponId, PurchaseLedger.COUPON, userId, requestId, couponId, 1, hasClientRequestId);
@@ -292,6 +291,9 @@ public class CouponService {
         }
         if (dto.getTotalNum() == null || dto.getTotalNum() <= 0 || dto.getUserLimit() == null || dto.getUserLimit() <= 0) {
             throw new BizException(ErrorCode.BAD_REQUEST, "发放数量和限领数量必须为正整数");
+        }
+        if (dto.getTermDays() == null || dto.getTermDays() <= 0) {
+            throw new BizException(ErrorCode.BAD_REQUEST, "有效天数必须为正整数");
         }
         Coupon coupon = new Coupon();
         BeanUtils.copyProperties(dto, coupon);
@@ -502,17 +504,17 @@ public class CouponService {
                     - (c.getIssueNum() == null ? 0 : c.getIssueNum());
             vo.setReceived(count > 0);
             vo.setAvailable(inWindow && remain > 0);
-            setEligibility(vo, (int) count, c.getTermBeginTime(), c.getTermEndTime(), now);
+            setEligibility(vo, (int) count);
             return vo;
         }).toList();
     }
 
-    private void setEligibility(CouponVO vo, int count, LocalDateTime begin, LocalDateTime end, LocalDateTime now) {
+    private void setEligibility(CouponVO vo, int count) {
         int remaining = Math.max(0, (vo.getUserLimit() == null ? 1 : vo.getUserLimit()) - count);
         vo.setReceivedCount(count);
         vo.setRemainingLimit(remaining);
         vo.setCanReceive(Boolean.TRUE.equals(vo.getAvailable()) && remaining > 0);
-        vo.setCanUseNow((begin == null || !begin.isAfter(now)) && (end == null || !end.isBefore(now)));
+        vo.setCanUseNow(true);
     }
 
     private void reheatIfMissing(Long couponId) {
@@ -561,8 +563,6 @@ public class CouponService {
                 c.getIssueBeginTime(),
                 c.getIssueEndTime(),
                 c.getTermDays(),
-                c.getTermBeginTime(),
-                c.getTermEndTime(),
                 c.getStatus(),
                 c.getCreateTime());
     }

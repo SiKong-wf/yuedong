@@ -182,6 +182,15 @@ class CouponServiceTest {
         badRate.setDiscountType(2);
         badRate.setDiscountValue(100);
         assertThrows(BizException.class, () -> couponService.createCoupon(badRate));
+
+        CouponFormDTO badTermDays = new CouponFormDTO();
+        badTermDays.setName("非法有效天数");
+        badTermDays.setDiscountType(1);
+        badTermDays.setDiscountValue(500);
+        badTermDays.setTotalNum(10);
+        badTermDays.setUserLimit(1);
+        badTermDays.setTermDays(0);
+        assertThrows(BizException.class, () -> couponService.createCoupon(badTermDays));
     }
 
     @Test
@@ -435,7 +444,7 @@ class CouponServiceTest {
         CouponCacheService.CouponInfoCache info = new CouponCacheService.CouponInfoCache(
                 id, "测试券", 1, 1000, 100, 1,
                 now.plusMinutes(beginOffsetMin), now.plusMinutes(endOffsetMin),
-                15, null, null, status, now.minusDays(1));
+                15, status, now.minusDays(1));
         return objectMapper.writeValueAsString(info);
     }
 }

@@ -1,129 +1,134 @@
 /*
- * 文件说明：限流过滤器 RateLimitFilter。
+ * 文件说明：身份优先分级限流过滤器 RateLimitFilter。
  * 所属层：yuedong-gateway 全局过滤器（WebFlux）。
- * 被调用方：Spring Cloud Gateway 过滤链，最先执行（order -200）。
- * 依赖：ReactiveStringRedisTemplate、yuedong.rate-limit.enabled 配置。
+ * 被调用方：Spring Cloud Gateway 过滤链，在 JwtAuthFilter（-200）之后执行（order -100）。
+ * 依赖：TokenBucketLimiter、RateLimitProperties、ClientIpResolver。
  */
 package com.yuedong.gateway.filter;
 
+import com.yuedong.gateway.config.RateLimitProperties;
+import com.yuedong.gateway.config.RateLimitProperties.BucketRule;
+import com.yuedong.gateway.util.ClientIpResolver;
+import com.yuedong.gateway.util.TokenBucketLimiter;
 import lombok.RequiredArgsConstructor;
-import lombok.extern.slf4j.Slf4j;
-import org.springframework.beans.factory.annotation.Value;
 import org.springframework.cloud.gateway.filter.GatewayFilterChain;
 import org.springframework.cloud.gateway.filter.GlobalFilter;
 import org.springframework.core.Ordered;
-import org.springframework.core.io.buffer.DataBuffer;
-import org.springframework.data.redis.core.ReactiveStringRedisTemplate;
-import org.springframework.data.redis.core.script.RedisScript;
-import org.springframework.http.HttpStatus;
-import org.springframework.http.MediaType;
+import org.springframework.http.HttpMethod;
 import org.springframework.http.server.reactive.ServerHttpRequest;
 import org.springframework.stereotype.Component;
 import org.springframework.util.StringUtils;
 import org.springframework.web.server.ServerWebExchange;
 import reactor.core.publisher.Mono;
 
-import java.net.InetSocketAddress;
-import java.nio.charset.StandardCharsets;
-import java.util.List;
+import java.util.UUID;
+import java.util.regex.Pattern;
 
 /**
- * 基于 Redis Lua 的原子固定窗口限流过滤器。
+ * Layer 3 身份优先分级令牌桶限流过滤器（order = -100）。
  *
- * <p>按真实客户端 IP 计数：登录接口每分钟 5 次，其他接口每分钟 120 次；
- * 在单条 Lua 脚本中原子完成自增与设置 TTL（并对无 TTL 的残留键自愈续期），彻底避免断连导致永久 429。
- * Redis 异常时选择放行（fail-open），避免限流组件故障拖垮整个网关；
- * /actuator 路径不参与限流。</p>
+ * <p>在 {@link JwtAuthFilter} 注入可信 {@code X-User-Id} 后执行：
+ * 1. 已登录请求默认按 {@code user:{userId}} 限流，彻底消除公司 NAT 共享 IP 误伤与 AI Agent 回调争抢同一内网 IP 的问题；
+ * 2. 匿名请求及登录/注册接口按可信 {@code ip:{clientIp}} 限流；
+ * 3. 按接口成本分 6 个独立令牌桶（login / register / ai / poll / read / api），
+ *    其中 AI 教练对话额外叠加基于 Redis ZSet 的单用户并发流上限控制；
+ * 4. 统一返回标准限流响应头（X-RateLimit-Limit / X-RateLimit-Remaining / Retry-After / X-RateLimit-Reset）。</p>
  */
-@Slf4j
 @Component
 @RequiredArgsConstructor
 public class RateLimitFilter implements GlobalFilter, Ordered {
 
-    private static final RedisScript<Long> RATE_LIMIT_SCRIPT = RedisScript.of(
-            "local current = redis.call('INCR', KEYS[1])\n"
-                    + "if current == 1 or redis.call('TTL', KEYS[1]) < 0 then\n"
-                    + "    redis.call('EXPIRE', KEYS[1], tonumber(ARGV[1]))\n"
-                    + "end\n"
-                    + "return current",
-            Long.class);
+    private static final Pattern SECKILL_RESULT_PATH = Pattern.compile("^/api/seckill/orders/[^/]+/result$");
+    private static final Pattern COUPON_RECEIPT_PATH = Pattern.compile("^/api/user-coupons/receipts/[^/]+$");
 
-    private static final String WINDOW_SECONDS = "60";
+    private final TokenBucketLimiter limiter;
+    private final RateLimitProperties properties;
 
-    private final ReactiveStringRedisTemplate redisTemplate;
-
-    @Value("${yuedong.rate-limit.enabled:true}")
-    private boolean enabled = true;
-
-    /**
-     * 统计访问次数并判断是否超过限额，超限返回 429。
-     */
     @Override
     public Mono<Void> filter(ServerWebExchange exchange, GatewayFilterChain chain) {
-        if (!enabled) {
+        if (!properties.isEnabled()) {
             return chain.filter(exchange);
         }
         ServerHttpRequest request = exchange.getRequest();
         String path = request.getURI().getPath();
-        if (path.startsWith("/actuator")) {
+        HttpMethod method = request.getMethod();
+        if (path.startsWith("/actuator") || method == HttpMethod.OPTIONS) {
             return chain.filter(exchange);
         }
-        String ip = clientIp(request);
-        // 登录接口单独收紧限额，key 前缀区分 login 与普通 api 两类窗口
-        boolean login = "/api/auth/login".equals(path);
-        int limit = login ? 5 : 120;
-        String key = "yuedong:rate:" + (login ? "login:" : "api:") + ip;
-        return redisTemplate.execute(RATE_LIMIT_SCRIPT, List.of(key), List.of(WINDOW_SECONDS))
-                .next()
-                .defaultIfEmpty(0L)
-                .flatMap(count -> count > limit ? write429(exchange) : chain.filter(exchange))
-                .onErrorResume(e -> {
-                    // Redis 不可用时不要让业务完全不可用，只记录日志并放行
-                    log.warn("限流检查失败，放行请求：{}", e.getMessage());
+
+        String userId = request.getHeaders().getFirst("X-User-Id");
+        String clientIp = ClientIpResolver.resolve(request, properties.getTrustedProxies());
+        RoutePolicy policy = resolvePolicy(path, method, userId, clientIp);
+
+        String bucketKey = "yuedong:rate:" + policy.group() + ":" + policy.dimension();
+        return limiter.tryConsume(bucketKey, policy.rule())
+                .flatMap(decision -> {
+                    TokenBucketLimiter.applyRateLimitHeaders(exchange, decision);
+                    if (!decision.allowed()) {
+                        return TokenBucketLimiter.writeTooManyRequests(
+                                exchange, decision.retryAfterSeconds(), policy.rejectMessage());
+                    }
+                    if (policy.checkAiConcurrency()) {
+                        return guardAiConcurrency(exchange, chain, policy.dimension());
+                    }
                     return chain.filter(exchange);
                 });
     }
 
-    /**
-     * 获取客户端真实 IP：优先解析反向代理透传的 X-Forwarded-For 首跳或 X-Real-IP，回退连接地址。
-     */
-    private String clientIp(ServerHttpRequest request) {
-        String xff = request.getHeaders().getFirst("X-Forwarded-For");
-        if (StringUtils.hasText(xff)) {
-            int commaIdx = xff.indexOf(',');
-            String first = (commaIdx >= 0 ? xff.substring(0, commaIdx) : xff).trim();
-            if (StringUtils.hasText(first) && !"unknown".equalsIgnoreCase(first)) {
-                return first;
-            }
+    private Mono<Void> guardAiConcurrency(ServerWebExchange exchange, GatewayFilterChain chain, String dimension) {
+        int maxConcurrent = properties.getAiMaxConcurrent();
+        if (maxConcurrent <= 0) {
+            return chain.filter(exchange);
         }
-        String realIp = request.getHeaders().getFirst("X-Real-IP");
-        if (StringUtils.hasText(realIp) && !"unknown".equalsIgnoreCase(realIp.trim())) {
-            return realIp.trim();
-        }
-        InetSocketAddress address = request.getRemoteAddress();
-        if (address == null || address.getAddress() == null) {
-            return "unknown";
-        }
-        return address.getAddress().getHostAddress();
+        String concKey = "yuedong:rate:ai:conc:" + dimension;
+        String requestId = UUID.randomUUID().toString();
+        return limiter.tryAcquireConcurrency(concKey, maxConcurrent, requestId, properties.getAiConcurrentTtlSeconds())
+                .flatMap(acquired -> {
+                    if (!acquired) {
+                        return TokenBucketLimiter.writeTooManyRequests(
+                                exchange, 3L, "AI 教练正在回复您的上一个问题，请稍后再试");
+                    }
+                    return Mono.defer(() -> chain.filter(exchange))
+                            .doFinally(signal -> limiter.releaseConcurrency(concKey, requestId));
+                });
     }
 
-    /**
-     * 返回 429 统一格式 JSON 响应（code=42900）。
-     */
-    private Mono<Void> write429(ServerWebExchange exchange) {
-        exchange.getResponse().setStatusCode(HttpStatus.TOO_MANY_REQUESTS);
-        exchange.getResponse().getHeaders().setContentType(MediaType.APPLICATION_JSON);
-        String body = "{\"code\":42900,\"msg\":\"请求过于频繁，请稍后再试\",\"data\":null}";
-        DataBuffer buffer = exchange.getResponse().bufferFactory()
-                .wrap(body.getBytes(StandardCharsets.UTF_8));
-        return exchange.getResponse().writeWith(Mono.just(buffer));
+    private RoutePolicy resolvePolicy(String path, HttpMethod method, String userId, String clientIp) {
+        boolean isPost = method == HttpMethod.POST;
+        boolean isGet = method == HttpMethod.GET;
+
+        if (isPost && "/api/auth/login".equals(path)) {
+            // 登录按可信 IP 做宽松令牌桶，防暴力猜密码由 yuedong-user 按用户名连续失败锁定承担
+            return new RoutePolicy("login", "ip:" + clientIp, properties.getLogin(), false, "登录请求过于频繁，请稍后再试");
+        }
+        if (isPost && "/api/auth/register".equals(path)) {
+            return new RoutePolicy("register", "ip:" + clientIp, properties.getRegister(), false, "注册请求过于频繁，请稍后再试");
+        }
+
+        String identityDim = StringUtils.hasText(userId) ? ("user:" + userId) : ("ip:" + clientIp);
+
+        if (isPost && ("/agent/chat/stream".equals(path) || "/agent/chat".equals(path))) {
+            return new RoutePolicy("ai", identityDim, properties.getAiChat(), true, "AI 教练提问过于频繁，请稍后再试");
+        }
+        if (isGet && (SECKILL_RESULT_PATH.matcher(path).matches() || COUPON_RECEIPT_PATH.matcher(path).matches())) {
+            return new RoutePolicy("poll", identityDim, properties.getPoll(), false, "结果查询过于频繁，请稍后再试");
+        }
+        if (isGet) {
+            return new RoutePolicy("read", identityDim, properties.getRead(), false, "请求过于频繁，请稍后再试");
+        }
+        return new RoutePolicy("api", identityDim, properties.getApi(), false, "请求过于频繁，请稍后再试");
     }
 
-    /**
-     * 过滤器顺序：-200，先于 JWT 认证（-100）执行，尽早拦截超限请求。
-     */
     @Override
     public int getOrder() {
-        return -200;
+        return -100;
+    }
+
+    private record RoutePolicy(
+            String group,
+            String dimension,
+            BucketRule rule,
+            boolean checkAiConcurrency,
+            String rejectMessage) {
     }
 }

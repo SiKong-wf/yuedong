@@ -15,15 +15,17 @@
 
 ## 2. 网关治理与安全防线（`yuedong-gateway :8080`）
 
-网关关闭自动服务发现路由（`discovery.locator.enabled=false`），所有请求按 `Ordered` 顺序依次经过三道全局过滤器：
+网关关闭自动服务发现路由（`discovery.locator.enabled=false`），所有请求按 `Ordered` 顺序依次经过四道全局过滤器（身份优先，避免公司 NAT 同出口 IP 与 AI Agent 回调互相误伤）：
 
 | 顺序 | 过滤器 | 范围 | 核心逻辑 |
 |---|---|---|---|
-| `-200` | `RateLimitFilter` | 除 `/actuator/**` 外全部请求 | 提取真实 IP（`X-Forwarded-For` 首跳 → `X-Real-IP` → `RemoteAddress`）；登录 **5 次/分**、其余 **120 次/分**；自愈式 Lua 脚本原子执行 `INCR` 并在 `TTL < 0` 时补设过期时间；Redis 异常 fail-open 放行。 |
-| `-100` | `JwtAuthFilter` | 全部路由 | ① 入口无条件剥离客户端伪造的 `X-User-*` 头；② 校验 HS256 签名与过期时间；③ 查 `yuedong:auth:invalidAfter:{userId}` 校验毫秒签发戳 `iatMs` 是否被吊销；④ 校验 `/api/admin/**` 的 `ADMIN` 角色；⑤ 公开接口遇到缺失/过期/吊销 Token 自动降级为匿名请求放行。 |
-| `-50` | `SeckillRateLimitFilter` | `POST /api/seckill/{id}/order` | 在注入可信 `X-User-Id` 后，用 `SET NX EX 2` 实现「每用户每场秒杀 2 秒冷却防连点」，不误伤同出口 IP 的正常用户。 |
+| `-300` | `EdgeRateLimitFilter` | 除 `/actuator/**` 与 `OPTIONS` 外全部请求 | 边缘宽松防洪令牌桶（默认突发 200、40 req/s）；基于 `trusted-proxies` 从右向左解析可信 IP（未配代理时忽略客户端 `X-Forwarded-For` 防伪造）；支持 `edge-bypass-ips` / 内部源令牌豁免内网服务。 |
+| `-200` | `JwtAuthFilter` | 全部路由 | ① 入口无条件剥离客户端伪造的 `X-User-*` 头；② 校验 HS256 签名与过期时间；③ 查 `yuedong:auth:invalidAfter:{userId}` 校验毫秒签发戳 `iatMs` 是否被吊销；④ 校验 `/api/admin/**` 的 `ADMIN` 角色；⑤ 公开接口遇到缺失/过期/吊销 Token 自动降级为匿名请求放行。 |
+| `-100` | `RateLimitFilter` | 除 `/actuator/**` 与 `OPTIONS` 外全部请求 | 身份优先分级 Redis Lua 令牌桶：已登录按 `user:{userId}`、匿名与登录/注册按可信 `ip:{clientIp}`；分 `login`（宽松 60/min）、`register`（严格 10/h）、`ai`（10/min + ZSet 最多 2 路并发流）、`poll`（轮询轻读池）、`read`、`api` 六组独立配额，并输出 `X-RateLimit-*` 与 `Retry-After` 响应头。 |
+| `-50` | `SeckillRateLimitFilter` | `POST /api/seckill/{id}/order`<br>`POST /api/user-coupons/{id}/receive` | 在注入可信 `X-User-Id` 后，用 `SET NX EX 2` 实现「每用户每场秒杀 / 每张券 2 秒冷却防连点」，超限附带 `Retry-After` 响应头。 |
 
-### Redis 水位线即时吊销机制
+### 登录防爆破（按用户名失败锁定）与 Redis 水位线即时吊销
+- **按用户名连续失败锁定（`LoginAttemptService`）**：`UserService#login` 在校验前检查 `yuedong:auth:login:lock:{username}`；密码错误/账号不存在/被禁用统一经 Lua 原子递增 `yuedong:auth:login:fail:{username}`，10 分钟内连续失败 5 次自动锁定该用户名 10 分钟（登录成功立即清零），兼顾公司 NAT 正常登录体验与防多 IP 撞库。
 `UserService` 在以下 3 类敏感写操作**事务提交后（`afterCommit`）**写入 `yuedong:auth:invalidAfter:{userId}`（TTL 对齐 7 天 JWT 有效期）：
 - **修改密码 / 变更角色**：写入 `nowMs + 1`，此前旧 Token 因 `iatMs < invalidAfter` 立即失效，重新登录签发的新 Token 正常放行。
 - **禁用账号（`status=0`）**：写入 `Long.MAX_VALUE` 立即阻断所有在线请求；重新启用时覆盖为当前毫秒戳，历史旧 Token 继续作废。
@@ -36,8 +38,10 @@
 
 | Redis Key 模板 | 类型 | TTL | 模块 | 核心用途与保护策略 |
 |---|---|---|---|---|
-| `yuedong:rate:login:{ip}` / `api:{ip}` | String | 60s | Gateway | 自愈式 Lua 固定窗口 IP 限流 |
-| `yuedong:rate:seckill:{uid}:{sid}` | String | 2s | Gateway | 秒杀下单用户级防连点冷却锁 |
+| `yuedong:rate:edge:ip:{ip}` / `yuedong:rate:{group}:{dim}` | Hash | 动态 (≥60s) | Gateway | Lua 原子令牌桶（边缘防洪 + 身份优先 6 级业务配额） |
+| `yuedong:rate:ai:conc:{dim}` | ZSet | 190s | Gateway | AI 教练单用户并发流槽位（滑动清理过期成员，默认上限 2） |
+| `yuedong:rate:seckill:{uid}:{sid}` / `coupon:{uid}:{cid}` | String | 2s | Gateway | 秒杀下单与优惠券领取用户级防连点冷却锁 |
+| `yuedong:auth:login:fail:{user}` / `lock:{user}` | String | 10m | User | 登录按用户名统计连续失败计数与临时锁定键 |
 | `yuedong:auth:invalidAfter:{uid}` | String | 7d | User / Gateway | 改密、改角色、封禁即时吊销水位线 |
 | `yuedong:sign:{uid}:{yyyyMM}` | BitMap | 40d | Points | 按月签到位图（`offset = day - 1`）；`BITFIELD` 一次取整月 + 凌晨游标对账 |
 | `yuedong:points:daily:total:{date}:{uid}` | Hash | 2d | Points | 日上限运动积分账本（`field=recordId`, 哨兵 `_init=0`），Lua 裁剪 + 删记录 `HDEL` |

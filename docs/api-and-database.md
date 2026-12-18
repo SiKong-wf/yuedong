@@ -36,7 +36,7 @@
 |---|---|---|
 | `product_category` | 商品分类：`name`, `sort`, `status`(`0/1`) | PK `(id)` · IDX `idx_status_sort` |
 | `product` | 商城商品：`id`(雪花), `category_id`, `name`, `price`(分), `stock`, `sold`, `cover_url`, `detail`, `status`；库存/销量仅允许原子条件 SQL 修改 | PK `(id)` · IDX `idx_category_status` · IDX `idx_status_create` |
-| `coupon` | 优惠券模板：`discount_type`(`1立减分/2折扣1~99`), `total_num / issue_num / used_num`, `user_limit`, `issue/term_time`, `status`(`1待发/2启用/3暂停/4结束`) | PK `(id)` · IDX `idx_status_issue` |
+| `coupon` | 优惠券模板：`discount_type`(`1立减分/2折扣1~99`), `total_num / issue_num / used_num`, `user_limit`, `issue_begin/end_time`, `term_days`(领取后有效天数), `status`(`1待发/2启用/3暂停/4结束`) | PK `(id)` · IDX `idx_status_issue` |
 | `user_coupon` | 用户券背包：`id`(生产端预生成雪花), `user_id`, `coupon_id`, `term_begin/end_time`, `status`(`1未用/2已用/3过期`) | PK `(id)` · IDX `idx_user_status` · IDX `idx_coupon_id` |
 | `seckill_product` | 独立秒杀库存池：`product_id`, `seckill_price`(分), `total_stock`, `available_stock`, `per_user_limit`, `start/end_time`, `status`(`0/1/2`) | PK `(id)` · IDX `idx_product_id` · IDX `idx_status_time` |
 | `sport_order` | 订单主表：`id`(雪花), `order_no`(`YD+id`), `request_id`, `user_id`, `seckill_id`, `coupon_ids`, `total/discount/pay_amount`, `status`(`0待付/1已付/2取消`), `expire_at` | PK `(id)` · UK `uk_order_no` · UK `uk_request_id(user_id, request_id)` · IDX `idx_expiry(status, expire_at)` · IDX `idx_user_status` · IDX `idx_seckill_user` |

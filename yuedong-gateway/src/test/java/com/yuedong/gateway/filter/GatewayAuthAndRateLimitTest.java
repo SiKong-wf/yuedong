@@ -2,6 +2,8 @@ package com.yuedong.gateway.filter;
 
 import com.yuedong.common.util.JwtUtils;
 import com.yuedong.gateway.config.JwtProperties;
+import com.yuedong.gateway.config.RateLimitProperties;
+import com.yuedong.gateway.util.TokenBucketLimiter;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -11,6 +13,7 @@ import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.cloud.gateway.filter.GatewayFilterChain;
 import org.springframework.data.redis.core.ReactiveStringRedisTemplate;
 import org.springframework.data.redis.core.ReactiveValueOperations;
+import org.springframework.data.redis.core.ReactiveZSetOperations;
 import org.springframework.data.redis.core.script.RedisScript;
 import org.springframework.http.HttpStatus;
 import org.springframework.mock.http.server.reactive.MockServerHttpRequest;
@@ -19,11 +22,15 @@ import org.springframework.web.server.ServerWebExchange;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 
+import java.net.InetSocketAddress;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.lenient;
 import static org.mockito.Mockito.never;
@@ -40,19 +47,39 @@ class GatewayAuthAndRateLimitTest {
     @Mock
     private ReactiveValueOperations<String, String> valueOperations;
     @Mock
+    private ReactiveZSetOperations<String, String> zSetOperations;
+    @Mock
     private GatewayFilterChain chain;
 
+    private RateLimitProperties properties;
+    private TokenBucketLimiter limiter;
+    private EdgeRateLimitFilter edgeRateLimitFilter;
     private JwtAuthFilter jwtAuthFilter;
     private RateLimitFilter rateLimitFilter;
+    private SeckillRateLimitFilter seckillRateLimitFilter;
 
     @BeforeEach
     void setUp() {
-        JwtProperties props = new JwtProperties();
-        props.setSecret(SECRET);
+        JwtProperties jwtProps = new JwtProperties();
+        jwtProps.setSecret(SECRET);
+        properties = new RateLimitProperties();
         lenient().when(redisTemplate.opsForValue()).thenReturn(valueOperations);
+        lenient().when(redisTemplate.opsForZSet()).thenReturn(zSetOperations);
+        lenient().when(zSetOperations.remove(any(), any())).thenReturn(Mono.just(1L));
         lenient().when(chain.filter(any())).thenReturn(Mono.empty());
-        jwtAuthFilter = new JwtAuthFilter(props, redisTemplate);
-        rateLimitFilter = new RateLimitFilter(redisTemplate);
+
+        limiter = new TokenBucketLimiter(redisTemplate);
+        edgeRateLimitFilter = new EdgeRateLimitFilter(limiter, properties);
+        jwtAuthFilter = new JwtAuthFilter(jwtProps, redisTemplate);
+        rateLimitFilter = new RateLimitFilter(limiter, properties);
+        seckillRateLimitFilter = new SeckillRateLimitFilter(redisTemplate, properties);
+    }
+
+    @Test
+    void filterOrderShouldBeEdgeThenJwtThenIdentityRateLimitThenPurchaseCooldown() {
+        assertTrue(edgeRateLimitFilter.getOrder() < jwtAuthFilter.getOrder());
+        assertTrue(jwtAuthFilter.getOrder() < rateLimitFilter.getOrder());
+        assertTrue(rateLimitFilter.getOrder() < seckillRateLimitFilter.getOrder());
     }
 
     @Test
@@ -106,17 +133,113 @@ class GatewayAuthAndRateLimitTest {
 
     @Test
     @SuppressWarnings("unchecked")
-    void rateLimitShouldUseXForwardedForFirstIpAndAtomicLuaScript() {
+    void authenticatedRequestShouldRateLimitByUserIdInsteadOfSharedNatIp() {
         MockServerWebExchange exchange = MockServerWebExchange.from(
-                MockServerHttpRequest.post("/api/auth/login")
-                        .header("X-Forwarded-For", "203.0.113.8, 10.0.0.2")
+                MockServerHttpRequest.post("/api/orders")
+                        .remoteAddress(new InetSocketAddress("203.0.113.10", 12345))
+                        .header("X-User-Id", "10086")
                         .build());
-        when(redisTemplate.execute(any(RedisScript.class), eq(List.of("yuedong:rate:login:203.0.113.8")), eq(List.of("60"))))
-                .thenReturn(Flux.just(6L));
+        when(redisTemplate.execute(any(RedisScript.class), eq(List.of("yuedong:rate:api:user:10086")), anyList()))
+                .thenReturn(Flux.just(List.of(1L, 29L, 0L)));
+
+        rateLimitFilter.filter(exchange, chain).block();
+
+        verify(chain).filter(exchange);
+        assertEquals("30", exchange.getResponse().getHeaders().getFirst("X-RateLimit-Limit"));
+        assertEquals("29", exchange.getResponse().getHeaders().getFirst("X-RateLimit-Remaining"));
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void rateLimitRejectedShouldReturn429WithRetryAfterAndRateLimitHeaders() {
+        properties.setTrustedProxies(List.of("10.0.0.0/8"));
+        MockServerWebExchange exchange = MockServerWebExchange.from(
+                MockServerHttpRequest.post("/api/auth/register")
+                        .remoteAddress(new InetSocketAddress("10.0.0.2", 50000))
+                        .header("X-Forwarded-For", "9.9.9.9, 203.0.113.8")
+                        .build());
+        // 从右向左跳过可信代理，提取真实 IP 203.0.113.8
+        when(redisTemplate.execute(any(RedisScript.class), eq(List.of("yuedong:rate:register:ip:203.0.113.8")), anyList()))
+                .thenReturn(Flux.just(List.of(0L, 0L, 3500L)));
 
         rateLimitFilter.filter(exchange, chain).block();
 
         assertEquals(HttpStatus.TOO_MANY_REQUESTS, exchange.getResponse().getStatusCode());
+        assertEquals("4", exchange.getResponse().getHeaders().getFirst("Retry-After"));
+        assertEquals("5", exchange.getResponse().getHeaders().getFirst("X-RateLimit-Limit"));
+        assertEquals("0", exchange.getResponse().getHeaders().getFirst("X-RateLimit-Remaining"));
+        assertNotNull(exchange.getResponse().getHeaders().getFirst("X-RateLimit-Reset"));
         verify(chain, never()).filter(any());
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void aiChatShouldEnforceBothTokenBucketAndConcurrencyAndReleaseSlotAfterComplete() {
+        MockServerWebExchange exchange = MockServerWebExchange.from(
+                MockServerHttpRequest.post("/agent/chat/stream")
+                        .header("X-User-Id", "2001")
+                        .build());
+        when(redisTemplate.execute(any(RedisScript.class), eq(List.of("yuedong:rate:ai:user:2001")), anyList()))
+                .thenReturn(Flux.just(List.of(1L, 4L, 0L)));
+        when(redisTemplate.execute(any(RedisScript.class), eq(List.of("yuedong:rate:ai:conc:user:2001")), anyList()))
+                .thenReturn(Flux.just(1L));
+
+        rateLimitFilter.filter(exchange, chain).block();
+
+        verify(chain).filter(exchange);
+        verify(zSetOperations).remove(eq("yuedong:rate:ai:conc:user:2001"), any());
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void aiChatExceedingConcurrencyLimitShouldReturn429() {
+        MockServerWebExchange exchange = MockServerWebExchange.from(
+                MockServerHttpRequest.post("/agent/chat/stream")
+                        .header("X-User-Id", "2002")
+                        .build());
+        when(redisTemplate.execute(any(RedisScript.class), eq(List.of("yuedong:rate:ai:user:2002")), anyList()))
+                .thenReturn(Flux.just(List.of(1L, 4L, 0L)));
+        when(redisTemplate.execute(any(RedisScript.class), eq(List.of("yuedong:rate:ai:conc:user:2002")), anyList()))
+                .thenReturn(Flux.just(0L));
+
+        rateLimitFilter.filter(exchange, chain).block();
+
+        assertEquals(HttpStatus.TOO_MANY_REQUESTS, exchange.getResponse().getStatusCode());
+        assertEquals("3", exchange.getResponse().getHeaders().getFirst("Retry-After"));
+        verify(chain, never()).filter(any());
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void pollingEndpointsShouldUseDedicatedPollBucket() {
+        MockServerWebExchange exchange = MockServerWebExchange.from(
+                MockServerHttpRequest.get("/api/seckill/orders/9001/result")
+                        .header("X-User-Id", "3001")
+                        .build());
+        when(redisTemplate.execute(any(RedisScript.class), eq(List.of("yuedong:rate:poll:user:3001")), anyList()))
+                .thenReturn(Flux.just(List.of(1L, 39L, 0L)));
+
+        rateLimitFilter.filter(exchange, chain).block();
+
+        verify(chain).filter(exchange);
+        assertEquals("40", exchange.getResponse().getHeaders().getFirst("X-RateLimit-Limit"));
+    }
+
+    @Test
+    void edgeFilterShouldSkipOptionsAndInternalBypassIps() {
+        properties.setEdgeBypassIps(List.of("10.10.0.0/16"));
+        MockServerWebExchange optionsReq = MockServerWebExchange.from(
+                MockServerHttpRequest.options("/api/orders").build());
+        MockServerWebExchange agentCallbackReq = MockServerWebExchange.from(
+                MockServerHttpRequest.get("/api/sport/records")
+                        .remoteAddress(new InetSocketAddress("10.10.1.8", 41234))
+                        .build());
+
+        edgeRateLimitFilter.filter(optionsReq, chain).block();
+        edgeRateLimitFilter.filter(agentCallbackReq, chain).block();
+
+        verify(chain).filter(optionsReq);
+        verify(chain).filter(agentCallbackReq);
+        verify(redisTemplate, never()).execute(any(RedisScript.class), anyList(), anyList());
     }
 }

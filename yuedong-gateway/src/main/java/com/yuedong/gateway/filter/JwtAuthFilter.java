@@ -195,10 +195,11 @@ public class JwtAuthFilter implements GlobalFilter, Ordered {
     }
 
     /**
-     * 过滤器顺序：-100，在限流（-200）之后、路由转发之前执行。
+     * 过滤器顺序：-200，在边缘防洪（-300）之后、身份优先主体限流（-100）之前执行，
+     * 便于主体限流按可信 X-User-Id 计费，避免公司 NAT 同出口 IP 互相误伤。
      */
     @Override
     public int getOrder() {
-        return -100;
+        return -200;
     }
 }

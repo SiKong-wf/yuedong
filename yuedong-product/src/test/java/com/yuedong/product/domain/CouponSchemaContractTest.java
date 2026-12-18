@@ -49,6 +49,22 @@ class CouponSchemaContractTest {
     }
 
     @Test
+    void couponTemplateModelsShouldNotExposeFixedTermProperties() {
+        Set<String> fixedTermProps = Set.of("termbegintime", "termendtime");
+        for (Class<?> model : List.of(Coupon.class, CouponFormDTO.class, CouponVO.class)) {
+            Set<String> properties = Arrays.stream(model.getDeclaredFields())
+                    .map(field -> field.getName().toLowerCase(Locale.ROOT))
+                    .collect(Collectors.toSet());
+            assertTrue(properties.stream().noneMatch(fixedTermProps::contains),
+                    () -> model.getSimpleName() + " 不应包含固定有效期字段 termBeginTime / termEndTime");
+        }
+        Set<String> userCouponProps = Arrays.stream(UserCoupon.class.getDeclaredFields())
+                .map(field -> field.getName().toLowerCase(Locale.ROOT))
+                .collect(Collectors.toSet());
+        assertTrue(userCouponProps.containsAll(fixedTermProps), "UserCoupon 必须保留实际生效与失效时间字段");
+    }
+
+    @Test
     void userCouponShouldUsePrimaryKeyInsteadOfRequestId() {
         Set<String> properties = Arrays.stream(UserCoupon.class.getDeclaredFields())
                 .map(field -> field.getName().toLowerCase(Locale.ROOT))

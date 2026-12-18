@@ -46,6 +46,12 @@ yuedong:
   # JWT 签名密钥，必须与网关一致；空值回退到 local profile 的开发密钥
   jwt:
     secret: ${YUDONG_JWT_SECRET:}
+  # 按用户名维度统计密码连续失败并临时锁定，替代网关“每 IP 每分钟 5 次”的一刀切限制
+  login-lock:
+    enabled: true
+    max-attempts: 5
+    fail-window-minutes: 10
+    lock-minutes: 10
   # 服务间内部调用令牌：其他服务携带它访问本服务的内部接口，有效期 10080 分钟（7 天）
   internal:
     token: ${YUDONG_INTERNAL_TOKEN:}

@@ -8,7 +8,7 @@ spring:
   # 启用 local profile，application-local.yml 中的本机配置会覆盖此处同名项
   profiles:
     active: local
-  # 响应式 Redis：用于限流的固定窗口计数，Redis 不可用时过滤器按 fail-open 放行
+  # 响应式 Redis：用于四层限流（令牌桶、AI 并发槽位、抢购冷却）与 JWT 吊销水位线，Redis 异常时 fail-open 放行
   data:
     redis:
       host: ${REDIS_HOST:127.0.0.1}
@@ -77,9 +77,48 @@ yuedong:
   jwt:
     # 与各业务服务共享的签名密钥，空值表示使用 local profile 中的开发密钥
     secret: ${YUDONG_JWT_SECRET:}
-  # 网关限流开关，实际阈值由限流过滤器/Redis 配置决定
+  # 网关分级限流配置：边缘宽松防洪（-300）→ JWT 认人（-200）→ 身份优先令牌桶（-100）→ 抢购防连点（-50）
   rate-limit:
     enabled: true
+    # 可信反向代理 IP/CIDR（如部署在 Nginx 后可配 127.0.0.1,10.0.0.0/8,172.16.0.0/12）；默认空，杜绝客户端伪造 X-Forwarded-For
+    trusted-proxies: ${RATE_LIMIT_TRUSTED_PROXIES:}
+    # 跳过第一层边缘 IP 防洪的内网白名单（如 AI Agent 节点 IP），仍受 JWT 与 userId 主体限流约束
+    edge-bypass-ips: ${RATE_LIMIT_EDGE_BYPASS_IPS:}
+    # 可选内部回调源令牌（匹配 X-Internal-Source-Token 时跳过边缘 IP 防洪）
+    internal-source-token: ${RATE_LIMIT_INTERNAL_SOURCE_TOKEN:}
+    # Layer 1 边缘宽松 IP 防洪：高阈值防暴力洪水，不误伤公司 NAT 办公网
+    edge-ip:
+      capacity: 200
+      refill-per-second: 40.0
+    # Layer 3 登录接口：IP 维度宽松（约 60 次/分），防爆破由 yuedong-user 按用户名连续失败锁定承担
+    login:
+      capacity: 20
+      refill-per-second: 1.0
+    # Layer 3 注册接口：IP 维度严格（突发 5，约 10 次/小时）
+    register:
+      capacity: 5
+      refill-per-second: 0.002778
+    # Layer 3 AI 教练对话：userId 维度速率 + 最大并发 SSE 数双控
+    ai-chat:
+      capacity: 5
+      refill-per-second: 0.166667
+    ai-max-concurrent: 2
+    ai-concurrent-ttl-seconds: 180
+    # Layer 3 异步回执轮询（秒杀结果 / 领券回执）独立轻读池
+    poll:
+      capacity: 40
+      refill-per-second: 4.0
+    # Layer 3 常规 GET 只读接口池
+    read:
+      capacity: 60
+      refill-per-second: 3.0
+    # Layer 3 默认写接口及综合池
+    api:
+      capacity: 30
+      refill-per-second: 2.0
+    # Layer 4 高并发抢购用户级冷却（秒杀下单 + 优惠券领取）
+    seckill-cooldown-seconds: 2
+    coupon-cooldown-seconds: 2
 
 # 仅暴露 health/info，避免泄露内部指标
 management:

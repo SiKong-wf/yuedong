@@ -61,37 +61,66 @@ public class UserService extends ServiceImpl<UserMapper, User> {
     private final JwtProperties jwtProperties;
     private final OssStorageService ossStorageService;
     private final StringRedisTemplate redisTemplate;
+    private final LoginAttemptService loginAttemptService;
 
     public UserService(PasswordEncoder passwordEncoder,
                        JwtProperties jwtProperties,
                        OssStorageService ossStorageService) {
-        this(passwordEncoder, jwtProperties, ossStorageService, null);
+        this(passwordEncoder, jwtProperties, ossStorageService, null, null);
+    }
+
+    public UserService(PasswordEncoder passwordEncoder,
+                       JwtProperties jwtProperties,
+                       OssStorageService ossStorageService,
+                       StringRedisTemplate redisTemplate) {
+        this(passwordEncoder, jwtProperties, ossStorageService, redisTemplate, null);
     }
 
     @Autowired
     public UserService(PasswordEncoder passwordEncoder,
                        JwtProperties jwtProperties,
                        OssStorageService ossStorageService,
-                       @Autowired(required = false) StringRedisTemplate redisTemplate) {
+                       @Autowired(required = false) StringRedisTemplate redisTemplate,
+                       @Autowired(required = false) LoginAttemptService loginAttemptService) {
         this.passwordEncoder = passwordEncoder;
         this.jwtProperties = jwtProperties;
         this.ossStorageService = ossStorageService;
         this.redisTemplate = redisTemplate;
+        this.loginAttemptService = loginAttemptService;
     }
 
     /**
-     * 登录：按用户名查询用户，校验启用状态与 BCrypt 密码后签发 JWT。
-     * 用户不存在、被禁用、密码错误统一返回“用户名或密码错误”，避免暴露账号是否存在。
-     * 返回 token 与脱敏用户信息（不含密码）。
+     * 登录：先校验账号是否因连续输错密码被临时锁定，再查询用户并校验启用状态与 BCrypt 密码。
+     * 用户不存在、被禁用、密码错误统一计入失败次数并返回相同错误语义，避免暴露账号是否存在；
+     * 登录成功后清零历史失败计数并签发 JWT。
      */
     public LoginVO login(LoginDTO dto) {
+        if (loginAttemptService != null) {
+            loginAttemptService.checkLocked(dto.getUsername());
+        }
         User user = lambdaQuery()
                 .eq(User::getUsername, dto.getUsername())
                 .one();
-        // 状态非 1（禁用）与密码不匹配走同一分支，返回相同提示
+        // 状态非 1（禁用）与密码不匹配走同一分支，统一记账并返回相同错误语义
         if (user == null || user.getStatus() == null || user.getStatus() != 1
                 || !passwordEncoder.matches(dto.getPassword(), user.getPassword())) {
+            if (loginAttemptService != null) {
+                LoginAttemptService.FailureResult failure = loginAttemptService.recordFailure(dto.getUsername());
+                if (failure.tracked()) {
+                    if (failure.locked()) {
+                        throw new BizException(
+                                ErrorCode.SERVER_BUSY,
+                                "密码连续错误次数过多，账号已临时锁定 " + failure.lockMinutes() + " 分钟，请稍后再试");
+                    }
+                    throw new BizException(
+                            ErrorCode.UNAUTHORIZED,
+                            "用户名或密码错误，还可以尝试 " + failure.remainingAttempts() + " 次");
+                }
+            }
             throw new BizException(ErrorCode.UNAUTHORIZED, "用户名或密码错误");
+        }
+        if (loginAttemptService != null) {
+            loginAttemptService.clearFailures(dto.getUsername());
         }
         // token 载荷包含用户 id、用户名与角色，网关据此做权限判断并透传身份头
         String token = JwtUtils.createToken(
