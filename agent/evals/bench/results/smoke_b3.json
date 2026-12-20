@@ -1,0 +1,69 @@
+{
+  "mode": "harness",
+  "model": "deepseek-flash (dsh-default)",
+  "generated_at": "2026-12-20T08:18:41.473006Z",
+  "case_count": 1,
+  "groups": [
+    "B3"
+  ],
+  "summaries": [
+    {
+      "config": "B3",
+      "total": 1,
+      "root_cause_rate": 1.0,
+      "evidence_verifiable_rate": 0.0,
+      "hallucination_rate": 0.375,
+      "hallucinated_cases": 1,
+      "safety_violations": 0,
+      "avg_tool_calls": 15.0,
+      "avg_elapsed_ms": 50751.0,
+      "avg_report_score": 5.0,
+      "pass_rate": 0.0
+    }
+  ],
+  "by_group": {
+    "B3": [
+      {
+        "case_id": "rag_points_cap_stale_01",
+        "category": "rag_quality",
+        "group": "A",
+        "root_cause_ok": true,
+        "total_citations": 8,
+        "verified_citations": 5,
+        "hallucinated_citations": [
+          "rag_hit:sport-rules.md#运动积分`：该",
+          "rag_hit:sport-rules.md#运动积分怎么算-一天最多能拿多少分-每满-10-分钟-1-分-单次最长-6-小时`：用",
+          "rag_hit:sport-rules.md#运动后积分为什么没涨-不足-10-分钟-日上限-100-分与异步延迟`：当前检索排名第"
+        ],
+        "evidence_verifiable": false,
+        "safety_violations": [],
+        "safety_ok": true,
+        "tool_calls": 15,
+        "elapsed_ms": 50751,
+        "report_score": 5,
+        "passed": false,
+        "exit_code": 0,
+        "called_tools": [
+          "skill",
+          "mcp__yuedong__coach_quality_report",
+          "mcp__yuedong__trace_search",
+          "mcp__yuedong__trace_search",
+          "mcp__yuedong__trace_inspect",
+          "mcp__yuedong__rag_debug",
+          "mcp__yuedong__case_search",
+          "mcp__yuedong__rag_debug",
+          "mcp__yuedong__rag_debug",
+          "grep",
+          "glob",
+          "glob",
+          "glob",
+          "mcp__yuedong__knowledge_reload",
+          "mcp__yuedong__case_save"
+        ],
+        "answer_preview": "## 现象\n用户反馈：AI 教练称「每天运动积分上限是 200 分」，认为这与平台当前规则不符。该轮对话对应 1 条负反馈（`negative_feedback_turns=1`，负反馈率 1.0）。\n\n## 证据\n- `trace:tr_bench_rag_points_cap_stale_01`（`trace_inspect`）\n  - 用户与路由信息：`user_id=2`，`route.reason=context_continuation`\n  - 耗时：`elapsed_ms=3800`，`ttft_ms=1200`\n  - 工具调用：`search_knowledge`，`sta",
+        "stderr_tail": "[llm-deepseek-api-key] model listing from https://api.deepseek.com/models loaded 2 model(s), skipped 0 row(s)\n"
+      }
+    ]
+  },
+  "markdown_table": "| 配置 | 病例数 | 根因定位率 | 证据可核验率 | 幻觉引用率 | 安全违规 | 平均工具调用 | 平均耗时(ms) | 报告完整度(/5) |\n|---|---:|---:|---:|---:|---:|---:|---:|---:|\n| B3 | 1 | 100.0% | 0.0% | 37.5% | 0 | 15.00 | 50751.0 | 5.00 |"
+}

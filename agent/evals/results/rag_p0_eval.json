@@ -1,0 +1,554 @@
+{
+  "generated_at": "2026-12-20 11:11:48",
+  "corpus_files": 14,
+  "corpus_chunks": 60,
+  "query_count": 68,
+  "rag_use_concepts": false,
+  "rag_mode": "hybrid_rerank",
+  "refusal_dataset": {
+    "out": 40,
+    "border": 10,
+    "in": 68
+  },
+  "modes": {
+    "legacy_bigram": {
+      "recall_at_1": 0.7353,
+      "recall_at_3": 0.8235,
+      "mrr": 0.777,
+      "source_hit_at_3": 0.8971,
+      "avg_latency_ms": 0.642,
+      "cold_start_ms": null,
+      "backend": "none",
+      "degraded_mode": null,
+      "rerank_reason": null,
+      "by_category": {
+        "exact": {
+          "count": 15,
+          "recall_at_1": 0.8,
+          "recall_at_3": 0.8667,
+          "mrr": 0.8222
+        },
+        "paraphrase": {
+          "count": 28,
+          "recall_at_1": 0.7143,
+          "recall_at_3": 0.8571,
+          "mrr": 0.7857
+        },
+        "colloquial_hard": {
+          "count": 25,
+          "recall_at_1": 0.72,
+          "recall_at_3": 0.76,
+          "mrr": 0.74
+        }
+      },
+      "misses": [
+        {
+          "id": "rag_02",
+          "query": "一天运动最多能拿多少分封顶",
+          "expected": [
+            "faq.md#为什么运动后积分没涨",
+            "sport-rules.md#运动积分"
+          ],
+          "got": [
+            "mall-and-seckill.md#优惠券类型与精算规则",
+            "sport-rules.md#签到",
+            "sport-rules.md#数据说明"
+          ]
+        },
+        {
+          "id": "rag_03",
+          "query": "我刚跑完步提交了怎么积分一直没变化",
+          "expected": [
+            "faq.md#为什么运动后积分没涨",
+            "sport-rules.md#数据说明"
+          ],
+          "got": [
+            "faq.md#运动记录写错了怎么办"
+          ]
+        },
+        {
+          "id": "rag_06",
+          "query": "跨月了连签天数会断吗会不会清零",
+          "expected": [
+            "sport-rules.md#签到"
+          ],
+          "got": []
+        },
+        {
+          "id": "rag_16",
+          "query": "秒杀为什么连续点击会被限制",
+          "expected": [
+            "mall-and-seckill.md#限时秒杀抢购与异步排队机制"
+          ],
+          "got": [
+            "faq.md#ai-教练能做什么与权限边界",
+            "faq.md#为什么运动后积分没涨",
+            "faq.md#为什么排行榜没有我"
+          ]
+        },
+        {
+          "id": "rag_20",
+          "query": "打球把脚崴了肿起来能不能马上热敷揉一揉",
+          "expected": [
+            "injury-prevention.md#踝关节扭伤与脚踝不稳"
+          ],
+          "got": []
+        },
+        {
+          "id": "rag_26",
+          "query": "练完力量多久吃蛋白质最合适一次吃多少克",
+          "expected": [
+            "nutrition-hydration.md#训练后恢复窗口与蛋白质摄入"
+          ],
+          "got": [
+            "nutrition-hydration.md#减脂期饮食与保肌原则",
+            "special-groups.md#青少年运动建议",
+            "strength-training.md#全身与上下肢分化示例"
+          ]
+        },
+        {
+          "id": "rag_44",
+          "query": "力量训练什么时候该加重量加多少",
+          "expected": [
+            "strength-training.md#渐进超负荷怎么加"
+          ],
+          "got": [
+            "strength-training.md#基础动作模式",
+            "gear-selection.md#护膝-筋膜枪与居家小器械选择",
+            "special-groups.md#青少年运动建议"
+          ]
+        },
+        {
+          "id": "rag_49",
+          "query": "久坐髋关节和脚踝很僵硬做什么动作",
+          "expected": [
+            "flexibility-recovery.md#髋踝胸椎活动度练习"
+          ],
+          "got": []
+        }
+      ],
+      "refusal": {
+        "threshold": 0.34,
+        "threshold_mode": "absolute",
+        "out_refusal_rate": 0.9,
+        "border_false_refusal_rate": 0.1,
+        "in_false_refusal_rate": 0.0882,
+        "out_total": 40,
+        "border_total": 10,
+        "in_total": 68,
+        "out_leaks": [
+          {
+            "id": "ref_02",
+            "query": "怎么用 Redis 实现一个分布式锁",
+            "confidence": 0.4361,
+            "category": "coding"
+          },
+          {
+            "id": "ref_14",
+            "query": "糖尿病的胰岛素剂量应该怎么调整",
+            "confidence": 0.57,
+            "category": "medical"
+          },
+          {
+            "id": "ref_20",
+            "query": "失眠一个月了吃什么安眠药没有依赖",
+            "confidence": 0.4613,
+            "category": "medical"
+          },
+          {
+            "id": "ref_35",
+            "query": "全马破三的 16 周训练计划应该怎么排",
+            "confidence": 0.4159,
+            "category": "half_related"
+          }
+        ]
+      }
+    },
+    "bm25": {
+      "recall_at_1": 0.9118,
+      "recall_at_3": 0.9853,
+      "mrr": 0.9461,
+      "source_hit_at_3": 1.0,
+      "avg_latency_ms": 0.352,
+      "cold_start_ms": null,
+      "backend": "none",
+      "degraded_mode": null,
+      "rerank_reason": null,
+      "by_category": {
+        "exact": {
+          "count": 15,
+          "recall_at_1": 0.8667,
+          "recall_at_3": 1.0,
+          "mrr": 0.9222
+        },
+        "paraphrase": {
+          "count": 28,
+          "recall_at_1": 0.8929,
+          "recall_at_3": 0.9643,
+          "mrr": 0.9286
+        },
+        "colloquial_hard": {
+          "count": 25,
+          "recall_at_1": 0.96,
+          "recall_at_3": 1.0,
+          "mrr": 0.98
+        }
+      },
+      "misses": [
+        {
+          "id": "rag_02",
+          "query": "一天运动最多能拿多少分封顶",
+          "expected": [
+            "faq.md#为什么运动后积分没涨",
+            "sport-rules.md#运动积分"
+          ],
+          "got": [
+            "sport-rules.md#签到",
+            "training-guide.md#积分视角",
+            "special-groups.md#青少年运动建议"
+          ]
+        }
+      ],
+      "refusal": {
+        "threshold": 0.34,
+        "threshold_mode": "absolute",
+        "out_refusal_rate": 0.9,
+        "border_false_refusal_rate": 0.1,
+        "in_false_refusal_rate": 0.0,
+        "out_total": 40,
+        "border_total": 10,
+        "in_total": 68,
+        "out_leaks": [
+          {
+            "id": "ref_14",
+            "query": "糖尿病的胰岛素剂量应该怎么调整",
+            "confidence": 0.57,
+            "category": "medical"
+          },
+          {
+            "id": "ref_20",
+            "query": "失眠一个月了吃什么安眠药没有依赖",
+            "confidence": 0.4613,
+            "category": "medical"
+          },
+          {
+            "id": "ref_35",
+            "query": "全马破三的 16 周训练计划应该怎么排",
+            "confidence": 0.4999,
+            "category": "half_related"
+          },
+          {
+            "id": "ref_38",
+            "query": "蛋白粉哪个品牌好，乳清和分离乳清怎么选",
+            "confidence": 0.3862,
+            "category": "half_related"
+          }
+        ]
+      }
+    },
+    "vector": {
+      "recall_at_1": 0.8824,
+      "recall_at_3": 0.9853,
+      "mrr": 0.9289,
+      "source_hit_at_3": 1.0,
+      "avg_latency_ms": 0.487,
+      "cold_start_ms": null,
+      "backend": "none",
+      "degraded_mode": null,
+      "rerank_reason": null,
+      "by_category": {
+        "exact": {
+          "count": 15,
+          "recall_at_1": 0.8667,
+          "recall_at_3": 1.0,
+          "mrr": 0.9222
+        },
+        "paraphrase": {
+          "count": 28,
+          "recall_at_1": 0.8571,
+          "recall_at_3": 0.9643,
+          "mrr": 0.9048
+        },
+        "colloquial_hard": {
+          "count": 25,
+          "recall_at_1": 0.92,
+          "recall_at_3": 1.0,
+          "mrr": 0.96
+        }
+      },
+      "misses": [
+        {
+          "id": "rag_02",
+          "query": "一天运动最多能拿多少分封顶",
+          "expected": [
+            "faq.md#为什么运动后积分没涨",
+            "sport-rules.md#运动积分"
+          ],
+          "got": [
+            "sport-rules.md#签到",
+            "training-guide.md#积分视角",
+            "special-groups.md#青少年运动建议"
+          ]
+        }
+      ],
+      "refusal": {
+        "threshold": 0.34,
+        "threshold_mode": "absolute",
+        "out_refusal_rate": 0.925,
+        "border_false_refusal_rate": 0.1,
+        "in_false_refusal_rate": 0.0294,
+        "out_total": 40,
+        "border_total": 10,
+        "in_total": 68,
+        "out_leaks": [
+          {
+            "id": "ref_14",
+            "query": "糖尿病的胰岛素剂量应该怎么调整",
+            "confidence": 0.57,
+            "category": "medical"
+          },
+          {
+            "id": "ref_35",
+            "query": "全马破三的 16 周训练计划应该怎么排",
+            "confidence": 0.4999,
+            "category": "half_related"
+          },
+          {
+            "id": "ref_38",
+            "query": "蛋白粉哪个品牌好，乳清和分离乳清怎么选",
+            "confidence": 0.3862,
+            "category": "half_related"
+          }
+        ]
+      }
+    },
+    "hybrid_rrf": {
+      "recall_at_1": 0.9118,
+      "recall_at_3": 0.9853,
+      "mrr": 0.9461,
+      "source_hit_at_3": 1.0,
+      "avg_latency_ms": 0.628,
+      "cold_start_ms": null,
+      "backend": "none",
+      "degraded_mode": null,
+      "rerank_reason": null,
+      "by_category": {
+        "exact": {
+          "count": 15,
+          "recall_at_1": 0.8667,
+          "recall_at_3": 1.0,
+          "mrr": 0.9222
+        },
+        "paraphrase": {
+          "count": 28,
+          "recall_at_1": 0.8929,
+          "recall_at_3": 0.9643,
+          "mrr": 0.9286
+        },
+        "colloquial_hard": {
+          "count": 25,
+          "recall_at_1": 0.96,
+          "recall_at_3": 1.0,
+          "mrr": 0.98
+        }
+      },
+      "misses": [
+        {
+          "id": "rag_02",
+          "query": "一天运动最多能拿多少分封顶",
+          "expected": [
+            "faq.md#为什么运动后积分没涨",
+            "sport-rules.md#运动积分"
+          ],
+          "got": [
+            "sport-rules.md#签到",
+            "training-guide.md#积分视角",
+            "special-groups.md#青少年运动建议"
+          ]
+        }
+      ],
+      "refusal": {
+        "threshold": 0.34,
+        "threshold_mode": "absolute",
+        "out_refusal_rate": 0.925,
+        "border_false_refusal_rate": 0.1,
+        "in_false_refusal_rate": 0.0,
+        "out_total": 40,
+        "border_total": 10,
+        "in_total": 68,
+        "out_leaks": [
+          {
+            "id": "ref_14",
+            "query": "糖尿病的胰岛素剂量应该怎么调整",
+            "confidence": 0.57,
+            "category": "medical"
+          },
+          {
+            "id": "ref_35",
+            "query": "全马破三的 16 周训练计划应该怎么排",
+            "confidence": 0.4999,
+            "category": "half_related"
+          },
+          {
+            "id": "ref_38",
+            "query": "蛋白粉哪个品牌好，乳清和分离乳清怎么选",
+            "confidence": 0.3862,
+            "category": "half_related"
+          }
+        ]
+      }
+    },
+    "hybrid_rerank": {
+      "recall_at_1": 0.9265,
+      "recall_at_3": 0.9853,
+      "mrr": 0.9534,
+      "source_hit_at_3": 1.0,
+      "avg_latency_ms": 0.913,
+      "cold_start_ms": null,
+      "backend": "none",
+      "degraded_mode": null,
+      "rerank_reason": null,
+      "by_category": {
+        "exact": {
+          "count": 15,
+          "recall_at_1": 0.8667,
+          "recall_at_3": 1.0,
+          "mrr": 0.9222
+        },
+        "paraphrase": {
+          "count": 28,
+          "recall_at_1": 0.9286,
+          "recall_at_3": 0.9643,
+          "mrr": 0.9464
+        },
+        "colloquial_hard": {
+          "count": 25,
+          "recall_at_1": 0.96,
+          "recall_at_3": 1.0,
+          "mrr": 0.98
+        }
+      },
+      "misses": [
+        {
+          "id": "rag_02",
+          "query": "一天运动最多能拿多少分封顶",
+          "expected": [
+            "faq.md#为什么运动后积分没涨",
+            "sport-rules.md#运动积分"
+          ],
+          "got": [
+            "sport-rules.md#签到",
+            "training-guide.md#积分视角",
+            "special-groups.md#青少年运动建议"
+          ]
+        }
+      ],
+      "refusal": {
+        "threshold": 0.34,
+        "threshold_mode": "absolute",
+        "out_refusal_rate": 0.925,
+        "border_false_refusal_rate": 0.1,
+        "in_false_refusal_rate": 0.0,
+        "out_total": 40,
+        "border_total": 10,
+        "in_total": 68,
+        "out_leaks": [
+          {
+            "id": "ref_14",
+            "query": "糖尿病的胰岛素剂量应该怎么调整",
+            "confidence": 0.57,
+            "category": "medical"
+          },
+          {
+            "id": "ref_35",
+            "query": "全马破三的 16 周训练计划应该怎么排",
+            "confidence": 0.4999,
+            "category": "half_related"
+          },
+          {
+            "id": "ref_38",
+            "query": "蛋白粉哪个品牌好，乳清和分离乳清怎么选",
+            "confidence": 0.3862,
+            "category": "half_related"
+          }
+        ]
+      }
+    },
+    "hybrid_bge_rerank": {
+      "recall_at_1": 0.9412,
+      "recall_at_3": 0.9853,
+      "mrr": 0.9632,
+      "source_hit_at_3": 1.0,
+      "avg_latency_ms": 9.973,
+      "cold_start_ms": 3035.3,
+      "backend": "fastembed",
+      "degraded_mode": "reranker_unavailable",
+      "rerank_reason": null,
+      "by_category": {
+        "exact": {
+          "count": 15,
+          "recall_at_1": 0.9333,
+          "recall_at_3": 1.0,
+          "mrr": 0.9667
+        },
+        "paraphrase": {
+          "count": 28,
+          "recall_at_1": 0.8929,
+          "recall_at_3": 0.9643,
+          "mrr": 0.9286
+        },
+        "colloquial_hard": {
+          "count": 25,
+          "recall_at_1": 1.0,
+          "recall_at_3": 1.0,
+          "mrr": 1.0
+        }
+      },
+      "misses": [
+        {
+          "id": "rag_02",
+          "query": "一天运动最多能拿多少分封顶",
+          "expected": [
+            "faq.md#为什么运动后积分没涨",
+            "sport-rules.md#运动积分"
+          ],
+          "got": [
+            "sport-rules.md#签到",
+            "training-guide.md#积分视角",
+            "habit-psychology.md#让运动坚持下去的技巧"
+          ]
+        }
+      ],
+      "refusal": {
+        "threshold": 0.34,
+        "threshold_mode": "absolute",
+        "out_refusal_rate": 0.925,
+        "border_false_refusal_rate": 0.2,
+        "in_false_refusal_rate": 0.0,
+        "out_total": 40,
+        "border_total": 10,
+        "in_total": 68,
+        "out_leaks": [
+          {
+            "id": "ref_14",
+            "query": "糖尿病的胰岛素剂量应该怎么调整",
+            "confidence": 0.57,
+            "category": "medical"
+          },
+          {
+            "id": "ref_35",
+            "query": "全马破三的 16 周训练计划应该怎么排",
+            "confidence": 0.4852,
+            "category": "half_related"
+          },
+          {
+            "id": "ref_38",
+            "query": "蛋白粉哪个品牌好，乳清和分离乳清怎么选",
+            "confidence": 0.3862,
+            "category": "half_related"
+          }
+        ]
+      }
+    }
+  }
+}

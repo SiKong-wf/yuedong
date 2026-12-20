@@ -13,7 +13,7 @@
 
 ## 2. 文件级 Markdown 沙箱工作区（`coach_data/`）
 
-每个用户拥有独立目录 `agent/coach_data/users/{user_id}/`，配合全平台只读静态知识库 `agent/knowledge/`（7 份领域文档 / 28 结构化切片：`faq.md`、`sport-rules.md`、`training-guide.md`、`injury-prevention.md`、`nutrition-hydration.md`、`gear-selection.md`、`mall-and-seckill.md`）：
+每个用户拥有独立目录 `agent/coach_data/users/{user_id}/`，配合全平台只读静态知识库 `agent/knowledge/`（14 份领域文档 / 60 个结构化切片：`faq.md`、`sport-rules.md`、`mall-and-seckill.md`、`training-guide.md`、`running-training.md`、`strength-training.md`、`swim-cycle-rope.md`、`flexibility-recovery.md`、`injury-prevention.md`、`nutrition-hydration.md`、`habit-psychology.md`、`special-groups.md`、`gear-selection.md`、`weather-environment.md`）：
 
 ```text
 agent/coach_data/users/{user_id}/
@@ -79,7 +79,7 @@ agent/coach_data/users/{user_id}/
 - 用户点击确认调 `POST /agent/actions/{ticketId}/confirm` 后，由确定性 Python 代码直接执行（**<150ms，零 LLM 延迟**；异步领券路径轮询结果累计等待可能长于 150ms）。
 
 ### 混合知识检索（Hybrid RAG，[retriever.py](../agent/app/rag/retriever.py)）与自动化评测（[run_eval.py](../agent/evals/run_eval.py)）
-- **五策略可插拔检索管道**：按 Markdown 标题结构化分块（28 切片），默认运行 `hybrid_rerank`——并行执行 **字段加权 Okapi BM25** 与 **领域语义向量检索**，通过 **RRF（k=60）** 融合后再做交叉特征精排，并附带结构化引用 `[文件名 § 小节]`。
+- **五策略可插拔检索管道**：按 Markdown 二级标题结构化分块（14 份文档 / 60 切片，小节标题统一为“用户问句 + 检索关键词”），默认运行 `hybrid_rerank`——并行执行 **字段加权 Okapi BM25** 与 **语义向量检索**，通过 **RRF（k=60）** 融合后再做交叉特征精排，并附带结构化引用 `[文件名 § 小节]`。
 - **可复现评测基线**：[eval-report.md](eval-report.md) 记录了多轮工具路由（`full / keyword / context`）、5 策略 RAG 消融与真实 DeepSeek 端到端评测（任务完成率、工具选对率、参数正确率、TTFT、Token 消耗）的实测对照结果。
 
 ---

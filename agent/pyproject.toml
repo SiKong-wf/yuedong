@@ -12,7 +12,12 @@ dependencies = [
     "pydantic-settings>=2.4.0",
     "python-dotenv>=1.0.0",
     "pyyaml>=6.0.0",
+    "jieba>=0.42",
 ]
+
+[project.optional-dependencies]
+rag-dense = ["fastembed>=0.4"]
+ops = ["mcp>=1.0", "pymysql>=1.1"]
 
 [tool.uv]
 package = false
