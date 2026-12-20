@@ -27,7 +27,7 @@
 | `season_calendar` | 赛季懒创建串行锁哨兵表（单行 `id=1`），避免并发跨月重复创建赛季 | PK `(id)` |
 | `board_refresh` | 榜单异步刷新补偿队列：`season_id`, `user_id`, `version`, `updated_at`（记录写库成功但更新 ZSet 失败的用户） | PK `(season_id, user_id)` · IDX `idx_refresh(updated_at)` |
 | `sport_season` | 赛季定义：`name`, `begin_date`, `end_date`, `status`(`0未开始/1进行中/2已结束`)；缺省按自然月懒创建 | PK `(id)` · UK `uk_name` · IDX `idx_date` |
-| `sport_points_record` | **不可变积分唯一账本**：`biz_key`(`sport:{id}/sign:{date}/adjust:{id}`), `points_type`(`1运动/2签到/4冲正或0分墓碑`), `points`, `season_id`, `biz_date` | PK `(id)` · UK `uk_user_biz` · **覆盖索引** `idx_user_date_type_points` & `idx_season_user_points` · IDX `idx_sport_record` |
+| `sport_points_record` | **不可变积分唯一账本**：`biz_key`(`sport:{id}/sign:{date}/adjust:{id}`), `points_type`(`1运动/2签到/4冲正或0分墓碑`), `points`, `season_id`, `biz_date` | PK `(id)` · UK `uk_user_biz` · **覆盖索引** `idx_user_date_type_points` · IDX `idx_sport_record` |
 | `sport_sign_record` | 每日签到持久化审计表（BitMap 回填与对账源，仅留当月） | PK `(id)` · UK `uk_user_date(user_id, sign_date)` · IDX `idx_sign_date` |
 | `sport_board` | 历史赛季 Top 100 归档快照（同分按 `user_id ASC` 决胜） | PK `(id)` · UK `uk_season_user` · IDX `idx_season_rank` |
 

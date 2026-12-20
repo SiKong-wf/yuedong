@@ -41,14 +41,13 @@ public interface PointsRecordMapper extends BaseMapper<PointsRecord> {
 
 
     /**
-     * 按用户聚合某赛季的净积分，供榜单重建使用。
+     * 按用户聚合某赛季的净积分。榜单重建/降级已改读 user_season_points，此查询仅供升级回填与人工对账。
      *
      * <p>聚合放在数据库侧完成：只返回「每人一行」的汇总结果，避免把赛季全部流水明细读进 JVM。
      * {@code HAVING SUM(points) <> 0} 直接过滤掉正负相抵为 0 的用户，减少无意义的 ZSet 成员。
      *
-     * <p>依赖覆盖索引 {@code idx_season_user_points(season_id, user_id, points)}：
-     * 分组列与聚合列都在索引内，可以走覆盖扫描（实测 90 万行从 4.5s 降到 0.5s）；
-     * 只建 {@code (season_id, user_id)} 时每条索引项都要回表取 points，反而更慢。
+     * <p>原覆盖索引 {@code idx_season_user_points} 已移除（写路径已改为同事务维护 {@code user_season_points}），
+     * 执行此对账查询时可能走 {@code idx_season_type} 或全表扫描，建议仅在低峰期人工执行。
      *
      * @param seasonId 赛季 id
      * @return 每位用户的净积分，净积分为 0 的用户不出现在结果中
@@ -77,37 +76,4 @@ public interface PointsRecordMapper extends BaseMapper<PointsRecord> {
             + "GROUP BY points_type")
     List<PointsTypeSumVO> sumPointsByType(@Param("userId") Long userId,
                                           @Param("bizDate") LocalDate bizDate);
-
-    /**
-     * 取某赛季净积分最高的前 N 名，供赛季结束归档使用。
-     *
-     * <p>排序规则固定为「积分倒序、同分按 userId 升序」，保证同一赛季多次执行结果可复现——
-     * 不能用 Redis 的 ZSet 顺序代替（同分时 ZSet 按 member 字典序，"100" 会排在 "99" 前）。
-     *
-     * @param seasonId 赛季 id
-     * @param limit    取前多少名
-     * @return 按名次排好的用户与积分
-     */
-    @Select("SELECT user_id AS userId, SUM(points) AS total "
-            + "FROM sport_points_record "
-            + "WHERE season_id = #{seasonId} "
-            + "GROUP BY user_id "
-            + "HAVING SUM(points) <> 0 "
-            + "ORDER BY SUM(points) DESC, user_id ASC "
-            + "LIMIT #{limit}")
-    List<UserPointsSumVO> topUsersBySeason(@Param("seasonId") Integer seasonId,
-                                           @Param("limit") int limit);
-
-    /**
-     * 查询单个用户在指定赛季的净积分，用于已归档赛季百名外用户补齐个人积分。
-     *
-     * @param seasonId 赛季 id
-     * @param userId   用户 id
-     * @return 用户本赛季净积分，无流水时返回 0
-     */
-    @Select("SELECT COALESCE(SUM(points), 0) "
-            + "FROM sport_points_record "
-            + "WHERE season_id = #{seasonId} AND user_id = #{userId}")
-    Integer sumUserPointsBySeason(@Param("seasonId") Integer seasonId,
-                                  @Param("userId") Long userId);
 }

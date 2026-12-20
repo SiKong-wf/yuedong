@@ -15,6 +15,7 @@ import com.yuedong.points.constants.RedisKeys;
 import com.yuedong.points.domain.entity.PointsRecord;
 import com.yuedong.points.domain.entity.Season;
 import com.yuedong.points.mapper.PointsRecordMapper;
+import com.yuedong.points.mapper.UserSeasonPointsMapper;
 import org.apache.ibatis.builder.MapperBuilderAssistant;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
@@ -23,6 +24,7 @@ import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.dao.DuplicateKeyException;
 import org.springframework.data.redis.core.HashOperations;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.script.RedisScript;
@@ -61,6 +63,9 @@ class PointsServiceDailyCapTest {
     @Mock
     private PointsRecordMapper pointsRecordMapper;
 
+    @Mock
+    private UserSeasonPointsMapper userSeasonPointsMapper;
+
     private PointsService pointsService;
 
     @BeforeAll
@@ -73,7 +78,7 @@ class PointsServiceDailyCapTest {
 
     @BeforeEach
     void setUp() {
-        pointsService = new PointsService(redisTemplate, seasonService, boardService);
+        pointsService = new PointsService(redisTemplate, seasonService, boardService, userSeasonPointsMapper);
         ReflectionTestUtils.setField(pointsService, "baseMapper", pointsRecordMapper);
         ReflectionTestUtils.setField(pointsService, "pointsPer10Min", 1);
         ReflectionTestUtils.setField(pointsService, "sportDailyCap", 100);
@@ -86,7 +91,6 @@ class PointsServiceDailyCapTest {
         String key = RedisKeys.DAILY_TOTAL + bizDate + ":101";
         Season season = season(7);
         when(seasonService.forDate(any())).thenReturn(season);
-        when(pointsRecordMapper.selectOne(any())).thenReturn(null);
         when(redisTemplate.execute(any(RedisScript.class), eq(List.of(key)),
                 eq("3"), eq("100"), eq("5001"))).thenReturn(3L);
 
@@ -96,7 +100,10 @@ class PointsServiceDailyCapTest {
         verify(pointsRecordMapper).insert(recordCaptor.capture());
         assertEquals(5001L, recordCaptor.getValue().getSportRecordId());
         assertEquals(3, recordCaptor.getValue().getPoints());
+        verify(userSeasonPointsMapper).addPoints(7, 101L, 3);
         verify(boardService).increment(101L, 3, 7);
+        // 常规路径不再前置 SELECT 幂等预检
+        verify(pointsRecordMapper, org.mockito.Mockito.never()).selectOne(any());
     }
 
     @Test
@@ -106,7 +113,6 @@ class PointsServiceDailyCapTest {
         String key = RedisKeys.DAILY_TOTAL + bizDate + ":102";
         Season season = season(7);
         when(seasonService.forDate(any())).thenReturn(season);
-        when(pointsRecordMapper.selectOne(any())).thenReturn(null);
 
         PointsRecord oldRecord = new PointsRecord();
         oldRecord.setId(1L);
@@ -135,7 +141,6 @@ class PointsServiceDailyCapTest {
         String key = RedisKeys.DAILY_TOTAL + bizDate + ":103";
         Season season = season(7);
         when(seasonService.forDate(any())).thenReturn(season);
-        when(pointsRecordMapper.selectOne(any())).thenReturn(null);
         when(pointsRecordMapper.selectList(any())).thenReturn(List.of());
         when(redisTemplate.opsForHash()).thenReturn(hashOperations);
         when(redisTemplate.execute(any(RedisScript.class), eq(List.of(key)),
@@ -181,6 +186,7 @@ class PointsServiceDailyCapTest {
                 .build());
 
         verify(boardService).increment(105L, -50, 7);
+        verify(userSeasonPointsMapper).addPoints(7, 105L, -50);
         verify(hashOperations).putIfAbsent(key, "_init", "0");
         verify(hashOperations).delete(key, "6001");
 
@@ -203,9 +209,48 @@ class PointsServiceDailyCapTest {
         assertEquals(0, tombstone.getPoints());
 
         when(pointsRecordMapper.selectOne(any())).thenReturn(tombstone);
+        when(pointsRecordMapper.insert(any(PointsRecord.class))).thenThrow(new DuplicateKeyException("dup"));
+        when(redisTemplate.execute(any(RedisScript.class), eq(List.of(key)),
+                eq("6"), eq("100"), eq("6002"))).thenReturn(6L);
         pointsService.handleCreated(event(105L, 6002L, 3600, bizDate));
-        // 迟到的创建事件不应增加榜单分值
+        // 迟到的创建事件不应增加榜单分值，且要归还 Lua 刚占用的额度
         verify(boardService, org.mockito.Mockito.never()).increment(eq(105L), eq(6), any());
+        verify(userSeasonPointsMapper, org.mockito.Mockito.never()).addPoints(any(), eq(105L), eq(6));
+        verify(hashOperations).delete(key, "6002");
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void redeliveryAfterInvalidationShouldReleaseReallocatedDailyCap() {
+        LocalDate bizDate = LocalDate.of(2026, 12, 2);
+        String key = RedisKeys.DAILY_TOTAL + bizDate + ":106";
+        when(seasonService.forDate(any())).thenReturn(season(7));
+        when(redisTemplate.execute(any(RedisScript.class), eq(List.of(key)),
+                eq("3"), eq("100"), eq("7001"))).thenReturn(3L);
+        when(pointsRecordMapper.insert(any(PointsRecord.class))).thenThrow(new DuplicateKeyException("dup"));
+        PointsRecord original = new PointsRecord();
+        original.setPointsType(1);
+        original.setPoints(3);
+        when(pointsRecordMapper.selectOne(any())).thenReturn(original);
+        when(pointsRecordMapper.selectCount(any())).thenReturn(1L);
+        when(redisTemplate.hasKey(key)).thenReturn(true);
+        when(redisTemplate.opsForHash()).thenReturn(hashOperations);
+
+        pointsService.handleCreated(event(106L, 7001L, 1800, bizDate));
+
+        verify(hashOperations).delete(key, "7001");
+        verify(boardService, org.mockito.Mockito.never()).increment(any(), org.mockito.ArgumentMatchers.anyInt(), any());
+    }
+
+    @Test
+    void duplicateSignShouldReturnZeroWithoutPreCheck() {
+        when(seasonService.forDate(any())).thenReturn(season(7));
+        when(pointsRecordMapper.insert(any(PointsRecord.class))).thenThrow(new DuplicateKeyException("dup"));
+
+        int added = pointsService.addSignPoints(107L, 2, "sign:2026-12-02", LocalDate.of(2026, 12, 2));
+
+        assertEquals(0, added);
+        org.mockito.Mockito.verifyNoInteractions(userSeasonPointsMapper, boardService);
     }
 
     private Season season(int id) {

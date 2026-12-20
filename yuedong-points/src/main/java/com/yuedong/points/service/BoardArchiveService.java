@@ -14,9 +14,9 @@ import com.yuedong.points.constants.RedisKeys;
 import com.yuedong.points.domain.entity.Season;
 import com.yuedong.points.domain.entity.SportBoard;
 import com.yuedong.points.domain.vo.UserPointsSumVO;
-import com.yuedong.points.mapper.PointsRecordMapper;
 import com.yuedong.points.mapper.SeasonMapper;
 import com.yuedong.points.mapper.SportBoardMapper;
+import com.yuedong.points.mapper.UserSeasonPointsMapper;
 import com.yuedong.points.support.RedisLock;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -56,7 +56,7 @@ public class BoardArchiveService extends ServiceImpl<SportBoardMapper, SportBoar
     private static final String ARCHIVE_LOCK_KEY = RedisKeys.PREFIX + "lock:board:archive";
     private static final Duration ARCHIVE_LOCK_TTL = Duration.ofMinutes(10);
 
-    private final PointsRecordMapper pointsRecordMapper;
+    private final UserSeasonPointsMapper userSeasonPointsMapper;
     private final SeasonMapper seasonMapper;
     private final RedisLock redisLock;
     private final TransactionTemplate transactionTemplate;
@@ -154,7 +154,7 @@ public class BoardArchiveService extends ServiceImpl<SportBoardMapper, SportBoar
      */
     private int archiveRows(Season season) {
         remove(new LambdaQueryWrapper<SportBoard>().eq(SportBoard::getSeasonId, season.getId()));
-        List<UserPointsSumVO> top = pointsRecordMapper.topUsersBySeason(season.getId(), ARCHIVE_TOP_N);
+        List<UserPointsSumVO> top = userSeasonPointsMapper.topUsersBySeason(season.getId(), ARCHIVE_TOP_N);
         if (top.isEmpty()) {
             return 0;
         }

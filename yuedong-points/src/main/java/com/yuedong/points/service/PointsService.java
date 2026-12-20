@@ -22,6 +22,7 @@ import com.yuedong.points.domain.vo.PointsTypeStatVO;
 import com.yuedong.points.domain.vo.PointsTypeSumVO;
 import com.yuedong.points.domain.vo.SportRecordPointsVO;
 import com.yuedong.points.mapper.PointsRecordMapper;
+import com.yuedong.points.mapper.UserSeasonPointsMapper;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
@@ -73,6 +74,7 @@ public class PointsService extends ServiceImpl<PointsRecordMapper, PointsRecord>
     private final StringRedisTemplate redisTemplate;
     private final SeasonService seasonService;
     private final BoardService boardService;
+    private final UserSeasonPointsMapper userSeasonPointsMapper;
 
     // 每满 10 分钟获得的运动积分，来自 yuedong.points.sport.points-per-10min，默认 1。
     @Value("${yuedong.points.sport.points-per-10min:1}")
@@ -83,9 +85,10 @@ public class PointsService extends ServiceImpl<PointsRecordMapper, PointsRecord>
     private int sportDailyCap;
 
     /**
-     * 处理运动记录创建事件：按时长计算积分，按日上限裁剪后写流水并累加赛季榜。
+     * 处理运动记录创建事件：按时长计算积分，按日上限裁剪后写流水、更新赛季汇总表并增量刷新榜单。
      *
-     * <p>流程：幂等预检 -> 计算积分 -> 初始化当日计数 -> Lua 原子扣减额度 -> 落库 -> 更新榜单。
+     * <p>流程：计算积分 -> Lua 原子扣减日上限 -> 直接 INSERT 流水（由唯一索引 {@code uk_user_biz} 兜底幂等，
+     * 省去常规路径的前置 SELECT） -> 同事务增量维护 {@code user_season_points} -> 提交后增量刷榜。
      * 时长不足 10 分钟时积分为 0，直接忽略。
      */
     @Transactional
@@ -93,36 +96,13 @@ public class PointsService extends ServiceImpl<PointsRecordMapper, PointsRecord>
         if (event.getUserId() == null || event.getRecordId() == null) {
             return;
         }
-        String bizKey = "sport:" + event.getRecordId();
         int duration = event.getDurationSec() == null ? 0 : event.getDurationSec();
         // 每满 10 分钟计 1 次，不足部分舍去
         int rawPoints = (duration / SECONDS_PER_UNIT) * pointsPer10Min;
-
-        // 幂等预检：消息可能重复投递，已存在同一业务键的流水则直接忽略。
-        // 这里查整行而不是 count：重复投递时顺便比对分数，发现「当初入账」与「按当前规则算出」不一致就留痕。
-        // 只告警不修正——流水不可改写，需要补偿时应另发一条调整流水（biz_key 用 adjust: 前缀）。
-        PointsRecord existing = lambdaQuery()
-                .eq(PointsRecord::getUserId, event.getUserId())
-                .eq(PointsRecord::getBizKey, bizKey)
-                .one();
-        if (existing != null) {
-            if (Integer.valueOf(4).equals(existing.getPointsType())) {
-                log.info("运动记录已先行失效，忽略迟到的计分事件：userId={}, recordId={}",
-                        event.getUserId(), event.getRecordId());
-                return;
-            }
-            if (!Integer.valueOf(rawPoints).equals(existing.getPoints())) {
-                // 注意误报来源：当初若被日上限裁剪，入账分 < 本次算出分，属正常情况。
-                // 反之（入账分 > 本次算出分）只能是规则下调或参数变更，值得人工看一眼。
-                log.warn("幂等命中但分数不一致：userId={}, bizKey={}, 已入账={} 分, 当前规则算出={} 分"
-                                + "（前者小于后者可能是当初被日上限裁剪，属正常）",
-                        event.getUserId(), bizKey, existing.getPoints(), rawPoints);
-            }
-            return;
-        }
         if (rawPoints <= 0) {
             return;
         }
+        String bizKey = "sport:" + event.getRecordId();
         // bizDate 取提交日而非消费日，保证补投/延迟消息仍计入正确日期。
         LocalDate bizDate = event.getBizDate() == null ? LocalDate.now() : event.getBizDate();
         Season season = seasonService.forDate(bizDate);
@@ -146,17 +126,29 @@ public class PointsService extends ServiceImpl<PointsRecordMapper, PointsRecord>
         try {
             save(record);
         } catch (DuplicateKeyException e) {
-            // 并发撞上唯一索引：若赢得插入的是先行失效墓碑（pointsType=4），主动退还刚占用的 Redis 当日额度
+            // 仅在重复投递或先行失效墓碑撞上 uk_user_biz 时才回查：常规路径零前置 SELECT。
             PointsRecord winner = lambdaQuery()
                     .eq(PointsRecord::getUserId, event.getUserId())
                     .eq(PointsRecord::getBizKey, bizKey)
                     .one();
             if (winner != null && Integer.valueOf(4).equals(winner.getPointsType())) {
                 releaseDailyCapQuietly(event.getUserId(), event.getRecordId(), bizDate);
+                log.info("运动记录已先行失效，忽略迟到的计分事件：userId={}, recordId={}",
+                        event.getUserId(), event.getRecordId());
+            } else if (lambdaQuery().eq(PointsRecord::getUserId, event.getUserId())
+                    .eq(PointsRecord::getBizKey, "adjust:" + event.getRecordId()).count() > 0) {
+                // 已入账且已冲正：冲正时额度占位已释放，本次重投在 Lua 中重新占用了额度，需归还
+                releaseDailyCapQuietly(event.getUserId(), event.getRecordId(), bizDate);
+            } else if (winner != null && !Integer.valueOf(rawPoints).equals(winner.getPoints())) {
+                log.warn("幂等命中但分数不一致：userId={}, bizKey={}, 已入账={} 分, 当前规则算出={} 分"
+                                + "（前者小于后者可能是当初被日上限裁剪，属正常）",
+                        event.getUserId(), bizKey, winner.getPoints(), rawPoints);
             }
             return;
         }
-        // 同事务记录榜单刷新任务，Redis 仅在提交后更新。
+        // 同事务增量维护赛季积分汇总表，保证汇总表与账本强一致。
+        userSeasonPointsMapper.addPoints(season.getId(), event.getUserId(), realPoints);
+        // 事务提交后无锁 ZINCRBY 增量更新实时榜单，失败时自动落 board_refresh 兜底。
         boardService.increment(event.getUserId(), realPoints, season.getId());
     }
 
@@ -220,6 +212,9 @@ public class PointsService extends ServiceImpl<PointsRecordMapper, PointsRecord>
         } catch (DuplicateKeyException e) {
             return;
         }
+        if (original.getSeasonId() != null) {
+            userSeasonPointsMapper.addPoints(original.getSeasonId(), original.getUserId(), -original.getPoints());
+        }
         boardService.increment(original.getUserId(), -original.getPoints(), original.getSeasonId());
         releaseDailyCapAfterCommit(original.getUserId(), original.getSportRecordId(), original.getBizDate());
     }
@@ -232,10 +227,6 @@ public class PointsService extends ServiceImpl<PointsRecordMapper, PointsRecord>
      */
     @Transactional
     public int addSignPoints(Long userId, int points, String bizKey, LocalDate bizDate) {
-        if (lambdaQuery().eq(PointsRecord::getUserId, userId)
-                .eq(PointsRecord::getBizKey, bizKey).count() > 0) {
-            return 0;
-        }
         Season season = seasonService.forDate(bizDate);
         PointsRecord record = new PointsRecord();
         record.setUserId(userId);
@@ -244,7 +235,12 @@ public class PointsService extends ServiceImpl<PointsRecordMapper, PointsRecord>
         record.setPoints(points);
         record.setSeasonId(season.getId());
         record.setBizDate(bizDate);
-        save(record);
+        try {
+            save(record);
+        } catch (DuplicateKeyException e) {
+            return 0;
+        }
+        userSeasonPointsMapper.addPoints(season.getId(), userId, points);
         boardService.increment(userId, points, season.getId());
         return points;
     }

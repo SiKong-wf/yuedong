@@ -133,6 +133,8 @@ class PointsConcurrencyTest {
     void cleanTestData() {
         jdbcTemplate.update("DELETE FROM board_refresh WHERE user_id IN (?, ?, ?, ?)",
                 CAP_USER, DUP_USER, SIGN_USER, CRASH_USER);
+        jdbcTemplate.update("DELETE FROM user_season_points WHERE user_id IN (?, ?, ?, ?)",
+                CAP_USER, DUP_USER, SIGN_USER, CRASH_USER);
         jdbcTemplate.update("DELETE FROM sport_points_record WHERE user_id IN (?, ?, ?, ?)",
                 CAP_USER, DUP_USER, SIGN_USER, CRASH_USER);
         jdbcTemplate.update("DELETE FROM sport_sign_record WHERE user_id = ?", SIGN_USER);

@@ -1,14 +1,13 @@
 /*
  * 赛季积分榜单服务。
- * 职责：读写 Redis ZSet 赛季总榜（分页、我的排名）、已归档赛季读库、Redis 异常降级与恢复重建、赛季列表与每日定时重建。
+ * 职责：读写 Redis ZSet 赛季总榜（分页、我的排名）、已归档赛季读库、Redis 异常降级与恢复重建、待刷新项批量补偿与每日定时重建。
  * 所属层：service（含定时任务）。
- * 被谁调用：BoardController（榜单与赛季接口）、PointsService（每笔积分变动后累加）、Spring 调度器（重建任务）。
- * 依赖：Redis ZSet、SeasonService、PointsRecordMapper、SportBoardMapper、UserClient、RedisLock。
+ * 被谁调用：BoardController（榜单与赛季接口）、PointsService（每笔积分变动提交后增量刷新）、Spring 调度器（补偿与重建任务）。
+ * 依赖：Redis ZSet、SeasonService、UserSeasonPointsMapper（赛季汇总表）、PointsRecordMapper（board_refresh 补偿队列）、
+ *       SportBoardMapper、UserClient、RedisLock。
  */
 package com.yuedong.points.service;
 
-import org.springframework.transaction.support.TransactionSynchronization;
-import org.springframework.transaction.support.TransactionSynchronizationManager;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.github.benmanes.caffeine.cache.Cache;
@@ -26,36 +25,48 @@ import com.yuedong.points.domain.vo.SeasonVO;
 import com.yuedong.points.domain.vo.UserPointsSumVO;
 import com.yuedong.points.mapper.PointsRecordMapper;
 import com.yuedong.points.mapper.SportBoardMapper;
+import com.yuedong.points.mapper.UserSeasonPointsMapper;
 import com.yuedong.points.support.RedisLock;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.core.io.ClassPathResource;
 import org.springframework.dao.DataAccessException;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.ZSetOperations;
+import org.springframework.data.redis.core.script.RedisScript;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 import java.time.Duration;
 import java.util.ArrayList;
-import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.stream.Collectors;
+import java.util.concurrent.Semaphore;
 
 /**
  * 赛季总榜服务。
  *
+ * <p>数据分层：{@code sport_points_record}（不可变账本）→ {@code user_season_points}（同事务维护的每人每赛季汇总）
+ * → Redis ZSet（实时排序）。
+ *
  * <p>核心策略：
  * <ul>
- *   <li>进行中赛季实时榜单存放在 Redis ZSet（member=userId，score=赛季累计净积分）；</li>
- *   <li>已结束赛季（status=2）直接查询 {@code sport_board} 归档快照（百名外补查个人流水净积分），不依赖 Redis；</li>
- *   <li>进行中赛季若遇 ZSet 缺失（重启丢失）则加分布式锁按需重建（带 30 秒空榜防穿透冷却）；</li>
- *   <li>若遇 Redis 宕机抛异常，读路径自动降级查 MySQL 聚合返回并标记 {@link #dirtySeasons}，
- *       写路径 {@link #increment} 捕获异常标记待重建而不回滚发积分主事务；Redis 恢复后查询路径会优先触发全量重建。</li>
+ *   <li>写路径：积分事务提交后用 {@code incr_board.lua} 无锁 {@code ZINCRBY}，不查 MySQL、不抢全局锁；
+ *       榜单 key 不存在 / 正在重建 / Redis 异常时才写 {@code board_refresh} 补偿队列；</li>
+ *   <li>补偿：{@link #flushBoardChanges()} 每秒按赛季批量 {@code IN} 查汇总表 + 一次 ZADD 写回绝对值；</li>
+ *   <li>重建：从汇总表按 userId 游标分批读取（无 GROUP BY），写入临时 key 后 RENAME 原子切换；
+ *       重建期间设置 rebuilding 标记，使并发增量转入补偿队列，避免被旧快照覆盖；</li>
+ *   <li>降级：Redis 异常时分页读汇总表索引 {@code idx_season_rank}，并用 10 秒本地缓存合并同页请求、
+ *       信号量限制个人排名 COUNT 并发，避免故障期间压垮数据库；</li>
+ *   <li>已结束赛季（status=2）直接查询 {@code sport_board} 归档快照，不依赖 Redis。</li>
  * </ul>
  */
 @Slf4j
@@ -64,17 +75,24 @@ import java.util.stream.Collectors;
 public class BoardService {
 
     private static final String REBUILD_LOCK_KEY = RedisKeys.PREFIX + "lock:board:rebuild";
+    private static final String FLUSH_LOCK_KEY = RedisKeys.PREFIX + "lock:board:flush";
+    private static final String REBUILDING_FLAG = RedisKeys.PREFIX + "board:rebuilding:";
     private static final Duration REBUILD_LOCK_TTL = Duration.ofMinutes(5);
+    private static final Duration FLUSH_LOCK_TTL = Duration.ofSeconds(30);
     private static final long EMPTY_COOLDOWN_MILLIS = 30_000L;
+    /** 重建时单批从汇总表读取的行数。 */
+    private static final int REBUILD_BATCH = 2_000;
+    /** 降级时允许同时执行个人排名 COUNT 的最大并发数。 */
+    private static final int FALLBACK_RANK_PERMITS = 8;
 
-    private static final Comparator<UserPointsSumVO> RANK_COMPARATOR = Comparator
-            .comparing(UserPointsSumVO::getTotal, Comparator.reverseOrder())
-            .thenComparing(UserPointsSumVO::getUserId);
+    private static final RedisScript<Long> INCR_BOARD_SCRIPT =
+            RedisScript.of(new ClassPathResource("lua/incr_board.lua"), Long.class);
 
     private final StringRedisTemplate redisTemplate;
     private final SeasonService seasonService;
     private final UserClient userClient;
     private final PointsRecordMapper pointsRecordMapper;
+    private final UserSeasonPointsMapper userSeasonPointsMapper;
     private final SportBoardMapper sportBoardMapper;
     private final RedisLock redisLock;
 
@@ -87,10 +105,25 @@ public class BoardService {
             .maximumSize(5_000)
             .expireAfterWrite(Duration.ofMinutes(2))
             .build();
+    /** 降级分页结果短时缓存：同一页的并发请求只回源一次（Caffeine get 对同 key 加载天然合并）。 */
+    private final Cache<String, FallbackPage> fallbackPageCache = Caffeine.newBuilder()
+            .maximumSize(1_000)
+            .expireAfterWrite(Duration.ofSeconds(10))
+            .build();
+    /** 降级个人排名短时缓存。 */
+    private final Cache<String, int[]> fallbackRankCache = Caffeine.newBuilder()
+            .maximumSize(20_000)
+            .expireAfterWrite(Duration.ofSeconds(10))
+            .build();
+    /** 降级时个人排名 COUNT 的并发闸门，拿不到许可只返回积分不返回名次。 */
+    private final Semaphore fallbackRankPermits = new Semaphore(FALLBACK_RANK_PERMITS);
 
     // 调用用户服务内部接口所需的共享 token，由 yuedong.internal.token 注入，与 user 服务校验值一致。
     @Value("${yuedong.internal.token:}")
     private String internalToken;
+
+    private record FallbackPage(long total, List<UserPointsSumVO> rows) {
+    }
 
     /**
      * 分页查询赛季总榜，并附带当前登录用户的排名与积分。
@@ -118,7 +151,7 @@ public class BoardService {
             return readRedisBoardPage(season, key, total == null ? 0L : total, query);
         } catch (DataAccessException e) {
             dirtySeasons.add(season.getId());
-            log.warn("读取 Redis 赛季榜单失败，降级查询 MySQL，seasonId={}", season.getId(), e);
+            log.warn("读取 Redis 赛季榜单失败，降级查询 MySQL 汇总表，seasonId={}", season.getId(), e);
             return queryFromDatabase(season, query);
         }
     }
@@ -158,7 +191,7 @@ public class BoardService {
                     score == null ? 0 : score.intValue());
         } catch (DataAccessException e) {
             dirtySeasons.add(season.getId());
-            log.warn("查询 Redis 我的排名失败，降级查询 MySQL，seasonId={}, userId={}",
+            log.warn("查询 Redis 我的排名失败，降级查询 MySQL 汇总表，seasonId={}, userId={}",
                     season.getId(), userId, e);
             return myRankFromDatabase(season, userId);
         }
@@ -188,67 +221,141 @@ public class BoardService {
         return Long.MAX_VALUE - Long.parseLong(member);
     }
 
-    /** 与账本一起写入待刷新项。提交后的即时刷新失败也可从数据库恢复。 */
+    /**
+     * 积分变动后增量刷新榜单：事务提交后执行，无锁、不查 MySQL。
+     *
+     * <p>仅当榜单 key 不存在、正在重建、赛季已归档或 Redis 异常时，才写入 {@code board_refresh} 由后台补偿；
+     * 补偿写入失败时依赖每日 03:00 全量重建兜底。
+     */
     public void increment(Long userId, int points, Integer seasonId) {
-        if (seasonId == null || points == 0) return;
-        pointsRecordMapper.queueRefresh(seasonId, userId);
+        if (userId == null || seasonId == null || points == 0) return;
+        Runnable action = () -> applyIncrement(userId, points, seasonId);
         if (TransactionSynchronizationManager.isSynchronizationActive()) {
             TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
-                @Override public void afterCommit() {
-                    refreshUser(seasonId, userId, false);
+                @Override
+                public void afterCommit() {
+                    action.run();
                 }
             });
         } else {
-            refreshUser(seasonId, userId, false);
+            action.run();
         }
     }
 
-    @Scheduled(fixedDelay = 1000)
-    public void flushBoardChanges() {
-        for (var change : pointsRecordMapper.pendingRefreshes()) {
-            if (refreshUser(change.seasonId(), change.userId(), true)) {
-                // 同一用户可能已有更新的流水，旧任务不能删除新版本。
-                pointsRecordMapper.acknowledge(change);
-            }
-        }
-    }
-
-    private boolean refreshUser(Integer sid, Long uid, boolean background) {
+    private void applyIncrement(Long userId, int points, Integer seasonId) {
         try {
-            Season season = seasonService.getById(sid);
+            Season season = seasonService.getByIdCached(seasonId);
+            if (season == null) {
+                return;
+            }
             if (isArchivedSeason(season)) {
-                if (!background) return false;
-                seasonService.refreshArchive(season);
-                return true;
+                // 已归档赛季不能复活 Redis key，交给后台补偿重新归档
+                queueRefreshQuietly(seasonId, userId);
+                return;
             }
-            String token = redisLock.tryLock(REBUILD_LOCK_KEY, REBUILD_LOCK_TTL);
-            if (token == null) return false;
-            try {
-                String key = RedisKeys.BOARD_TOTAL + sid;
-                if (!Boolean.TRUE.equals(redisTemplate.hasKey(key))) {
-                    doRebuildSeason(sid);
-                } else {
-                    Integer score = pointsRecordMapper.sumUserPointsBySeason(sid, uid);
-                    if (score == null || score == 0) {
-                        redisTemplate.opsForZSet().remove(key, member(uid));
-                    } else {
-                        redisTemplate.opsForZSet().add(key, member(uid), score);
-                    }
-                    emptyCooldown.remove(sid);
-                }
-                return true;
-            } finally {
-                redisLock.unlock(REBUILD_LOCK_KEY, token);
+            Long applied = redisTemplate.execute(INCR_BOARD_SCRIPT,
+                    List.of(RedisKeys.BOARD_TOTAL + seasonId, REBUILDING_FLAG + seasonId),
+                    member(userId), String.valueOf(points));
+            if (applied != null && applied == 1L) {
+                emptyCooldown.remove(seasonId);
+                return;
             }
+            queueRefreshQuietly(seasonId, userId);
         } catch (RuntimeException e) {
-            dirtySeasons.add(sid);
-            log.warn("榜单刷新失败，保留待刷新项 seasonId={}, userId={}", sid, uid, e);
-            return false;
+            dirtySeasons.add(seasonId);
+            log.warn("榜单增量刷新失败，转入补偿队列 seasonId={}, userId={}", seasonId, userId, e);
+            queueRefreshQuietly(seasonId, userId);
+        }
+    }
+
+    private void queueRefreshQuietly(Integer seasonId, Long userId) {
+        try {
+            pointsRecordMapper.queueRefresh(seasonId, userId);
+        } catch (RuntimeException e) {
+            log.error("写入榜单补偿队列失败，等待每日全量重建修正 seasonId={}, userId={}", seasonId, userId, e);
         }
     }
 
     /**
-     * 每天凌晨从积分流水重建当前赛季榜单，防止 Redis 丢数据。
+     * 每秒批量处理补偿队列：按赛季分组，一次 IN 查询汇总表 + 一次 ZADD/ZREM 写回绝对值。
+     */
+    @Scheduled(fixedDelay = 1000)
+    public void flushBoardChanges() {
+        List<PointsRecordMapper.Refresh> pending = pointsRecordMapper.pendingRefreshes();
+        if (pending == null || pending.isEmpty()) {
+            return;
+        }
+        String token = redisLock.tryLock(FLUSH_LOCK_KEY, FLUSH_LOCK_TTL);
+        if (token == null) {
+            return;
+        }
+        try {
+            Map<Integer, List<PointsRecordMapper.Refresh>> bySeason = new LinkedHashMap<>();
+            for (PointsRecordMapper.Refresh change : pending) {
+                bySeason.computeIfAbsent(change.seasonId(), k -> new ArrayList<>()).add(change);
+            }
+            bySeason.forEach(this::flushSeason);
+        } finally {
+            redisLock.unlock(FLUSH_LOCK_KEY, token);
+        }
+    }
+
+    private void flushSeason(Integer seasonId, List<PointsRecordMapper.Refresh> changes) {
+        try {
+            Season season = seasonService.getByIdCached(seasonId);
+            if (season == null) {
+                changes.forEach(pointsRecordMapper::acknowledge);
+                return;
+            }
+            if (isArchivedSeason(season)) {
+                seasonService.refreshArchive(season);
+                changes.forEach(pointsRecordMapper::acknowledge);
+                return;
+            }
+            if (Boolean.TRUE.equals(redisTemplate.hasKey(REBUILDING_FLAG + seasonId))) {
+                return; // 重建中，等切换完成后再写绝对值
+            }
+            String key = RedisKeys.BOARD_TOTAL + seasonId;
+            if (!Boolean.TRUE.equals(redisTemplate.hasKey(key))) {
+                if (rebuildSeasonWithLock(seasonId, true)) {
+                    changes.forEach(pointsRecordMapper::acknowledge);
+                }
+                return;
+            }
+            List<Long> userIds = changes.stream().map(PointsRecordMapper.Refresh::userId).distinct().toList();
+            Map<Long, Integer> scores = new HashMap<>();
+            for (UserPointsSumVO row : userSeasonPointsMapper.listByUsers(seasonId, userIds)) {
+                if (row.getUserId() != null && row.getTotal() != null) {
+                    scores.put(row.getUserId(), row.getTotal());
+                }
+            }
+            Set<ZSetOperations.TypedTuple<String>> upserts = new HashSet<>();
+            List<String> removals = new ArrayList<>();
+            for (Long uid : userIds) {
+                Integer score = scores.get(uid);
+                if (score == null || score == 0) {
+                    removals.add(member(uid));
+                } else {
+                    upserts.add(ZSetOperations.TypedTuple.of(member(uid), score.doubleValue()));
+                }
+            }
+            if (!upserts.isEmpty()) {
+                redisTemplate.opsForZSet().add(key, upserts);
+            }
+            if (!removals.isEmpty()) {
+                redisTemplate.opsForZSet().remove(key, removals.toArray());
+            }
+            emptyCooldown.remove(seasonId);
+            // 只按版本确认：处理期间同一用户又有新变动时，新版本行不会被误删
+            changes.forEach(pointsRecordMapper::acknowledge);
+        } catch (RuntimeException e) {
+            dirtySeasons.add(seasonId);
+            log.warn("榜单补偿批量刷新失败，保留待刷新项 seasonId={}, size={}", seasonId, changes.size(), e);
+        }
+    }
+
+    /**
+     * 每天凌晨从赛季汇总表重建当前赛季榜单，修正 Redis 丢数据或增量偏差。
      */
     @Scheduled(cron = "0 0 3 * * ?")
     public void rebuildCurrentSeason() {
@@ -329,7 +436,7 @@ public class BoardService {
     }
 
     /**
-     * 查询当前用户在已归档赛季的名次与积分：前 100 名取 sport_board，百名外补查个人流水净积分。
+     * 查询当前用户在已归档赛季的名次与积分：前 100 名取 sport_board，百名外点查汇总表积分。
      */
     private BoardVO myRankArchived(Season season, Long userId) {
         SportBoard archived = sportBoardMapper.selectOne(new LambdaQueryWrapper<SportBoard>()
@@ -338,36 +445,36 @@ public class BoardService {
         if (archived != null) {
             return buildMyRankVO(season, archived.getRankNo(), archived.getPoints());
         }
-        Integer points = pointsRecordMapper.sumUserPointsBySeason(season.getId(), userId);
+        Integer points = userSeasonPointsMapper.findPoints(season.getId(), userId);
         return buildMyRankVO(season, 0, points == null ? 0 : points);
     }
 
     /**
-     * Redis 异常或并发重建中，直接降级查询 MySQL 覆盖索引聚合返回赛季总榜。
+     * Redis 异常或并发重建中，降级从汇总表索引分页读取（10 秒本地缓存合并同页请求）。
      */
     private BoardVO queryFromDatabase(Season season, BoardQuery query) {
-        List<UserPointsSumVO> sorted = loadSortedSeasonSums(season.getId());
         int pageNo = query.pageNo();
         int pageSize = query.pageSize();
-        long total = sorted.size();
+        long offset = (long) (pageNo - 1) * pageSize;
+        String cacheKey = season.getId() + ":" + pageNo + ":" + pageSize;
+        FallbackPage page = fallbackPageCache.get(cacheKey, k -> new FallbackPage(
+                userSeasonPointsMapper.countRankedUsers(season.getId()),
+                userSeasonPointsMapper.listPageBySeason(season.getId(), offset, pageSize)));
+        long total = page.total();
         long pages = total == 0 ? 0 : (total + pageSize - 1) / pageSize;
 
-        int from = (int) Math.min((long) (pageNo - 1) * pageSize, total);
-        int to = (int) Math.min(from + pageSize, total);
-        List<UserPointsSumVO> slice = from >= to ? List.of() : sorted.subList(from, to);
-
-        Map<Long, UserBriefDTO> userMap = fetchUserMap(
-                slice.stream().map(UserPointsSumVO::getUserId).toList());
-        List<BoardItemVO> list = new ArrayList<>(slice.size());
-        int rank = from + 1;
-        for (UserPointsSumVO sum : slice) {
+        List<UserPointsSumVO> rows = page.rows() == null ? List.of() : page.rows();
+        Map<Long, UserBriefDTO> userMap = fetchUserMap(rows.stream().map(UserPointsSumVO::getUserId).toList());
+        List<BoardItemVO> list = new ArrayList<>(rows.size());
+        int rank = (int) offset + 1;
+        for (UserPointsSumVO sum : rows) {
             list.add(toBoardItem(rank++, sum.getUserId(), sum.getTotal(), userMap.get(sum.getUserId())));
         }
 
         BoardVO vo = buildPageVO(season, total, pages, list);
         Long userId = UserContext.getUserId();
         if (userId != null) {
-            BoardVO myRank = extractMyRank(season, sorted, userId);
+            BoardVO myRank = myRankFromDatabase(season, userId);
             vo.setMyRank(myRank.getMyRank());
             vo.setMyPoints(myRank.getMyPoints());
         }
@@ -375,11 +482,30 @@ public class BoardService {
     }
 
     /**
-     * Redis 异常或并发重建中，直接从 MySQL 聚合计算当前用户的排名与积分。
+     * Redis 异常时计算个人排名：积分走主键点查；名次 COUNT 受信号量限流，拿不到许可时名次返回 0（只展示积分）。
      */
     private BoardVO myRankFromDatabase(Season season, Long userId) {
-        List<UserPointsSumVO> sorted = loadSortedSeasonSums(season.getId());
-        return extractMyRank(season, sorted, userId);
+        String cacheKey = season.getId() + ":" + userId;
+        int[] cached = fallbackRankCache.getIfPresent(cacheKey);
+        if (cached != null) {
+            return buildMyRankVO(season, cached[0], cached[1]);
+        }
+        Integer pointsValue = userSeasonPointsMapper.findPoints(season.getId(), userId);
+        int points = pointsValue == null ? 0 : pointsValue;
+        if (points == 0) {
+            fallbackRankCache.put(cacheKey, new int[]{0, 0});
+            return buildMyRankVO(season, 0, 0);
+        }
+        if (!fallbackRankPermits.tryAcquire()) {
+            return buildMyRankVO(season, 0, points);
+        }
+        try {
+            int rank = (int) userSeasonPointsMapper.countAhead(season.getId(), points, userId) + 1;
+            fallbackRankCache.put(cacheKey, new int[]{rank, points});
+            return buildMyRankVO(season, rank, points);
+        } finally {
+            fallbackRankPermits.release();
+        }
     }
 
     /**
@@ -412,48 +538,54 @@ public class BoardService {
     }
 
     /**
-     * 重建实现：由数据库聚合出每位用户的赛季净积分，批量写入临时 key，再用 RENAME 原子覆盖正式榜单 key。
-     *
-     * <p>非空榜单直接 RENAME 覆盖而不预先 DELETE 正式 key，消除重建切换瞬间的空榜闪烁窗口。</p>
+     * 重建实现：先打 rebuilding 标记（使并发增量转入补偿队列），再按 userId 游标分批读汇总表写入临时 key，
+     * 最后 RENAME 原子覆盖正式 key 并清除标记。
      */
     private void doRebuildSeason(Integer seasonId) {
         String key = RedisKeys.BOARD_TOTAL + seasonId;
-        List<UserPointsSumVO> sums = pointsRecordMapper.sumPointsBySeason(seasonId);
-        // 临时 key 与正式 key 分开，避免重建期间读到半成品榜单。
         String tempKey = key + ":rebuild";
-        redisTemplate.delete(tempKey);
-        Set<ZSetOperations.TypedTuple<String>> tuples = sums.stream()
-                .filter(sum -> sum.getUserId() != null && sum.getTotal() != null)
-                .map(sum -> ZSetOperations.TypedTuple.of(member(sum.getUserId()), sum.getTotal().doubleValue()))
-                .collect(Collectors.toSet());
-        if (!tuples.isEmpty()) {
-            // 批量 ZADD + 原子 RENAME 覆盖，不出现目标 key 消失的空档
-            redisTemplate.opsForZSet().add(tempKey, tuples);
-            redisTemplate.rename(tempKey, key);
-            emptyCooldown.remove(seasonId);
-        } else {
-            redisTemplate.delete(key);
-            emptyCooldown.put(seasonId, System.currentTimeMillis() + EMPTY_COOLDOWN_MILLIS);
-        }
-        dirtySeasons.remove(seasonId);
-        log.info("赛季榜单重建完成，seasonId={}, users={}", seasonId, tuples.size());
-    }
-
-    private List<UserPointsSumVO> loadSortedSeasonSums(Integer seasonId) {
-        return pointsRecordMapper.sumPointsBySeason(seasonId).stream()
-                .filter(s -> s.getUserId() != null && s.getTotal() != null)
-                .sorted(RANK_COMPARATOR)
-                .toList();
-    }
-
-    private BoardVO extractMyRank(Season season, List<UserPointsSumVO> sorted, Long userId) {
-        for (int i = 0; i < sorted.size(); i++) {
-            UserPointsSumVO item = sorted.get(i);
-            if (userId.equals(item.getUserId())) {
-                return buildMyRankVO(season, i + 1, item.getTotal());
+        String flagKey = REBUILDING_FLAG + seasonId;
+        // 标记必须早于读取快照：快照之后提交的增量会看到标记并进入补偿队列，切换后再按绝对值补齐
+        redisTemplate.opsForValue().set(flagKey, "1", REBUILD_LOCK_TTL);
+        try {
+            redisTemplate.delete(tempKey);
+            long afterUserId = 0L;
+            int users = 0;
+            while (true) {
+                List<UserPointsSumVO> batch =
+                        userSeasonPointsMapper.listBatchForRebuild(seasonId, afterUserId, REBUILD_BATCH);
+                if (batch == null || batch.isEmpty()) {
+                    break;
+                }
+                Set<ZSetOperations.TypedTuple<String>> tuples = new HashSet<>(batch.size());
+                for (UserPointsSumVO sum : batch) {
+                    if (sum.getUserId() == null || sum.getTotal() == null) {
+                        continue;
+                    }
+                    tuples.add(ZSetOperations.TypedTuple.of(member(sum.getUserId()), sum.getTotal().doubleValue()));
+                    afterUserId = Math.max(afterUserId, sum.getUserId());
+                }
+                if (!tuples.isEmpty()) {
+                    redisTemplate.opsForZSet().add(tempKey, tuples);
+                    users += tuples.size();
+                }
+                if (batch.size() < REBUILD_BATCH) {
+                    break;
+                }
             }
+            if (users > 0) {
+                // 原子 RENAME 覆盖，不出现目标 key 消失的空档
+                redisTemplate.rename(tempKey, key);
+                emptyCooldown.remove(seasonId);
+            } else {
+                redisTemplate.delete(key);
+                emptyCooldown.put(seasonId, System.currentTimeMillis() + EMPTY_COOLDOWN_MILLIS);
+            }
+            dirtySeasons.remove(seasonId);
+            log.info("赛季榜单重建完成，seasonId={}, users={}", seasonId, users);
+        } finally {
+            redisTemplate.delete(flagKey);
         }
-        return buildMyRankVO(season, 0, 0);
     }
 
     private Map<Long, UserBriefDTO> fetchUserMap(List<Long> userIds) {

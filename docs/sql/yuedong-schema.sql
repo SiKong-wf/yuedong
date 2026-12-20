@@ -151,6 +151,18 @@ CREATE TABLE IF NOT EXISTS `sport_season`
 ) ENGINE = InnoDB
   DEFAULT CHARSET = utf8mb4 COMMENT ='运动赛季';
 
+-- 用户赛季积分汇总：记流水时同事务增量维护，供榜单重建、归档、降级分页与单用户查分使用（免扫描大流水表 GROUP BY）
+CREATE TABLE IF NOT EXISTS `user_season_points`
+(
+    `season_id`   int      NOT NULL COMMENT '赛季id',
+    `user_id`     bigint   NOT NULL COMMENT '用户id',
+    `points`      int      NOT NULL DEFAULT 0 COMMENT '赛季净积分',
+    `update_time` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
+    PRIMARY KEY (`season_id`, `user_id`),
+    KEY `idx_season_rank` (`season_id`, `points` DESC, `user_id` ASC)
+) ENGINE = InnoDB
+  DEFAULT CHARSET = utf8mb4 COMMENT ='用户赛季积分汇总';
+
 -- 赛季榜单归档：实时榜在 Redis ZSet，落库用于归档与重建核对
 CREATE TABLE IF NOT EXISTS `sport_board`
 (
@@ -202,8 +214,6 @@ CREATE TABLE IF NOT EXISTS `sport_points_record`
     KEY `idx_user_date_type_points` (`user_id`, `biz_date`, `points_type`, `points`),
     KEY `idx_user_sport_date` (`user_id`, `user_sport_id`, `biz_date`),
     KEY `idx_season_type` (`season_id`, `points_type`),
-    -- 覆盖索引：榜单重建的 GROUP BY user_id 与 SUM(points) 都能在索引内完成，避免回表
-    KEY `idx_season_user_points` (`season_id`, `user_id`, `points`),
     KEY `idx_sport_record` (`sport_record_id`)
 ) ENGINE = InnoDB
   DEFAULT CHARSET = utf8mb4 COMMENT ='运动积分流水，积分账本';
