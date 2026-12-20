@@ -173,3 +173,123 @@ def test_fastapi_endpoints_auth_and_workspace_crud():
     # 切换无痕并删除会话
     assert client.patch(f"/agent/conversations/{conv_id}", json={"incognito": True}, headers=headers).json()["incognito"] is True
     assert client.delete(f"/agent/conversations/{conv_id}", headers=headers).status_code == 200
+
+
+async def test_concurrent_read_only_tools_run_in_parallel(user_identity: UserIdentity, monkeypatch):
+    """验证同轮多个 L0 只读工具并发执行（peak=2 且工具阶段耗时≈单次），写工具保持严格串行（peak=1）。"""
+    import asyncio
+    import time
+    from app.engine import orchestrator as orch_mod
+    from app.tools.registry import ToolExecResult
+
+    active = {"cur": 0, "peak": 0}
+    tool_window = {"start": None, "end": 0.0}
+
+    async def slow_dispatch(name, args, identity, **kwargs):
+        now = time.perf_counter()
+        if tool_window["start"] is None:
+            tool_window["start"] = now
+        active["cur"] += 1
+        active["peak"] = max(active["peak"], active["cur"])
+        await asyncio.sleep(0.10)
+        active["cur"] -= 1
+        tool_window["end"] = time.perf_counter()
+        return ToolExecResult(output_json='{"ok": true}', exec_ms=100)
+
+    monkeypatch.setattr(orch_mod, "dispatch_tool", slow_dispatch)
+
+    step = {"n": 0}
+
+    class FakeParallelLLM:
+        async def _create(self, **kwargs):
+            step["n"] += 1
+            if step["n"] == 1:
+                return make_stream_chunks(
+                    tool_calls=[
+                        {"name": "search_knowledge", "arguments": '{"query":"积分"}'},
+                        {"name": "get_leaderboard_gap", "arguments": "{}"},
+                    ]
+                )
+            return make_stream_chunks(text="已并发查完规则与榜单。")
+
+        @property
+        def chat(self):
+            return SimpleNamespace(completions=SimpleNamespace(create=self._create))
+
+    res = await orch_mod.run_coach_chat(user_identity, "查下积分规则和我的排名", llm_client=FakeParallelLLM())
+    tool_span = tool_window["end"] - (tool_window["start"] or 0.0)
+    assert active["peak"] == 2
+    assert tool_span < 0.17
+    assert "并发查完" in res["answer"]
+
+    # 含写工具（check_in_today）同轮调用必须退回串行（peak=1）
+    active["cur"] = 0
+    active["peak"] = 0
+    step["n"] = 0
+
+    class FakeSerialWriteLLM:
+        async def _create(self, **kwargs):
+            step["n"] += 1
+            if step["n"] == 1:
+                return make_stream_chunks(
+                    tool_calls=[
+                        {"name": "check_in_today", "arguments": "{}"},
+                        {"name": "get_leaderboard_gap", "arguments": "{}"},
+                    ]
+                )
+            return make_stream_chunks(text="已顺序完成签到和榜单查询。")
+
+        @property
+        def chat(self):
+            return SimpleNamespace(completions=SimpleNamespace(create=self._create))
+
+    await orch_mod.run_coach_chat(user_identity, "签个到并看排名", llm_client=FakeSerialWriteLLM())
+    assert active["peak"] == 1
+
+
+async def test_conversation_compact_manual_http_and_auto_threshold(user_identity: UserIdentity, monkeypatch):
+    """验证 /compact 手动指令、HTTP 压缩接口与超预算自动压缩闭环。"""
+    from app.config import settings
+    from app.engine.orchestrator import run_coach_chat
+    from app.workspace.conv_store import append_message, create_conversation, get_conversation
+
+    conv = await create_conversation(user_identity.user_id, title="长对话测试")
+    cid = conv["id"]
+    for i in range(12):
+        role = "user" if i % 2 == 0 else "assistant"
+        await append_message(user_identity.user_id, cid, role=role, content=f"第{i+1}条历史内容：" + ("训练复盘细节" * 40))
+
+    class FakeCompactLLM:
+        async def _create(self, **kwargs):
+            if kwargs.get("stream") is False:
+                return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="压缩摘要：已讨论 12 条训练复盘。"))])
+            return make_stream_chunks(text="收到，已按压缩后的上下文继续。")
+
+        @property
+        def chat(self):
+            return SimpleNamespace(completions=SimpleNamespace(create=self._create))
+
+    # 1. 手动输入 /compact 指令
+    comp_out = await run_coach_chat(user_identity, "/compact", conversation_id=cid, llm_client=FakeCompactLLM())
+    assert comp_out["compacted"] is True
+    assert comp_out["folded_count"] == 8
+    updated = get_conversation(user_identity.user_id, cid)
+    assert updated is not None and updated["compactUntilSeq"] == 8
+    assert "压缩摘要" in updated["compactSummary"]
+
+    # 2. 自动阈值触发压缩（调低预算模拟逼近上限）
+    for i in range(10):
+        role = "user" if i % 2 == 0 else "assistant"
+        await append_message(user_identity.user_id, cid, role=role, content=f"新增{i}：" + ("配速与心率记录" * 35))
+    monkeypatch.setattr(settings, "chat_max_context_chars", 2400)
+    auto_out = await run_coach_chat(user_identity, "总结下接下来怎么练", conversation_id=cid, llm_client=FakeCompactLLM())
+    assert any(n.get("kind") == "context_compacted" for n in auto_out["notices"])
+    updated2 = get_conversation(user_identity.user_id, cid)
+    assert updated2 is not None and updated2["compactUntilSeq"] > 8
+
+    # 3. HTTP 接口 POST /agent/conversations/{id}/compact
+    client = TestClient(app)
+    headers = {"Authorization": "Bearer demo-token", "X-User-Id": str(user_identity.user_id), "X-User-Role": "USER"}
+    http_res = client.post(f"/agent/conversations/{cid}/compact?keep_recent=2", headers=headers)
+    assert http_res.status_code == 200
+    assert http_res.json()["ok"] is True

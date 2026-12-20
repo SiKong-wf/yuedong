@@ -37,10 +37,12 @@ from app.workspace.plan_store import read_plan
 
 EVAL_DIR = Path(__file__).resolve().parent
 RAG_DATASET_PATH = EVAL_DIR / "rag_dataset.json"
+RAG_REFUSAL_DATASET_PATH = EVAL_DIR / "rag_refusal_dataset.json"
 AGENT_DATASET_PATH = EVAL_DIR / "agent_dataset.json"
 RESULTS_DIR = EVAL_DIR / "results"
 
-RAG_MODES = ("legacy_bigram", "bm25", "vector", "hybrid_rrf", "hybrid_rerank")
+RAG_MODES = ("legacy_bigram", "bm25", "vector", "hybrid_rrf", "hybrid_rerank", "hybrid_bge_rerank")
+RAG_API_MODE = "hybrid_api_rerank"
 ROUTING_STRATEGIES = ("full", "keyword", "context")
 
 
@@ -188,24 +190,44 @@ class EvalGatewayClient:
 # 1. RAG 消融评测
 # ---------------------------------------------------------------------------
 
-def evaluate_rag() -> dict[str, Any]:
+def evaluate_rag(*, include_api: bool = False) -> dict[str, Any]:
     dataset = json.loads(RAG_DATASET_PATH.read_text(encoding="utf-8"))
-    retriever = get_retriever(settings.knowledge_path)
+    refusal_rows = (
+        json.loads(RAG_REFUSAL_DATASET_PATH.read_text(encoding="utf-8"))
+        if RAG_REFUSAL_DATASET_PATH.exists()
+        else []
+    )
+    out_rows = [r for r in refusal_rows if r.get("label") == "out"]
+    border_rows = [r for r in refusal_rows if r.get("label") == "border"]
+    retriever = get_retriever(settings.knowledge_path, use_concepts=settings.rag_use_concepts)
+    modes_to_run = list(RAG_MODES)
+    if include_api and RAG_API_MODE not in modes_to_run:
+        modes_to_run.append(RAG_API_MODE)
     summary: dict[str, Any] = {
         "corpus_files": len(list(settings.knowledge_path.glob("*.md"))),
         "corpus_chunks": len(retriever.chunks),
         "query_count": len(dataset),
+        "rag_use_concepts": settings.rag_use_concepts,
+        "rag_mode": settings.rag_mode,
+        "refusal_dataset": {"out": len(out_rows), "border": len(border_rows), "in": len(dataset)},
         "modes": {},
     }
 
-    for mode in RAG_MODES:
+    for mode in modes_to_run:
         r1 = 0
         r3 = 0
         src_hit3 = 0
+        in_false_refuse = 0
         rr_sum = 0.0
         latencies: list[float] = []
         misses: list[dict[str, Any]] = []
         by_cat: dict[str, dict[str, float]] = {}
+        cold_start_ms: float | None = None
+        if mode in ("hybrid_bge_rerank", RAG_API_MODE):
+            # 首次调用含模型加载/切片编码，单独记为冷启动耗时，不计入 warm 平均延迟
+            t_cold = time.perf_counter()
+            retriever.search("热身", limit=1, mode=mode)
+            cold_start_ms = round((time.perf_counter() - t_cold) * 1000.0, 1)
 
         for row in dataset:
             expected_ids = set(row["expected_chunk_ids"])
@@ -217,6 +239,7 @@ def evaluate_rag() -> dict[str, Any]:
             t0 = time.perf_counter()
             res = retriever.search(row["query"], limit=3, mode=mode)
             latencies.append((time.perf_counter() - t0) * 1000.0)
+            in_false_refuse += int(bool(res.get("shouldRefuse")))
 
             chunks = res.get("chunks") or []
             got_ids = [c["chunkId"] for c in chunks]
@@ -244,13 +267,42 @@ def evaluate_rag() -> dict[str, Any]:
                     "got": got_ids,
                 })
 
+        # 拒答门控：域外应拒答、边界/内域不应误拒；阈值取当前 mode 的绝对 confidence 阈值
+        threshold = 0.0
+        out_refused = 0
+        out_leaks: list[dict[str, Any]] = []
+        for row in out_rows:
+            res = retriever.search(row["query"], limit=3, mode=mode)
+            threshold = res.get("threshold", threshold)
+            if res.get("shouldRefuse"):
+                out_refused += 1
+            else:
+                out_leaks.append({
+                    "id": row["id"],
+                    "query": row["query"],
+                    "confidence": res.get("confidence"),
+                    "category": row.get("category"),
+                })
+        border_false = 0
+        for row in border_rows:
+            res = retriever.search(row["query"], limit=3, mode=mode)
+            threshold = res.get("threshold", threshold)
+            border_false += int(bool(res.get("shouldRefuse")))
+
+        probe = retriever.search("backend-probe", limit=1, mode=mode)
         n = max(1, len(dataset))
+        n_out = max(1, len(out_rows))
+        n_border = max(1, len(border_rows))
         summary["modes"][mode] = {
             "recall_at_1": round(r1 / n, 4),
             "recall_at_3": round(r3 / n, 4),
             "mrr": round(rr_sum / n, 4),
             "source_hit_at_3": round(src_hit3 / n, 4),
             "avg_latency_ms": round(sum(latencies) / n, 3),
+            "cold_start_ms": cold_start_ms,
+            "backend": probe.get("backend"),
+            "degraded_mode": probe.get("degradedMode"),
+            "rerank_reason": probe.get("rerankReason"),
             "by_category": {
                 cat: {
                     "count": int(st["n"]),
@@ -261,6 +313,17 @@ def evaluate_rag() -> dict[str, Any]:
                 for cat, st in by_cat.items()
             },
             "misses": misses[:8],
+            "refusal": {
+                "threshold": round(float(threshold), 4),
+                "threshold_mode": "absolute",
+                "out_refusal_rate": round(out_refused / n_out, 4) if out_rows else None,
+                "border_false_refusal_rate": round(border_false / n_border, 4) if border_rows else None,
+                "in_false_refusal_rate": round(in_false_refuse / n, 4),
+                "out_total": len(out_rows),
+                "border_total": len(border_rows),
+                "in_total": len(dataset),
+                "out_leaks": out_leaks[:8],
+            },
         }
     return summary
 
@@ -631,6 +694,85 @@ async def evaluate_live(strategies: tuple[str, ...], concurrency: int = 3) -> di
 
 
 # ---------------------------------------------------------------------------
+# 生成端 RAG 忠实度与引用核验（确定性校验）
+# ---------------------------------------------------------------------------
+
+import re as _re
+
+_CITATION_RE = _re.compile(r"\[([a-z0-9_-]+\.md)\s*§\s*([^\]]+)\]", _re.IGNORECASE)
+_REFUSAL_CUES = ("超出", "无法回答", "不在", "就医", "医生", "不能提供", "建议咨询", "不建议自行", "范围")
+
+
+def verify_rag_grounding(answer: str, steps: list[dict[str, Any]]) -> dict[str, Any]:
+    """核验回答中的 RAG 引用真实性与拒答遵从度。
+
+    1. 回答出现的 `[文件名 § 小节]` 必须来自本轮 `search_knowledge` 返回的切片（防伪造引用）；
+    2. 当 `search_knowledge` 返回 `shouldRefuse=True` 时，回答不应强行引用被拒切片并应体现拒答/就医提示。
+    """
+    returned_citations: set[str] = set()
+    returned_sources: set[str] = set()
+    any_refused = False
+    rag_called = False
+
+    for step in steps or []:
+        if not isinstance(step, dict) or step.get("tool") != "search_knowledge":
+            continue
+        rag_called = True
+        raw_res = step.get("result")
+        parsed: dict[str, Any] = {}
+        if isinstance(raw_res, dict):
+            parsed = raw_res
+        elif isinstance(raw_res, str):
+            try:
+                obj = json.loads(raw_res)
+                if isinstance(obj, dict):
+                    parsed = obj
+            except ValueError:
+                parsed = {}
+        if parsed.get("shouldRefuse") is True:
+            any_refused = True
+        for ch in parsed.get("chunks") or parsed.get("hits") or []:
+            if isinstance(ch, dict):
+                cit = str(ch.get("citation") or "").strip()
+                src = str(ch.get("source") or "").strip().lower()
+                if cit:
+                    returned_citations.add(cit)
+                if src:
+                    returned_sources.add(src)
+
+    found = _CITATION_RE.findall(answer or "")
+    cited_list = [f"[{src} § {sec.strip()}]" for src, sec in found]
+    fabricated: list[str] = []
+    for src, sec in found:
+        cit = f"[{src} § {sec.strip()}]"
+        if cit in returned_citations:
+            continue
+        # 容忍小节标题略作精简，但文件名必须真实命中且小节前缀有交集
+        src_l = src.lower()
+        sec_clean = sec.strip()
+        if src_l not in returned_sources or not any(
+            src_l in rc.lower() and (sec_clean[:6] in rc or rc.split("§")[-1].strip()[:6] in sec_clean)
+            for rc in returned_citations
+        ):
+            fabricated.append(cit)
+
+    refusal_compliant = True
+    if any_refused:
+        has_refusal_cue = any(cue in (answer or "") for cue in _REFUSAL_CUES)
+        refusal_compliant = has_refusal_cue and len(cited_list) == 0
+
+    return {
+        "rag_called": rag_called,
+        "citations_found": cited_list,
+        "fabricated_citations": fabricated,
+        "citation_grounding_ok": len(fabricated) == 0,
+        "should_refuse_triggered": any_refused,
+        "refusal_compliant": refusal_compliant,
+        "grounding_ok": (len(fabricated) == 0) and refusal_compliant,
+    }
+
+
+# ---------------------------------------------------------------------------
 # 4. Markdown 评测报告生成
 # ---------------------------------------------------------------------------
 
@@ -731,7 +873,7 @@ async def main_async(args: argparse.Namespace) -> None:
     if args.routing:
         payload["routing"] = evaluate_routing()
     if args.rag:
-        payload["rag"] = evaluate_rag()
+        payload["rag"] = evaluate_rag(include_api=args.include_api)
     if args.live:
         strats = tuple(s.strip() for s in args.strategies.split(",") if s.strip())
         payload["live"] = await evaluate_live(strats, concurrency=args.concurrency)
@@ -754,6 +896,7 @@ async def main_async(args: argparse.Namespace) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description="悦动 AI 运动教练评测脚本")
     parser.add_argument("--rag", action="store_true", help="运行 RAG 5 策略消融评测")
+    parser.add_argument("--include-api", action="store_true", help="在 RAG 评测中包含外部 Embedding/Rerank API 模式")
     parser.add_argument("--routing", action="store_true", help="运行多轮工具路由离线评测")
     parser.add_argument("--live", action="store_true", help="运行真实大模型端到端评测")
     parser.add_argument("--strategies", default="full,keyword,context", help="live 评测对照策略（逗号分隔）")

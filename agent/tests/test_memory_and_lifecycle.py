@@ -136,3 +136,32 @@ async def test_two_stage_lifecycle_routes_health_signals_only_to_proposals():
     applied = await consolidate_user_stage2(uid, llm_caller=fake_stage2)
     assert applied == 1
     assert "偏好表格简洁课表" in read_index(uid)
+
+
+async def test_bm25_notes_search_and_daily_extraction_quota(monkeypatch):
+    """验证升级后的 BM25 手记检索与后台 Stage1 每日抽取配额护栏。"""
+    from app.config import settings
+
+    uid = 13
+    await save_note(uid, note_type="profile", title="膝盖护具偏好", hook="只用髌骨带", body="跑步时习惯戴轻量髌骨减压带")
+    await save_note(uid, note_type="goal", title="十公里配速目标", hook="秋赛破50分", body="希望三个月内把10公里跑进50分钟")
+    await save_note(uid, note_type="episode", title="本周加班晚睡", hook="晚上9点后才有空", body="近期项目上线，工作日只有晚上能做居家拉伸")
+
+    hits = search_notes(uid, "髌骨带护膝")
+    assert hits and hits[0]["title"] == "膝盖护具偏好"
+
+    # 日配额设为 1：第一条会话抽取成功，第二条会话被配额拦截
+    monkeypatch.setattr(settings, "memory_daily_max_extractions_per_user", 1)
+    c1 = await create_conversation(uid, title="会话1")
+    c2 = await create_conversation(uid, title="会话2")
+    for cid in (c1["id"], c2["id"]):
+        await append_message(uid, cid, role="user", content="我喜欢晚上游泳")
+        await append_message(uid, cid, role="assistant", content="收到")
+
+    async def fake_s1(*args):
+        return {"candidates": [], "health_signals": [], "session_summary": "简述"}
+
+    r1 = await extract_session_stage1(uid, c1["id"], llm_caller=fake_s1)
+    r2 = await extract_session_stage1(uid, c2["id"], llm_caller=fake_s1)
+    assert r1 is not None
+    assert r2 is None

@@ -7,7 +7,11 @@ from typing import Any
 from ..actions.ticket_store import create_ticket
 from ..auth import UserIdentity
 from ..config import settings
-from ..engine.hooks import check_sport_record_batch, evaluate_sport_duration
+from ..engine.hooks import (
+    check_sport_record_batch,
+    count_distinct_duration_mentions,
+    evaluate_sport_duration,
+)
 from ..gateway_client import GatewayClient, GatewayError, gateway_client
 from ..rag.retriever import search_knowledge_chunks
 from ..workspace.plan_store import fetch_records, read_plan, week_start_for, reconcile_plan_with_records
@@ -372,20 +376,61 @@ async def propose_sport_record(
         details=details,
         payload={"items": ticket_items},
     )
-    return {
+    result_payload: dict[str, Any] = {
         "ticketCreated": True,
         "expectedTotalPoints": total_expected,
         "tips": tips,
         "card": card,
-    }, card
+    }
+    mention_count = count_distinct_duration_mentions(user_message)
+    if mention_count >= 2 and len(ticket_items) < mention_count:
+        result_payload["completenessWarning"] = (
+            f"检测到用户原话提及约 {mention_count} 段独立运动时长，但本次仅提议了 {len(ticket_items)} 项运动，"
+            "请核对是否遗漏其他运动打卡项。"
+        )
+    return result_payload, card
 
 
-def search_knowledge(query: str, limit: int = 3, mode: str | None = None) -> dict[str, Any]:
-    """混合知识检索：Markdown 标题分块 → BM25 + 语义向量双路召回 → RRF 融合 → 交叉特征精排（带引用来源）。"""
+_HEALTH_GUARD_SOURCES = frozenset({
+    "training-guide.md",
+    "running-training.md",
+    "strength-training.md",
+    "swim-cycle-rope.md",
+    "flexibility-recovery.md",
+    "injury-prevention.md",
+    "special-groups.md",
+})
+
+
+def search_knowledge(
+    query: str,
+    limit: int = 3,
+    mode: str | None = None,
+    *,
+    user_id: int | None = None,
+    incognito: bool = False,
+) -> dict[str, Any]:
+    """混合知识检索：Markdown 标题分块 → BM25 + 语义向量双路召回 → RRF 融合 → 精排（带引用来源、绝对置信度拒答与用户伤病红线联防）。"""
     effective_mode = mode or settings.rag_mode
-    return search_knowledge_chunks(
+    result = search_knowledge_chunks(
         settings.knowledge_path,
         query,
         limit=limit,
         mode=effective_mode,
+        threshold=settings.rag_refuse_threshold,
+        use_concepts=settings.rag_use_concepts,
     )
+    if user_id is not None and not incognito and not result.get("shouldRefuse"):
+        chunks = result.get("chunks") or []
+        if any(isinstance(c, dict) and c.get("source") in _HEALTH_GUARD_SOURCES for c in chunks):
+            from ..workspace.health_store import read_health
+
+            health = read_health(user_id)
+            forbidden = health.all_forbidden_actions()
+            if forbidden:
+                result["userHealthGuard"] = {
+                    "forbiddenActions": forbidden,
+                    "safeAlternatives": health.all_safe_alternatives(),
+                    "reminder": "回答训练或伤病建议时，必须排除上述用户 HEALTH.md 禁用动作并优先推荐安全替代项。",
+                }
+    return result

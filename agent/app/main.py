@@ -33,9 +33,12 @@ from .actions.ticket_store import (
 )
 from .auth import UserIdentity, require_identity
 from .config import settings
-from .engine.orchestrator import CoachError, run_coach_chat, stream_coach_chat
+from .engine.compactor import compact_conversation
+from .engine.orchestrator import CoachError, close_llm_client, run_coach_chat, stream_coach_chat
 from .engine.pulse import build_coach_pulse
 from .gateway_client import GatewayError, gateway_client
+from .rag.embedder import reset_embedder_cache
+from .rag.reranker import reset_reranker_cache
 from .workspace.conv_store import (
     create_conversation,
     delete_conversation,
@@ -60,7 +63,7 @@ from .workspace.memory_store import (
 )
 from datetime import datetime
 from .workspace.plan_store import fetch_plan_records, read_plan, reconcile_plan_with_records, save_plan
-from .workspace.sandbox import ConversationBusyError, SandboxViolation
+from .workspace.sandbox import ConversationBusyError, SandboxViolation, conversation_generation_guard
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -81,6 +84,9 @@ async def lifespan(_: FastAPI):
                 await worker_task
             except asyncio.CancelledError:
                 pass
+        await close_llm_client()
+        reset_embedder_cache()
+        reset_reranker_cache()
         await gateway_client.close()
 
 
@@ -362,6 +368,31 @@ async def api_patch_conversation(
     if request.incognito is not None:
         conv = await set_incognito(identity.user_id, conversation_id, request.incognito) or conv
     return conv
+
+
+@app.post("/agent/conversations/{conversation_id}/compact")
+async def api_compact_conversation(
+    conversation_id: str,
+    keep_recent: int = Query(default=4, ge=0, le=20),
+    identity: UserIdentity = Depends(require_identity),
+) -> dict[str, Any]:
+    """手动触发会话上下文压缩（/compact HTTP 版），保护长对话 Prefix KV Cache。"""
+    try:
+        conv = get_conversation(identity.user_id, conversation_id)
+    except SandboxViolation as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if conv is None:
+        raise HTTPException(status_code=404, detail="会话不存在")
+    try:
+        async with conversation_generation_guard(identity.user_id, conversation_id):
+            result = await compact_conversation(
+                identity.user_id,
+                conversation_id,
+                keep_recent=keep_recent,
+            )
+    except ConversationBusyError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return {"ok": True, **result}
 
 
 @app.delete("/agent/conversations/{conversation_id}")

@@ -203,6 +203,7 @@ async def append_message(
     client_message_id: str | None = None,
     elapsed_ms: int | None = None,
     usage: dict[str, Any] | None = None,
+    trace_id: str | None = None,
 ) -> dict[str, Any]:
     """向单会话 JSONL 追加消息，并更新 index.json 计数与活跃时间。
 
@@ -246,6 +247,8 @@ async def append_message(
             "usage": usage or None,
             "createdAt": now,
         }
+        if trace_id is not None:
+            msg["traceId"] = trace_id
 
         path = _jsonl_path(user_id, clean_id)
         path.parent.mkdir(parents=True, exist_ok=True)

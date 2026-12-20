@@ -9,7 +9,8 @@
 
 import json
 import re
-from dataclasses import dataclass
+import time
+from dataclasses import dataclass, field
 from typing import Any
 
 from ..auth import UserIdentity
@@ -50,11 +51,17 @@ SHOP_TRIGGER_PATTERN = SHOP_KEYWORD_PATTERN
 
 @dataclass
 class ToolExecResult:
-    """单次工具执行的统一返回。"""
+    """单次工具执行的统一返回（含观测元数据，默认值保证旧调用兼容）。"""
 
     output_json: str
     notice: dict[str, Any] | None = None
     action_card: dict[str, Any] | None = None
+    exec_ms: int = 0
+    status: str = "ok"
+    result_bytes: int = 0
+    rag_trace: dict[str, Any] | None = None
+    hook: dict[str, Any] | None = None
+    error: str | None = None
 
 
 def _fn(name: str, description: str, properties: dict[str, Any], required: list[str] | None = None) -> dict[str, Any]:
@@ -330,16 +337,39 @@ async def dispatch_tool(
     turn_sport_seconds: dict[str, int] | None = None,
 ) -> ToolExecResult:
     """统一分发工具调用，把异常转换成结构化 JSON 回灌给模型。"""
+    started = time.perf_counter()
     args = arguments if isinstance(arguments, dict) else {}
     notice: dict[str, Any] | None = None
     card: dict[str, Any] | None = None
+    rag_trace: dict[str, Any] | None = None
+    rag_latency_ms: float = 0.0
+
+    def _elapsed() -> int:
+        return int((time.perf_counter() - started) * 1000)
 
     # 物理权限与无痕二次硬守门（防止模型幻觉调用被裁剪掉的工具）
     memory_tool_names = {"get_coach_snapshot", "read_note", "search_notes", "save_note", "forget_note", "update_plan", "propose_health_update"}
     if incognito and name in memory_tool_names:
-        return ToolExecResult(json.dumps({"error": "当前处于无痕模式，禁止读写个人档案与记忆"}, ensure_ascii=False))
+        detail = "无痕模式禁止读写个人档案与记忆"
+        return ToolExecResult(
+            json.dumps({"error": detail}, ensure_ascii=False),
+            exec_ms=_elapsed(),
+            status="blocked",
+            result_bytes=len(json.dumps({"error": detail}, ensure_ascii=False).encode("utf-8")),
+            hook={"verdict": "block", "rule": "incognito_guard", "detail": detail},
+            error=detail,
+        )
     if name == "admin_audit_overview" and not identity.is_admin:
-        return ToolExecResult(json.dumps({"error": "无管理员权限，拒绝调用后台工具"}, ensure_ascii=False))
+        detail = "无管理员权限，拒绝调用后台工具"
+        payload = json.dumps({"error": detail}, ensure_ascii=False)
+        return ToolExecResult(
+            payload,
+            exec_ms=_elapsed(),
+            status="blocked",
+            result_bytes=len(payload.encode("utf-8")),
+            hook={"verdict": "block", "rule": "admin_guard", "detail": detail},
+            error=detail,
+        )
 
     try:
         if name == "get_coach_snapshot":
@@ -372,7 +402,15 @@ async def dispatch_tool(
                 turn_sport_seconds=turn_sport_seconds,
             )
         elif name == "search_knowledge":
-            data = search_knowledge(str(args.get("query") or ""))
+            _rag_start = time.perf_counter()
+            data = search_knowledge(
+                str(args.get("query") or ""),
+                user_id=identity.user_id,
+                incognito=incognito,
+            )
+            rag_latency_ms = (time.perf_counter() - _rag_start) * 1000.0
+            if isinstance(data, dict):
+                rag_trace = {**data, "_latency_ms": round(rag_latency_ms, 2)}
         elif name == "read_note":
             data = await tool_read_note(identity, str(args.get("slug") or ""))
         elif name == "search_notes":
@@ -452,8 +490,31 @@ async def dispatch_tool(
     except Exception as exc:
         data = {"error": f"工具执行异常：{exc}"}
 
+    status = "ok"
+    hook: dict[str, Any] | None = None
+    error: str | None = None
+    if isinstance(data, dict):
+        if data.get("blocked") is True:
+            status = "blocked"
+            rule = data.get("rule") or (
+                "check_plan_against_health" if name == "update_plan" else "check_sport_record_batch"
+            )
+            detail = str(data.get("detail") or data.get("reason") or data.get("error") or "")[:240]
+            hook = {"verdict": "block", "rule": rule, "detail": detail}
+            error = detail
+        elif isinstance(data.get("error"), str) and len(data) <= 2:
+            status = "error"
+            error = str(data["error"])[:240]
+
+    output_json = json.dumps(data, ensure_ascii=False, default=str)[:6000]
     return ToolExecResult(
-        output_json=json.dumps(data, ensure_ascii=False, default=str)[:6000],
+        output_json=output_json,
         notice=notice,
         action_card=card,
+        exec_ms=_elapsed(),
+        status=status,
+        result_bytes=len(output_json.encode("utf-8")),
+        rag_trace=rag_trace,
+        hook=hook,
+        error=error,
     )

@@ -22,7 +22,9 @@ from ..engine.hooks import validate_note_content
 from .conv_store import get_conversation, list_conversations, list_messages
 from .health_store import add_proposal, read_health
 from .memory_store import (
+    get_daily_extract_count,
     get_extract_watermark,
+    increment_daily_extract_count,
     read_index,
     record_session_summary,
     retire_note,
@@ -157,6 +159,11 @@ async def extract_session_stage1(
     stage1_path = safe_join(user_id, "_stage1", f"{conv_id}.json")
     if not conv or conv.get("incognito") or stage1_path.exists():
         return None
+    today_str = utcnow().strftime("%Y-%m-%d")
+    daily_limit = max(1, int(settings.memory_daily_max_extractions_per_user))
+    if get_daily_extract_count(user_id, today_str) >= daily_limit:
+        logger.info("后台记忆抽取达到当日配额上限 user=%s limit=%s", user_id, daily_limit)
+        return None
     msgs = list_messages(user_id, conv_id, after_seq=watermark, limit=60,
                          oldest_first=True, exclude_private=True)
     if not msgs:
@@ -201,6 +208,7 @@ async def extract_session_stage1(
     if candidates:
         atomic_write_json(stage1_path, {"conversationId": conv_id, "until": max_seq, "candidates": candidates})
     await set_extract_watermark(user_id, conv_id, max_seq)
+    await increment_daily_extract_count(user_id, today_str)
     return {"candidates": candidates, "session_summary": summary}
 
 

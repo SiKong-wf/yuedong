@@ -210,3 +210,66 @@ async def test_action_ticket_idempotency_for_sport_record_and_health(user_identi
     hydrated = hydrate_messages_action_cards(user_identity.user_id, stale_messages)
     assert hydrated[0]["actionCards"][0]["status"] == "succeeded"
     assert "已完成 2 条运动打卡" in hydrated[0]["actionCards"][0]["result"]["message"]
+
+
+async def test_plan_hook_blocks_synonym_variants_and_transition_clauses(user_identity: UserIdentity):
+    """验证同义高冲击动作族与转折句拆分拦截，且不误拦安全替代动作。"""
+    await save_health(
+        user_identity.user_id,
+        conditions=[
+            {
+                "part": "左膝",
+                "description": "半月板磨损",
+                "forbidden_actions": ["深蹲", "跳绳"],
+                "safe_alternatives": ["游泳", "靠墙静蹲"],
+            }
+        ],
+    )
+
+    # 1. 禁深蹲 -> 同族变体“保加利亚分腿蹲”被拦
+    b1, _ = await tool_update_plan(
+        user_identity,
+        title="下肢训练",
+        items=[{"day": "周二", "sport": "保加利亚分腿蹲", "target_min": 25}],
+    )
+    assert b1.get("blocked") is True
+
+    # 2. 转折句绕过：前半句“不要深蹲”含否定词，后半句“改为波比跳”命中跳绳/跳跃族 -> 必须拦截
+    b2, _ = await tool_update_plan(
+        user_identity,
+        title="有氧替代",
+        items=[{"day": "周三", "sport": "居家训练", "target_min": 20, "note": "不要深蹲改为波比跳"}],
+    )
+    assert b2.get("blocked") is True
+
+    # 3. 合规替代（靠墙静蹲 + 游泳）放行
+    ok, notice = await tool_update_plan(
+        user_identity,
+        title="护膝合规课表",
+        items=[{"day": "周三", "sport": "游泳", "target_min": 30, "note": "避免深蹲，改为靠墙静蹲热身"}],
+    )
+    assert ok.get("saved") is True and notice is not None
+
+
+async def test_count_distinct_duration_mentions_and_completeness_warning(user_identity: UserIdentity):
+    from app.engine.hooks import count_distinct_duration_mentions
+
+    assert count_distinct_duration_mentions("今天跑步30分钟，游泳40分钟") == 2
+    assert count_distinct_duration_mentions("今天跑步1小时30分钟") == 1
+    assert count_distinct_duration_mentions("一共运动7小时，上午跑步3小时，下午游泳4小时") == 2
+
+    gw = FakeGatewayClient(
+        {
+            ("GET", "/api/sport/my-types"): [{"id": 1, "name": "跑步", "icon": "🏃"}],
+            ("GET", "/api/points/today"): {"totalPoints": 0, "items": [{"type": 1, "points": 0, "maxPoints": 100}]},
+        }
+    )
+    res, card = await propose_sport_record(
+        user_identity,
+        action="create",
+        items=[{"sport_name": "跑步", "minutes": 30}],
+        gw=gw,
+        user_message="帮我打卡今天跑步30分钟，游泳40分钟",
+    )
+    assert card is not None
+    assert "completenessWarning" in res

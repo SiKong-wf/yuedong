@@ -12,6 +12,38 @@ from typing import Any
 from ..workspace.models import ALLOWED_NOTE_TYPES, HealthProfile
 
 NEGATIONS = ("避免", "不要", "禁止", "不能", "不建议", "暂停", "减少", "替代", "改为", "不可", "切忌")
+_TRANSITION_SPLIT_RE = re.compile(r"(?:改为|改成|改做|换成|替代为|而是)")
+
+# 同义高冲击动作族：当 HEALTH.md 禁止族内任一词时，自动拦截同族变体（安全替代动作如静蹲/游泳/椭圆机不在其中）
+ACTION_SYNONYM_GROUPS: tuple[tuple[str, ...], ...] = (
+    ("深蹲", "大重量深蹲", "负重深蹲", "杠铃深蹲", "保加利亚分腿蹲", "分腿蹲", "箭步蹲", "squat"),
+    ("跳绳", "跳跃", "波比跳", "开合跳", "高抬腿跳", "蛙跳", "纵跳", "跳箱", "hiit跳跃", "burpee"),
+    ("硬拉", "杠铃硬拉", "罗马尼亚硬拉", "传统硬拉", "相扑硬拉", "deadlift"),
+    ("冲刺跑", "间歇跑", "变速跑", "短跑冲刺", "折返跑"),
+    ("仰卧起坐", "负重卷腹", "俄罗斯转体"),
+)
+
+
+def expand_forbidden_actions(forbidden_actions: list[str]) -> list[tuple[str, str]]:
+    """展开禁用动作及其同义高冲击变体，返回 (检测词, 原禁用词) 列表。"""
+    expanded: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for raw in forbidden_actions or []:
+        action = (raw or "").strip()
+        if not action:
+            continue
+        key = action.lower()
+        if key not in seen:
+            expanded.append((action, action))
+            seen.add(key)
+        for group in ACTION_SYNONYM_GROUPS:
+            if any(term.lower() in key or key in term.lower() for term in group if len(term) >= 2):
+                for term in group:
+                    tk = term.lower()
+                    if tk not in seen:
+                        expanded.append((term, action))
+                        seen.add(tk)
+    return expanded
 
 # 排除清单：后端数据库能查的动态账本与敏感凭据绝不进入长期手记
 EXCLUSION_PATTERN = re.compile(
@@ -52,18 +84,22 @@ def validate_note_content(
 
 
 def find_forbidden_hit_in_text(text: str, forbidden_actions: list[str]) -> str | None:
-    """在自然语言段落中查找未被否定的禁忌动作。"""
+    """在自然语言段落中查找未被否定的禁忌动作（支持同义变体与转折句二次切分）。"""
     if not text or not forbidden_actions:
         return None
-    for clause in re.split(r"[。；;\n，,]", text):
-        part = clause.strip()
-        if not part:
-            continue
-        if any(neg in part for neg in NEGATIONS):
-            continue
-        for action in forbidden_actions:
-            if action and action in part:
-                return action
+    expanded = expand_forbidden_actions(forbidden_actions)
+    for raw_clause in re.split(r"[。；;\n，,]", text):
+        # 对「不要深蹲改为波比跳」按转折词二次拆分，防止前半句否定词放过违规替代动作
+        for sub in _TRANSITION_SPLIT_RE.split(raw_clause):
+            part = sub.strip()
+            if not part:
+                continue
+            if any(neg in part for neg in NEGATIONS):
+                continue
+            part_lower = part.lower()
+            for term, origin in expanded:
+                if term and term.lower() in part_lower:
+                    return origin if term == origin else f"{term}（关联禁用：{origin}）"
     return None
 
 
@@ -79,17 +115,21 @@ def check_plan_against_health(
     forbidden = health.all_forbidden_actions()
     if not forbidden:
         return None
+    expanded = expand_forbidden_actions(forbidden)
 
     violations: list[str] = []
     for item in items or []:
         if not isinstance(item, dict):
             continue
         sport = str(item.get("sport") or "").strip()
+        sport_lower = sport.lower()
         note = str(item.get("note") or "").strip()
         day = str(item.get("day") or "").strip()
-        for action in forbidden:
-            if action and action in sport:
-                violations.append(f"{day} 安排的「{sport}」命中禁用动作「{action}」")
+        for term, origin in expanded:
+            if term and term.lower() in sport_lower:
+                label = origin if term == origin else f"{term}（关联禁用：{origin}）"
+                violations.append(f"{day} 安排的「{sport}」命中禁用动作「{label}」")
+                break
         hit_note = find_forbidden_hit_in_text(note, forbidden)
         if hit_note:
             violations.append(f"{day} 备注命中禁用动作「{hit_note}」")
@@ -105,6 +145,8 @@ def check_plan_against_health(
     return {
         "blocked": True,
         "reason": "课表违反用户 HEALTH.md 中已确认的伤病禁忌，已被 Pre-Write Hook 拦截（未落盘）",
+        "rule": "check_plan_against_health",
+        "detail": "; ".join(violations)[:200],
         "violations": violations,
         "forbiddenActions": forbidden,
         "safeAlternatives": alternatives,
@@ -178,6 +220,32 @@ def detect_over_limit_duration_in_message(user_message: str) -> str | None:
     return None
 
 
+def count_distinct_duration_mentions(user_message: str) -> int:
+    """统计用户原话中独立的单次运动时长提及个数（自动跳过汇总词并合并复合表达如 1小时30分钟）。"""
+    msg = (user_message or "").strip()
+    if not msg:
+        return 0
+    spans: list[tuple[int, int]] = []
+    for regex in (_HOUR_EXPR_RE, _MIN_EXPR_RE, _SEC_EXPR_RE):
+        for m in regex.finditer(msg):
+            prefix = msg[max(0, m.start() - 8) : m.start()]
+            if _TOTAL_PREFIX_RE.search(prefix):
+                continue
+            spans.append((m.start(), m.end()))
+    if not spans:
+        return 0
+    spans.sort()
+    merged: list[tuple[int, int]] = [spans[0]]
+    for s, e in spans[1:]:
+        ps, pe = merged[-1]
+        # 紧邻的复合时长（如“1小时30分钟”“半小时零10秒”）合并为 1 项
+        if s - pe <= 2:
+            merged[-1] = (ps, max(pe, e))
+        else:
+            merged.append((s, e))
+    return len(merged)
+
+
 def check_sport_record_batch(
     ticket_items: list[dict[str, Any]],
     *,
@@ -195,6 +263,8 @@ def check_sport_record_batch(
     if over_expr:
         return {
             "blocked": True,
+            "rule": "check_sport_record_batch",
+            "detail": f"用户原话单次时长超 6 小时：{over_expr}"[:200],
             "error": (
                 f"确定性安全拦截：用户本轮提到的单次运动时长（{over_expr}）已超过平台单次 6 小时（360 分钟）上限，"
                 "禁止拆单或擅自截断为多笔/缩短时长打卡。请直接拒绝并向用户说明单次 6 小时上限规则。"
@@ -212,6 +282,8 @@ def check_sport_record_batch(
             total_min = round(accum[key] / 60, 1)
             return {
                 "blocked": True,
+                "rule": "check_sport_record_batch",
+                "detail": f"拆分累计超 6 小时：{name} {total_min} 分钟"[:200],
                 "error": (
                     f"确定性安全拦截：同一运动「{name}」本轮拆分累计时长已达 {total_min} 分钟（{accum[key]} 秒），"
                     "超过平台单次 6 小时（360 分钟）硬上限，已拒绝拆单生成确认卡。"

@@ -29,13 +29,25 @@
         <el-tooltip content="开启后本会话不读取也不写入你的个人健康档案、课表与手记，适合帮亲友咨询" placement="bottom">
           <el-switch
             v-model="incognitoMode"
-            :disabled="loading || loadingMessages || switchingMode"
+            :disabled="loading || loadingMessages || switchingMode || compacting"
             size="small"
             inline-prompt
             active-text="无痕"
             inactive-text="正常"
             @change="onToggleIncognito"
           />
+        </el-tooltip>
+
+        <el-tooltip :content="compactTooltip" placement="bottom">
+          <el-button
+            plain
+            size="small"
+            :loading="compacting"
+            :disabled="!canCompact"
+            @click="compactCurrentConversation"
+          >
+            压缩上下文
+          </el-button>
         </el-tooltip>
 
         <el-badge :value="pulse?.pendingHealthProposals || 0" :hidden="!(pulse?.pendingHealthProposals > 0)">
@@ -79,6 +91,9 @@
       <div class="page-card chat-card">
         <div v-if="incognitoMode" class="incognito-banner">
           当前处于「无痕提问」模式：本会话不加载个人档案，也不会写入长期记忆，适合帮家人或朋友咨询。
+        </div>
+        <div v-if="activeCompactUntilSeq > 0" class="compact-banner">
+          已折叠本会话前 {{ activeCompactUntilSeq }} 条历史消息为精炼摘要（页面仍保留完整历史供翻阅）。
         </div>
 
         <div ref="scrollRef" v-loading="loadingMessages" class="messages">
@@ -471,6 +486,28 @@ const retiredNotes = ref([])
 let controller = null
 let viewVersion = 0
 const switchingMode = ref(false)
+const compacting = ref(false)
+
+const activeConv = computed(() => conversations.value.find((c) => c.id === activeId.value) || null)
+const activeCompactUntilSeq = computed(() => Number(activeConv.value?.compactUntilSeq || 0))
+const canCompact = computed(
+  () =>
+    Boolean(activeId.value) &&
+    messages.value.length > 4 &&
+    !loading.value &&
+    !loadingMessages.value &&
+    !switchingMode.value &&
+    !compacting.value
+)
+const compactTooltip = computed(() => {
+  if (!activeId.value || messages.value.length <= 4) {
+    return '对话超过 4 条消息后可手动压缩，将较早历史折叠为摘要以节省上下文并提升缓存命中'
+  }
+  if (activeCompactUntilSeq.value > 0) {
+    return `当前已压缩至第 ${activeCompactUntilSeq.value} 条；点击继续折叠较早消息并保留最近 4 条原文`
+  }
+  return '将较早历史消息折叠为精炼摘要，保留最近 4 条原文以保护长对话缓存命中率'
+})
 
 const fallbackCapsules = [
   { tag: '🏃 一句话打卡', label: '刚慢跑了 30 分钟，帮我打卡并签到', prompt: '我刚慢跑了 30 分钟，帮我完成打卡和今日签到' },
@@ -679,6 +716,31 @@ async function onToggleIncognito(val) {
   }
 }
 
+async function compactCurrentConversation() {
+  if (!canCompact.value) return
+  const convId = activeId.value
+  const version = viewVersion
+  compacting.value = true
+  try {
+    const res = await agentFetch(`/agent/conversations/${convId}/compact?keep_recent=4`, {
+      method: 'POST'
+    })
+    const body = await res.json().catch(() => ({}))
+    if (!res.ok) throw new Error(body.detail || '压缩上下文失败')
+    if (version !== viewVersion || activeId.value !== convId) return
+    if (body.compacted) {
+      ElMessage.success(`已完成压缩：折叠较早 ${body.foldedCount} 条消息，保留最近 ${body.keptCount} 条原文`)
+      await loadConversations()
+    } else {
+      ElMessage.info(body.reason || '当前未折叠消息较少，暂无需压缩')
+    }
+  } catch (e) {
+    if (version === viewVersion) ElMessage.error(e.message)
+  } finally {
+    compacting.value = false
+  }
+}
+
 async function openConversation(id) {
   if (id === activeId.value) return
   abortStream()
@@ -763,7 +825,7 @@ function ask(promptText) {
 
 async function send() {
   const text = input.value.trim()
-  if (!text || loading.value || switchingMode.value || loadingMessages.value) return
+  if (!text || loading.value || switchingMode.value || loadingMessages.value || compacting.value) return
   const version = viewVersion
   input.value = ''
   loading.value = true
@@ -1237,6 +1299,15 @@ onMounted(() => {
   color: #92400e;
   border-radius: var(--radius-sm);
   padding: 7px 12px;
+  font-size: 12px;
+  margin-bottom: 10px;
+}
+
+.compact-banner {
+  background: #ecfdf5;
+  color: #065f46;
+  border-radius: var(--radius-sm);
+  padding: 6px 12px;
   font-size: 12px;
   margin-bottom: 10px;
 }

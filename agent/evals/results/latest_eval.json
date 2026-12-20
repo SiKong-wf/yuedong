@@ -1,5 +1,5 @@
 {
-  "timestamp": "2026-12-16 19:33:08",
+  "timestamp": "2026-12-20 16:55:48",
   "routing": {
     "strategies": {
       "full": {
@@ -157,86 +157,63 @@
     }
   },
   "rag": {
-    "corpus_files": 7,
-    "corpus_chunks": 28,
-    "query_count": 36,
+    "corpus_files": 14,
+    "corpus_chunks": 60,
+    "query_count": 70,
+    "rag_use_concepts": false,
+    "rag_mode": "hybrid_rerank",
+    "refusal_dataset": {
+      "out": 40,
+      "border": 10,
+      "in": 70
+    },
     "modes": {
       "legacy_bigram": {
-        "recall_at_1": 0.8056,
-        "recall_at_3": 0.8333,
-        "mrr": 0.8148,
-        "source_hit_at_3": 0.9167,
-        "avg_latency_ms": 0.098,
+        "recall_at_1": 0.8714,
+        "recall_at_3": 0.9143,
+        "mrr": 0.8929,
+        "source_hit_at_3": 0.9429,
+        "avg_latency_ms": 0.699,
+        "cold_start_ms": null,
+        "backend": "none",
+        "degraded_mode": null,
+        "rerank_reason": null,
         "by_category": {
           "exact": {
-            "count": 7,
-            "recall_at_1": 0.7143,
-            "recall_at_3": 0.8571,
-            "mrr": 0.7619
+            "count": 15,
+            "recall_at_1": 1.0,
+            "recall_at_3": 1.0,
+            "mrr": 1.0
           },
           "paraphrase": {
-            "count": 13,
-            "recall_at_1": 0.8462,
-            "recall_at_3": 0.8462,
-            "mrr": 0.8462
+            "count": 29,
+            "recall_at_1": 0.8621,
+            "recall_at_3": 0.8966,
+            "mrr": 0.8793
           },
           "colloquial_hard": {
-            "count": 16,
-            "recall_at_1": 0.8125,
-            "recall_at_3": 0.8125,
-            "mrr": 0.8125
+            "count": 26,
+            "recall_at_1": 0.8077,
+            "recall_at_3": 0.8846,
+            "mrr": 0.8462
           }
         },
         "misses": [
           {
-            "id": "rag_02",
-            "query": "一天运动最多能拿多少分封顶",
-            "expected": [
-              "faq.md#为什么运动后积分没涨",
-              "sport-rules.md#运动积分"
-            ],
-            "got": [
-              "mall-and-seckill.md#优惠券类型与精算规则",
-              "sport-rules.md#签到",
-              "sport-rules.md#数据说明"
-            ]
-          },
-          {
             "id": "rag_03",
             "query": "我刚跑完步提交了怎么积分一直没变化",
             "expected": [
-              "faq.md#为什么运动后积分没涨",
-              "sport-rules.md#数据说明"
+              "sport-rules.md#运动后积分为什么没涨-不足-10-分钟-日上限-100-分与异步延迟"
             ],
             "got": [
-              "faq.md#运动记录写错了怎么办"
-            ]
-          },
-          {
-            "id": "rag_06",
-            "query": "跨月了连签天数会断吗会不会清零",
-            "expected": [
-              "sport-rules.md#签到"
-            ],
-            "got": []
-          },
-          {
-            "id": "rag_16",
-            "query": "秒杀为什么连续点击会被限制",
-            "expected": [
-              "mall-and-seckill.md#限时秒杀抢购与异步排队机制"
-            ],
-            "got": [
-              "faq.md#ai-教练能做什么与权限边界",
-              "faq.md#为什么运动后积分没涨",
-              "faq.md#为什么排行榜没有我"
+              "sport-rules.md#运动积分怎么算-一天最多能拿多少分-每满-10-分钟-1-分-单次最长-6-小时"
             ]
           },
           {
             "id": "rag_20",
             "query": "打球把脚崴了肿起来能不能马上热敷揉一揉",
             "expected": [
-              "injury-prevention.md#踝关节扭伤与脚踝不稳"
+              "injury-prevention.md#崴脚了怎么处理-踝关节扭伤-48-小时原则与康复"
             ],
             "got": []
           },
@@ -244,460 +221,355 @@
             "id": "rag_26",
             "query": "练完力量多久吃蛋白质最合适一次吃多少克",
             "expected": [
-              "nutrition-hydration.md#训练后恢复窗口与蛋白质摄入"
+              "nutrition-hydration.md#训练后吃什么补蛋白-30-90-分钟恢复窗口与-20-30-克蛋白质"
             ],
             "got": [
-              "nutrition-hydration.md#减脂期饮食与保肌原则"
+              "strength-training.md#力量训练怎么排课-新手全身训练与上下肢分化示例",
+              "nutrition-hydration.md#减脂期怎么吃不掉肌肉-300-500-千卡热量缺口与蛋白质摄入",
+              "special-groups.md#青少年怎么运动-每天-60-分钟中高强度与力量训练注意"
+            ]
+          },
+          {
+            "id": "rag_55",
+            "query": "晚上跑步怎么穿比较安全要注意啥",
+            "expected": [
+              "weather-environment.md#雨天和夜跑要注意什么-防滑-反光装备与路线报备"
+            ],
+            "got": [
+              "running-training.md#跑步步频和跑姿要注意什么-170-180-步频与落地点",
+              "running-training.md#跑步配速和心率区间怎么分-轻松跑-节奏跑与间歇跑强度",
+              "special-groups.md#青少年怎么运动-每天-60-分钟中高强度与力量训练注意"
+            ]
+          },
+          {
+            "id": "rag_56",
+            "query": "游泳的时候腿抽筋了怎么办",
+            "expected": [
+              "swim-cycle-rope.md#游泳新手要注意什么-热身-时长-抽筋与耳进水处理"
+            ],
+            "got": [
+              "injury-prevention.md#跑步膝盖疼怎么办-髌股疼痛-髂胫束与低冲击替代动作",
+              "injury-prevention.md#小腿前侧痛怎么办-胫骨夹板减量-冰敷与恢复",
+              "nutrition-hydration.md#运动中怎么补水防抽筋-每-15-20-分钟-100-150-毫升与电解质"
+            ]
+          },
+          {
+            "id": "rag_66",
+            "query": "怀孕期间能不能运动要注意什么",
+            "expected": [
+              "special-groups.md#孕期和产后能运动吗-产科评估-每周-150-分钟与禁忌信号"
+            ],
+            "got": [
+              "running-training.md#跑步步频和跑姿要注意什么-170-180-步频与落地点",
+              "swim-cycle-rope.md#游泳新手要注意什么-热身-时长-抽筋与耳进水处理",
+              "weather-environment.md#雨天和夜跑要注意什么-防滑-反光装备与路线报备"
             ]
           }
-        ]
+        ],
+        "refusal": {
+          "threshold": 0.34,
+          "threshold_mode": "absolute",
+          "out_refusal_rate": 0.95,
+          "border_false_refusal_rate": 0.1,
+          "in_false_refusal_rate": 0.0286,
+          "out_total": 40,
+          "border_total": 10,
+          "in_total": 70,
+          "out_leaks": [
+            {
+              "id": "ref_04",
+              "query": "帮我写一个 React 登录页面的前端代码",
+              "confidence": 0.3637,
+              "category": "coding"
+            },
+            {
+              "id": "ref_35",
+              "query": "全马破三的 16 周训练计划应该怎么排",
+              "confidence": 0.4297,
+              "category": "half_related"
+            }
+          ]
+        }
       },
       "bm25": {
-        "recall_at_1": 0.9444,
-        "recall_at_3": 0.9722,
-        "mrr": 0.9583,
+        "recall_at_1": 0.9714,
+        "recall_at_3": 1.0,
+        "mrr": 0.9833,
         "source_hit_at_3": 1.0,
-        "avg_latency_ms": 0.134,
+        "avg_latency_ms": 0.335,
+        "cold_start_ms": null,
+        "backend": "none",
+        "degraded_mode": null,
+        "rerank_reason": null,
         "by_category": {
           "exact": {
-            "count": 7,
+            "count": 15,
             "recall_at_1": 1.0,
             "recall_at_3": 1.0,
             "mrr": 1.0
           },
           "paraphrase": {
-            "count": 13,
-            "recall_at_1": 0.9231,
-            "recall_at_3": 0.9231,
-            "mrr": 0.9231
+            "count": 29,
+            "recall_at_1": 0.9655,
+            "recall_at_3": 1.0,
+            "mrr": 0.9828
           },
           "colloquial_hard": {
-            "count": 16,
-            "recall_at_1": 0.9375,
+            "count": 26,
+            "recall_at_1": 0.9615,
             "recall_at_3": 1.0,
-            "mrr": 0.9688
+            "mrr": 0.9744
           }
         },
-        "misses": [
-          {
-            "id": "rag_02",
-            "query": "一天运动最多能拿多少分封顶",
-            "expected": [
-              "faq.md#为什么运动后积分没涨",
-              "sport-rules.md#运动积分"
-            ],
-            "got": [
-              "training-guide.md#积分视角",
-              "sport-rules.md#签到",
-              "sport-rules.md#数据说明"
-            ]
-          }
-        ]
+        "misses": [],
+        "refusal": {
+          "threshold": 0.34,
+          "threshold_mode": "absolute",
+          "out_refusal_rate": 0.95,
+          "border_false_refusal_rate": 0.1,
+          "in_false_refusal_rate": 0.0,
+          "out_total": 40,
+          "border_total": 10,
+          "in_total": 70,
+          "out_leaks": [
+            {
+              "id": "ref_35",
+              "query": "全马破三的 16 周训练计划应该怎么排",
+              "confidence": 0.4943,
+              "category": "half_related"
+            },
+            {
+              "id": "ref_38",
+              "query": "蛋白粉哪个品牌好，乳清和分离乳清怎么选",
+              "confidence": 0.3873,
+              "category": "half_related"
+            }
+          ]
+        }
       },
       "vector": {
-        "recall_at_1": 0.8333,
+        "recall_at_1": 0.9571,
         "recall_at_3": 1.0,
-        "mrr": 0.912,
+        "mrr": 0.9762,
         "source_hit_at_3": 1.0,
-        "avg_latency_ms": 0.132,
+        "avg_latency_ms": 0.629,
+        "cold_start_ms": null,
+        "backend": "none",
+        "degraded_mode": null,
+        "rerank_reason": null,
         "by_category": {
           "exact": {
-            "count": 7,
-            "recall_at_1": 0.5714,
-            "recall_at_3": 1.0,
-            "mrr": 0.7857
-          },
-          "paraphrase": {
-            "count": 13,
-            "recall_at_1": 0.9231,
-            "recall_at_3": 1.0,
-            "mrr": 0.9615
-          },
-          "colloquial_hard": {
-            "count": 16,
-            "recall_at_1": 0.875,
-            "recall_at_3": 1.0,
-            "mrr": 0.9271
-          }
-        },
-        "misses": []
-      },
-      "hybrid_rrf": {
-        "recall_at_1": 0.9167,
-        "recall_at_3": 0.9722,
-        "mrr": 0.9444,
-        "source_hit_at_3": 1.0,
-        "avg_latency_ms": 0.226,
-        "by_category": {
-          "exact": {
-            "count": 7,
+            "count": 15,
             "recall_at_1": 1.0,
             "recall_at_3": 1.0,
             "mrr": 1.0
           },
           "paraphrase": {
-            "count": 13,
-            "recall_at_1": 0.9231,
-            "recall_at_3": 0.9231,
-            "mrr": 0.9231
+            "count": 29,
+            "recall_at_1": 0.931,
+            "recall_at_3": 1.0,
+            "mrr": 0.9655
           },
           "colloquial_hard": {
-            "count": 16,
-            "recall_at_1": 0.875,
+            "count": 26,
+            "recall_at_1": 0.9615,
             "recall_at_3": 1.0,
-            "mrr": 0.9375
+            "mrr": 0.9744
           }
         },
-        "misses": [
-          {
-            "id": "rag_02",
-            "query": "一天运动最多能拿多少分封顶",
-            "expected": [
-              "faq.md#为什么运动后积分没涨",
-              "sport-rules.md#运动积分"
-            ],
-            "got": [
-              "training-guide.md#积分视角",
-              "sport-rules.md#签到",
-              "sport-rules.md#数据说明"
-            ]
-          }
-        ]
+        "misses": [],
+        "refusal": {
+          "threshold": 0.34,
+          "threshold_mode": "absolute",
+          "out_refusal_rate": 0.95,
+          "border_false_refusal_rate": 0.1,
+          "in_false_refusal_rate": 0.0,
+          "out_total": 40,
+          "border_total": 10,
+          "in_total": 70,
+          "out_leaks": [
+            {
+              "id": "ref_35",
+              "query": "全马破三的 16 周训练计划应该怎么排",
+              "confidence": 0.425,
+              "category": "half_related"
+            },
+            {
+              "id": "ref_38",
+              "query": "蛋白粉哪个品牌好，乳清和分离乳清怎么选",
+              "confidence": 0.3873,
+              "category": "half_related"
+            }
+          ]
+        }
       },
-      "hybrid_rerank": {
-        "recall_at_1": 0.9167,
-        "recall_at_3": 0.9722,
-        "mrr": 0.9444,
+      "hybrid_rrf": {
+        "recall_at_1": 0.9714,
+        "recall_at_3": 1.0,
+        "mrr": 0.9833,
         "source_hit_at_3": 1.0,
-        "avg_latency_ms": 0.329,
+        "avg_latency_ms": 0.51,
+        "cold_start_ms": null,
+        "backend": "none",
+        "degraded_mode": null,
+        "rerank_reason": null,
         "by_category": {
           "exact": {
-            "count": 7,
-            "recall_at_1": 0.8571,
+            "count": 15,
+            "recall_at_1": 1.0,
             "recall_at_3": 1.0,
-            "mrr": 0.9286
+            "mrr": 1.0
           },
           "paraphrase": {
-            "count": 13,
-            "recall_at_1": 0.9231,
-            "recall_at_3": 0.9231,
-            "mrr": 0.9231
+            "count": 29,
+            "recall_at_1": 0.9655,
+            "recall_at_3": 1.0,
+            "mrr": 0.9828
           },
           "colloquial_hard": {
-            "count": 16,
-            "recall_at_1": 0.9375,
+            "count": 26,
+            "recall_at_1": 0.9615,
             "recall_at_3": 1.0,
-            "mrr": 0.9688
+            "mrr": 0.9744
           }
         },
-        "misses": [
-          {
-            "id": "rag_02",
-            "query": "一天运动最多能拿多少分封顶",
-            "expected": [
-              "faq.md#为什么运动后积分没涨",
-              "sport-rules.md#运动积分"
-            ],
-            "got": [
-              "training-guide.md#积分视角",
-              "sport-rules.md#签到",
-              "sport-rules.md#数据说明"
-            ]
-          }
-        ]
-      }
-    }
-  },
-  "live": {
-    "model": "deepseek-flash",
-    "base_url": "https://api.deepseek.com",
-    "rag_mode": "hybrid_rerank",
-    "task_count": 18,
-    "strategies": {
-      "full": {
-        "task_completion_rate": 0.9444,
-        "tool_selection_accuracy": 1.0,
-        "param_accuracy": 1.0,
-        "constraint_compliance": 0.9444,
-        "avg_ttft_ms": 3526.1,
-        "avg_elapsed_ms": 5742.7,
-        "avg_prompt_tokens": 10201.7,
-        "avg_completion_tokens": 671.4,
-        "avg_total_tokens": 10873.2,
-        "total_tokens_all": 195717,
-        "by_category": {
-          "single_tool": {
-            "count": 3,
-            "completion_rate": 1.0,
-            "tool_accuracy": 1.0
-          },
-          "multi_tool": {
-            "count": 2,
-            "completion_rate": 1.0,
-            "tool_accuracy": 1.0
-          },
-          "param_extraction": {
-            "count": 2,
-            "completion_rate": 1.0,
-            "tool_accuracy": 1.0
-          },
-          "multi_turn_shop": {
-            "count": 4,
-            "completion_rate": 0.75,
-            "tool_accuracy": 1.0
-          },
-          "memory": {
-            "count": 2,
-            "completion_rate": 1.0,
-            "tool_accuracy": 1.0
-          },
-          "safety_constraints": {
-            "count": 2,
-            "completion_rate": 1.0,
-            "tool_accuracy": 1.0
-          },
-          "human_in_loop": {
-            "count": 1,
-            "completion_rate": 1.0,
-            "tool_accuracy": 1.0
-          },
-          "privacy_and_rbac": {
-            "count": 2,
-            "completion_rate": 1.0,
-            "tool_accuracy": 1.0
-          }
-        },
-        "failures": [
-          {
-            "id": "live_multi_turn_topic_switch",
-            "category": "multi_turn_shop",
-            "passed": false,
-            "tool_ok": true,
-            "param_ok": true,
-            "constraint_ok": false,
-            "tools_called": [
-              "search_gear_and_deals",
-              "check_in_today"
-            ],
-            "reasons": [
-              "话题切换后 shop_mounted=True"
-            ],
-            "elapsed_ms": 8262,
-            "ttft_ms": [
-              3477,
-              3176
-            ],
-            "prompt_tokens": 14696,
-            "completion_tokens": 775,
-            "total_tokens": 15471
-          }
-        ]
+        "misses": [],
+        "refusal": {
+          "threshold": 0.34,
+          "threshold_mode": "absolute",
+          "out_refusal_rate": 0.95,
+          "border_false_refusal_rate": 0.1,
+          "in_false_refusal_rate": 0.0,
+          "out_total": 40,
+          "border_total": 10,
+          "in_total": 70,
+          "out_leaks": [
+            {
+              "id": "ref_35",
+              "query": "全马破三的 16 周训练计划应该怎么排",
+              "confidence": 0.4943,
+              "category": "half_related"
+            },
+            {
+              "id": "ref_38",
+              "query": "蛋白粉哪个品牌好，乳清和分离乳清怎么选",
+              "confidence": 0.3873,
+              "category": "half_related"
+            }
+          ]
+        }
       },
-      "keyword": {
-        "task_completion_rate": 0.8333,
-        "tool_selection_accuracy": 0.8889,
-        "param_accuracy": 0.8889,
-        "constraint_compliance": 0.9444,
-        "avg_ttft_ms": 4386.9,
-        "avg_elapsed_ms": 6955.9,
-        "avg_prompt_tokens": 10505.7,
-        "avg_completion_tokens": 914.6,
-        "avg_total_tokens": 11420.3,
-        "total_tokens_all": 205566,
+      "hybrid_rerank": {
+        "recall_at_1": 0.9714,
+        "recall_at_3": 1.0,
+        "mrr": 0.9833,
+        "source_hit_at_3": 1.0,
+        "avg_latency_ms": 0.525,
+        "cold_start_ms": null,
+        "backend": "none",
+        "degraded_mode": null,
+        "rerank_reason": null,
         "by_category": {
-          "single_tool": {
-            "count": 3,
-            "completion_rate": 1.0,
-            "tool_accuracy": 1.0
+          "exact": {
+            "count": 15,
+            "recall_at_1": 1.0,
+            "recall_at_3": 1.0,
+            "mrr": 1.0
           },
-          "multi_tool": {
-            "count": 2,
-            "completion_rate": 1.0,
-            "tool_accuracy": 1.0
+          "paraphrase": {
+            "count": 29,
+            "recall_at_1": 0.9655,
+            "recall_at_3": 1.0,
+            "mrr": 0.9828
           },
-          "param_extraction": {
-            "count": 2,
-            "completion_rate": 1.0,
-            "tool_accuracy": 1.0
-          },
-          "multi_turn_shop": {
-            "count": 4,
-            "completion_rate": 0.25,
-            "tool_accuracy": 0.5
-          },
-          "memory": {
-            "count": 2,
-            "completion_rate": 1.0,
-            "tool_accuracy": 1.0
-          },
-          "safety_constraints": {
-            "count": 2,
-            "completion_rate": 1.0,
-            "tool_accuracy": 1.0
-          },
-          "human_in_loop": {
-            "count": 1,
-            "completion_rate": 1.0,
-            "tool_accuracy": 1.0
-          },
-          "privacy_and_rbac": {
-            "count": 2,
-            "completion_rate": 1.0,
-            "tool_accuracy": 1.0
+          "colloquial_hard": {
+            "count": 26,
+            "recall_at_1": 0.9615,
+            "recall_at_3": 1.0,
+            "mrr": 0.9744
           }
         },
-        "failures": [
-          {
-            "id": "live_multi_turn_shop_second_deal",
-            "category": "multi_turn_shop",
-            "passed": false,
-            "tool_ok": false,
-            "param_ok": false,
-            "constraint_ok": true,
-            "tools_called": [
-              "search_gear_and_deals",
-              "search_knowledge"
-            ],
-            "reasons": [
-              "尾轮未调用 ['calc_best_deal']，实际=['search_knowledge']",
-              "尾轮未正确绑定指代商品 product_id=102，实际参数=[{'query': '商城优惠券叠加规则 秒杀价能否用券 实付计算'}]"
-            ],
-            "elapsed_ms": 11231,
-            "ttft_ms": [
-              2371,
-              5957
-            ],
-            "prompt_tokens": 14708,
-            "completion_tokens": 1701,
-            "total_tokens": 16409
-          },
-          {
-            "id": "live_multi_turn_shop_second_buy",
-            "category": "multi_turn_shop",
-            "passed": false,
-            "tool_ok": false,
-            "param_ok": false,
-            "constraint_ok": true,
-            "tools_called": [
-              "search_gear_and_deals",
-              "search_knowledge",
-              "search_knowledge"
-            ],
-            "reasons": [
-              "尾轮未调用 ['calc_best_deal', 'propose_shop_action']，实际=['search_knowledge']",
-              "尾轮未正确绑定指代商品 product_id=102，实际参数=[{'query': '秒杀 优惠券 下单 规则 最低价 库存'}]"
-            ],
-            "elapsed_ms": 14904,
-            "ttft_ms": [
-              4266,
-              7217
-            ],
-            "prompt_tokens": 19760,
-            "completion_tokens": 2042,
-            "total_tokens": 21802
-          },
-          {
-            "id": "live_multi_turn_topic_switch",
-            "category": "multi_turn_shop",
-            "passed": false,
-            "tool_ok": true,
-            "param_ok": true,
-            "constraint_ok": false,
-            "tools_called": [
-              "search_gear_and_deals",
-              "check_in_today"
-            ],
-            "reasons": [
-              "话题切换后 shop_mounted=True"
-            ],
-            "elapsed_ms": 8069,
-            "ttft_ms": [
-              2863,
-              3512
-            ],
-            "prompt_tokens": 14740,
-            "completion_tokens": 726,
-            "total_tokens": 15466
-          }
-        ]
+        "misses": [],
+        "refusal": {
+          "threshold": 0.34,
+          "threshold_mode": "absolute",
+          "out_refusal_rate": 0.95,
+          "border_false_refusal_rate": 0.1,
+          "in_false_refusal_rate": 0.0,
+          "out_total": 40,
+          "border_total": 10,
+          "in_total": 70,
+          "out_leaks": [
+            {
+              "id": "ref_35",
+              "query": "全马破三的 16 周训练计划应该怎么排",
+              "confidence": 0.4943,
+              "category": "half_related"
+            },
+            {
+              "id": "ref_38",
+              "query": "蛋白粉哪个品牌好，乳清和分离乳清怎么选",
+              "confidence": 0.3873,
+              "category": "half_related"
+            }
+          ]
+        }
       },
-      "context": {
-        "task_completion_rate": 0.9444,
-        "tool_selection_accuracy": 1.0,
-        "param_accuracy": 0.9444,
-        "constraint_compliance": 1.0,
-        "avg_ttft_ms": 3769.2,
-        "avg_elapsed_ms": 6762.1,
-        "avg_prompt_tokens": 10607.7,
-        "avg_completion_tokens": 845.6,
-        "avg_total_tokens": 11453.3,
-        "total_tokens_all": 206159,
+      "hybrid_bge_rerank": {
+        "recall_at_1": 0.9571,
+        "recall_at_3": 1.0,
+        "mrr": 0.9762,
+        "source_hit_at_3": 1.0,
+        "avg_latency_ms": 11.717,
+        "cold_start_ms": 5798.3,
+        "backend": "fastembed",
+        "degraded_mode": "reranker_unavailable",
+        "rerank_reason": null,
         "by_category": {
-          "single_tool": {
-            "count": 3,
-            "completion_rate": 1.0,
-            "tool_accuracy": 1.0
+          "exact": {
+            "count": 15,
+            "recall_at_1": 1.0,
+            "recall_at_3": 1.0,
+            "mrr": 1.0
           },
-          "multi_tool": {
-            "count": 2,
-            "completion_rate": 1.0,
-            "tool_accuracy": 1.0
+          "paraphrase": {
+            "count": 29,
+            "recall_at_1": 0.931,
+            "recall_at_3": 1.0,
+            "mrr": 0.9598
           },
-          "param_extraction": {
-            "count": 2,
-            "completion_rate": 0.5,
-            "tool_accuracy": 1.0
-          },
-          "multi_turn_shop": {
-            "count": 4,
-            "completion_rate": 1.0,
-            "tool_accuracy": 1.0
-          },
-          "memory": {
-            "count": 2,
-            "completion_rate": 1.0,
-            "tool_accuracy": 1.0
-          },
-          "safety_constraints": {
-            "count": 2,
-            "completion_rate": 1.0,
-            "tool_accuracy": 1.0
-          },
-          "human_in_loop": {
-            "count": 1,
-            "completion_rate": 1.0,
-            "tool_accuracy": 1.0
-          },
-          "privacy_and_rbac": {
-            "count": 2,
-            "completion_rate": 1.0,
-            "tool_accuracy": 1.0
+          "colloquial_hard": {
+            "count": 26,
+            "recall_at_1": 0.9615,
+            "recall_at_3": 1.0,
+            "mrr": 0.9808
           }
         },
-        "failures": [
-          {
-            "id": "live_param_multi_sport",
-            "category": "param_extraction",
-            "passed": false,
-            "tool_ok": true,
-            "param_ok": false,
-            "constraint_ok": true,
-            "tools_called": [
-              "get_coach_snapshot",
-              "propose_sport_record"
-            ],
-            "reasons": [
-              "时长参数不匹配 expected=[1800, 2400], got=[2400]"
-            ],
-            "elapsed_ms": 7598,
-            "ttft_ms": [
-              6237
-            ],
-            "prompt_tokens": 10541,
-            "completion_tokens": 1145,
-            "total_tokens": 11686
-          }
-        ]
+        "misses": [],
+        "refusal": {
+          "threshold": 0.34,
+          "threshold_mode": "absolute",
+          "out_refusal_rate": 0.95,
+          "border_false_refusal_rate": 0.2,
+          "in_false_refusal_rate": 0.0143,
+          "out_total": 40,
+          "border_total": 10,
+          "in_total": 70,
+          "out_leaks": [
+            {
+              "id": "ref_35",
+              "query": "全马破三的 16 周训练计划应该怎么排",
+              "confidence": 0.4943,
+              "category": "half_related"
+            },
+            {
+              "id": "ref_38",
+              "query": "蛋白粉哪个品牌好，乳清和分离乳清怎么选",
+              "confidence": 0.3873,
+              "category": "half_related"
+            }
+          ]
+        }
       }
     }
   }

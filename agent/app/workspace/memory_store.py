@@ -366,23 +366,88 @@ def _overlap_score(query: str, text: str) -> float:
 
 
 def search_notes(user_id: int, query: str, *, include_retired: bool = True, limit: int = 8) -> list[dict[str, Any]]:
-    """按关键词与 2-gram 重叠检索全部手记（覆盖活跃与已淡出）。"""
+    """基于 jieba+单字字段加权 BM25 检索全部手记（覆盖活跃与已淡出），兼顾精确命中与长尾召回。"""
     q = _FORGET_PREFIX.sub("", (query or "").strip()).strip()
     if not q:
         return []
     notes = list_notes(user_id, include_retired=include_retired)
-    scored: list[tuple[float, NoteEntry]] = []
+    if not notes:
+        return []
+
+    # 懒加载词元化器，保持 ops_mcp 等轻量工具顶层零重依赖
+    from collections import Counter
+    from ..rag.retriever import query_content_words, tokenize_lexical
+
+    q_lower = q.lower()
+    q_tokens = tokenize_lexical(q)
+    q_tf = Counter(q_tokens)
+    q_words = query_content_words(q)
+
+    # 字段加权词袋：slug/title/hook 权重 x2，正文/why/how_to_apply 权重 x1
+    doc_tfs: list[Counter[str]] = []
+    doc_lens: list[int] = []
+    df: Counter[str] = Counter()
     for note in notes:
-        haystack = f"{note.slug} {note.title} {note.hook} {note.body} {note.why} {note.how_to_apply}"
-        s = _overlap_score(q, haystack)
-        if q.lower() == note.slug or q.lower() == note.title.lower():
-            s = 1.5
-        if s >= 0.2:
-            scored.append((s, note))
-    scored.sort(key=lambda item: (item[0], item[1].score), reverse=True)
+        tf: Counter[str] = Counter()
+        for tok in tokenize_lexical(f"{note.slug} {note.title} {note.hook}"):
+            tf[tok] += 2
+        for tok in tokenize_lexical(f"{note.body} {note.why} {note.how_to_apply}"):
+            tf[tok] += 1
+        doc_tfs.append(tf)
+        doc_lens.append(max(1, sum(tf.values())))
+        for tok in tf:
+            df[tok] += 1
+
+    n_docs = len(notes)
+    avgdl = sum(doc_lens) / max(1, n_docs)
+    idf = {
+        tok: math.log(1.0 + (n_docs - freq + 0.5) / (freq + 0.5))
+        for tok, freq in df.items()
+    }
+
+    k1, b = 1.5, 0.75
+    scored: list[tuple[float, float, NoteEntry]] = []
+    for idx, note in enumerate(notes):
+        haystack = f"{note.slug} {note.title} {note.hook} {note.body} {note.why} {note.how_to_apply}".lower()
+        exact_hit = q_lower == note.slug or q_lower == note.title.lower()
+        substr_hit = q_lower in haystack
+
+        bm25 = 0.0
+        dtf = doc_tfs[idx]
+        dl = doc_lens[idx]
+        matched_toks = 0
+        for tok, q_cnt in q_tf.items():
+            tf_val = dtf.get(tok, 0)
+            if tf_val <= 0:
+                continue
+            matched_toks += 1
+            denom = tf_val + k1 * (1.0 - b + b * dl / avgdl)
+            bm25 += idf.get(tok, 0.0) * (tf_val * (k1 + 1.0) / denom) * (1.0 + 0.15 * min(q_cnt - 1, 2))
+
+        if q_words:
+            total_w = sum(len(w) for w in q_words)
+            matched_w = sum(len(w) for w in q_words if w in haystack)
+            cov = matched_w / total_w if total_w else 0.0
+        else:
+            cov = 1.0 if substr_hit else 0.0
+
+        bm25_sat = bm25 / (bm25 + 4.0) if bm25 > 0 else 0.0
+        if exact_hit:
+            match_score = 1.5
+        elif substr_hit:
+            match_score = max(0.75, 0.55 * cov + 0.45 * bm25_sat)
+        elif matched_toks > 0:
+            match_score = 0.55 * cov + 0.45 * bm25_sat
+        else:
+            match_score = 0.0
+
+        if match_score >= 0.22:
+            scored.append((match_score, bm25, note))
+
+    scored.sort(key=lambda item: (item[0], item[1], item[2].score), reverse=True)
     return [
         {**note.to_dict(), "matchScore": round(min(1.0, score), 3)}
-        for score, note in scored[: max(1, min(limit, 20))]
+        for score, _, note in scored[: max(1, min(limit, 20))]
     ]
 
 
@@ -546,3 +611,27 @@ async def set_extract_watermark(user_id: int, conv_id: str, seq: int) -> None:
         meta = _load_meta(user_id)
         meta.setdefault("watermarks", {})[conv_id] = int(seq)
         _save_meta(user_id, meta)
+
+
+def get_daily_extract_count(user_id: int, day_str: str) -> int:
+    meta = _load_meta(user_id)
+    daily = meta.get("dailyExtract")
+    if not isinstance(daily, dict):
+        return 0
+    return int(daily.get(day_str) or 0)
+
+
+async def increment_daily_extract_count(user_id: int, day_str: str) -> int:
+    """递增当日后台记忆抽取次数，仅保留最近 7 天键值防 _meta.json 膨胀。"""
+    async with user_lock(user_id):
+        meta = _load_meta(user_id)
+        daily = meta.get("dailyExtract")
+        if not isinstance(daily, dict):
+            daily = {}
+        new_count = int(daily.get(day_str) or 0) + 1
+        daily[day_str] = new_count
+        for old_day in sorted(daily.keys())[:-7]:
+            daily.pop(old_day, None)
+        meta["dailyExtract"] = daily
+        _save_meta(user_id, meta)
+        return new_count
