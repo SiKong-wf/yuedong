@@ -260,6 +260,9 @@ public class BoardService {
                 emptyCooldown.remove(seasonId);
                 return;
             }
+            if (points > 0) {
+                emptyCooldown.remove(seasonId);
+            }
             queueRefreshQuietly(seasonId, userId);
         } catch (RuntimeException e) {
             dirtySeasons.add(seasonId);

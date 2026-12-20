@@ -12,6 +12,7 @@ import com.yuedong.common.context.UserContext;
 import com.yuedong.common.exception.BizException;
 import com.yuedong.points.constants.RedisKeys;
 import com.yuedong.points.domain.entity.Season;
+import com.yuedong.points.service.BoardService;
 import com.yuedong.points.service.PointsService;
 import com.yuedong.points.service.SeasonService;
 import com.yuedong.points.service.SignService;
@@ -81,6 +82,8 @@ class PointsConcurrencyTest {
     @Autowired
     private PointsService pointsService;
     @Autowired
+    private BoardService boardService;
+    @Autowired
     private SignService signService;
     @Autowired
     private SeasonService seasonService;
@@ -114,14 +117,32 @@ class PointsConcurrencyTest {
     }
 
     @Test
-    void postingDateSelectsSeasonAndEqualScoresUseAscendingUserId() {
+    void postingDateSelectsSeasonAndEqualScoresUseAscendingUserId() throws Exception {
         var season = seasonService.forDate(DUP_DATE);
         org.junit.jupiter.api.Assertions.assertNotEquals(seasonService.currentSeason().getId(), season.getId());
         pointsService.handleCreated(createdEvent(DUP_USER, DUP_DATE, 600, 951000001L));
         pointsService.handleCreated(createdEvent(CAP_USER, CAP_DATE, 600, 951000002L));
+        flushBoardForSeason(season.getId());
         String key = RedisKeys.BOARD_TOTAL + season.getId();
         var board = redisTemplate.opsForZSet();
         assertTrue(board.reverseRank(key, member(CAP_USER)) < board.reverseRank(key, member(DUP_USER)));
+    }
+
+    /**
+     * 触发冷赛季的 board_refresh 补偿重建：incr_board.lua 在榜单 key 不存在时会转入补偿队列，
+     * 避免构造残缺单人榜；若后台 @Scheduled 恰好持有刷新锁，短轮询重试直至该赛季补偿队列排空。
+     */
+    private void flushBoardForSeason(int seasonId) throws InterruptedException {
+        for (int attempt = 0; attempt < 20; attempt++) {
+            boardService.flushBoardChanges();
+            Integer pending = jdbcTemplate.queryForObject(
+                    "SELECT COUNT(*) FROM board_refresh WHERE season_id = ? AND user_id IN (?, ?, ?, ?)",
+                    Integer.class, seasonId, CAP_USER, DUP_USER, SIGN_USER, CRASH_USER);
+            if (pending != null && pending == 0) {
+                return;
+            }
+            Thread.sleep(50L);
+        }
     }
 
     private static String member(long id) {
@@ -222,6 +243,11 @@ class PointsConcurrencyTest {
         assertEquals(1, rows, "同一业务键只能有一条流水");
 
         Integer seasonId = seasonService.forDate(DUP_DATE).getId();
+        Integer summaryPoints = jdbcTemplate.queryForObject(
+                "SELECT points FROM user_season_points WHERE season_id = ? AND user_id = ?",
+                Integer.class, seasonId, DUP_USER);
+        assertEquals(3, summaryPoints, "赛季汇总表只能加一次分，重复消费不得翻倍");
+        flushBoardForSeason(seasonId);
         Double score = redisTemplate.opsForZSet()
                 .score(RedisKeys.BOARD_TOTAL + seasonId, member(DUP_USER));
         assertNotNull(score, "榜单里应有该用户");
