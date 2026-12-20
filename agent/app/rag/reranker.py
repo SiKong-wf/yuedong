@@ -122,11 +122,18 @@ class ApiCrossEncoderReranker:
             self.error = "missing RAG_RERANK_API_KEY or RAG_RERANK_BASE_URL"
 
     def _endpoint(self) -> str:
-        if self.base_url.endswith("/rerank") or self.base_url.endswith("/text-rerank"):
+        if self.base_url.endswith(("/rerank", "/reranks", "/text-rerank")):
             return self.base_url
         if self.provider == "dashscope":
             if "/services/rerank" in self.base_url:
                 return self.base_url
+            if "/compatible-api/" in self.base_url or "maas.aliyuncs.com" in self.base_url:
+                return f"{self.base_url}/reranks"
+            if "/compatible-mode/" in self.base_url:
+                if "qwen" in self.model_name.lower():
+                    return self.base_url.replace("/compatible-mode/", "/compatible-api/") + "/reranks"
+                root = self.base_url.split("/compatible-mode/")[0]
+                return f"{root}/api/v1/services/rerank/text-rerank/text-rerank"
             return f"{self.base_url}/services/rerank/text-rerank/text-rerank"
         return f"{self.base_url}/rerank"
 
@@ -155,7 +162,8 @@ class ApiCrossEncoderReranker:
             "Content-Type": "application/json",
         }
         docs = [str(d or "")[:2000] for d in documents]
-        if self.provider == "dashscope":
+        endpoint = self._endpoint()
+        if "/services/rerank" in endpoint:
             body: dict[str, Any] = {
                 "model": self.model_name,
                 "input": {"query": query, "documents": docs},
@@ -170,7 +178,7 @@ class ApiCrossEncoderReranker:
             }
 
         try:
-            resp = self._get_client().post(self._endpoint(), headers=headers, json=body)
+            resp = self._get_client().post(endpoint, headers=headers, json=body)
             if resp.status_code >= 400:
                 self.error = f"HTTP {resp.status_code}: {resp.text[:180]}"
                 return None

@@ -124,6 +124,9 @@ class ApiDenseEmbedder:
         endpoint = self._endpoint()
         client = self._get_client()
         step = max(1, int(batch_size or 32))
+        # 阿里云百炼 text-embedding-v4 硬限制单批最多 10 条
+        if "dashscope" in self.base_url.lower() or "aliyuncs.com" in self.base_url.lower():
+            step = min(step, 10)
         try:
             for start in range(0, len(texts), step):
                 batch = [str(t or "")[:4000] for t in texts[start : start + step]]

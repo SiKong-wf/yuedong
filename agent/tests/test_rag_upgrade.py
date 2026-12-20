@@ -270,6 +270,46 @@ def test_api_embedder_disk_cache_and_reranker_providers(tmp_path):
     assert scores is not None and len(scores) == 2
     assert 0.0 < scores[0] < 0.5 < scores[1] < 1.0
 
+    # DashScope text-embedding-v4 自动限制 batch_size <= 10；qwen3-rerank 自动推导 /compatible-api/v1/reranks + 平铺 body
+    batch_sizes: list[int] = []
+
+    def dash_emb_handler(request: httpx.Request) -> httpx.Response:
+        import json
+
+        inputs = json.loads(request.read().decode("utf-8"))["input"]
+        batch_sizes.append(len(inputs))
+        return httpx.Response(200, json={"data": [{"index": i, "embedding": [0.1, 0.2]} for i in range(len(inputs))]})
+
+    dash_emb = ApiDenseEmbedder(
+        api_key="test-key",
+        base_url="https://dashscope.aliyuncs.com/compatible-mode/v1",
+        model_name="text-embedding-v4",
+        client=httpx.Client(transport=httpx.MockTransport(dash_emb_handler)),
+    )
+    dash_vecs = dash_emb.embed([f"doc-{i}" for i in range(25)])
+    assert len(dash_vecs) == 25 and batch_sizes == [10, 10, 5]
+
+    seen_rr: dict[str, str] = {}
+
+    def qwen_rr_handler(request: httpx.Request) -> httpx.Response:
+        import json
+
+        seen_rr["url"] = str(request.url)
+        body_obj = json.loads(request.read().decode("utf-8"))
+        assert "query" in body_obj and "documents" in body_obj and "input" not in body_obj
+        return httpx.Response(200, json={"results": [{"index": 0, "relevance_score": 0.91}]})
+
+    qwen_rr = ApiCrossEncoderReranker(
+        api_key="test-key",
+        base_url="https://dashscope.aliyuncs.com/compatible-mode/v1",
+        model_name="qwen3-rerank",
+        provider="dashscope",
+        client=httpx.Client(transport=httpx.MockTransport(qwen_rr_handler)),
+    )
+    q_scores = qwen_rr.score("跑步", ["文档1"])
+    assert seen_rr["url"] == "https://dashscope.aliyuncs.com/compatible-api/v1/reranks"
+    assert q_scores == [0.91]
+
 
 def test_hybrid_api_rerank_full_and_degraded_paths(monkeypatch):
     """验证 hybrid_api_rerank 正常链路、精排降级与缺 Key 降级。"""
