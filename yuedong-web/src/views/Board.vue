@@ -18,11 +18,11 @@
     <div class="stat-grid">
       <div class="stat-card">
         <div class="stat-label">我的排名</div>
-        <div class="stat-value orange">{{ board.myRank || 0 }}</div>
+        <div class="stat-value orange">{{ myRankDisplay }}</div>
       </div>
       <div class="stat-card">
         <div class="stat-label">我的赛季积分</div>
-        <div class="stat-value">{{ board.myPoints || 0 }}</div>
+        <div class="stat-value">{{ myPointsDisplay }}</div>
       </div>
       <div class="stat-card">
         <div class="stat-label">当前赛季</div>
@@ -86,6 +86,9 @@ const page = reactive({ pageNo: 1, pageSize: 10 })
 
 // 第一页前三名进入领奖台；翻页后不展示，避免把第二页开头误当成前三名
 const podium = computed(() => (page.pageNo === 1 ? (board.value.list || []).slice(0, 3) : []))
+const isArchived = computed(() => seasons.value.find((s) => s.id === seasonId.value)?.status === 2)
+const myRankDisplay = computed(() => (board.value.myRank ? board.value.myRank : isArchived.value ? '未上榜' : 0))
+const myPointsDisplay = computed(() => (isArchived.value && !board.value.myRank ? '--' : board.value.myPoints || 0))
 
 function initial(name) {
   return (name || '?').trim().charAt(0).toUpperCase()

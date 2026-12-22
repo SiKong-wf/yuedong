@@ -2,7 +2,7 @@
  * 赛季管理服务。
  * 职责：维护 sport_season 赛季定义，提供「当前赛季」解析与懒创建、赛季查询、后台新建与关闭。
  * 所属层：service。
- * 被谁调用：PointsService（按业务日期匹配赛季）、BoardService（赛季查询与归档刷新）、AdminSeasonController（管理端）。
+ * 被谁调用：PointsService（按业务日期匹配赛季）、BoardService（赛季查询）、AdminSeasonController（管理端）。
  * 依赖：sport_season 表（uk_name）、season_calendar 串行锁、BoardArchiveService、Caffeine 本地缓存。
  */
 package com.yuedong.points.service;
@@ -172,11 +172,6 @@ public class SeasonService extends ServiceImpl<SeasonMapper, Season> {
     public List<Season> listSeasons() {
         return lambdaQuery().orderByDesc(Season::getBeginDate).orderByDesc(Season::getId)
                 .list().stream().map(this::effectiveStatus).toList();
-    }
-
-    public void refreshArchive(Season season) {
-        boardArchiveService.archiveAndClose(season);
-        evictCache();
     }
 
     public Season getByName(String name) {

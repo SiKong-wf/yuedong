@@ -213,7 +213,7 @@ public class BoardService {
     /**
      * 积分变动后增量刷新榜单：事务提交后执行，无锁、不查 MySQL。
      *
-     * <p>仅当榜单 key 不存在、正在重建、赛季已归档或 Redis 异常时，才写入 {@code board_refresh} 由后台补偿；
+     * <p>已归档赛季榜单为不可变结算快照，直接忽略；仅当进行中赛季的榜单 key 不存在、正在重建或 Redis 异常时，才写入 {@code board_refresh} 由后台补偿；
      * 补偿写入失败时依赖每日 03:00 全量重建兜底。
      */
     public void increment(Long userId, int points, Integer seasonId) {
@@ -239,8 +239,7 @@ public class BoardService {
                 return;
             }
             if (isArchivedSeason(season)) {
-                // 已归档赛季不能复活 Redis key，交给后台补偿重新归档
-                queueRefreshQuietly(seasonId, userId);
+                // 已归档赛季榜单为不可变结算快照：既不复活 Redis key，也不再触发归档重刷
                 return;
             }
             Long applied = redisTemplate.execute(INCR_BOARD_SCRIPT,
@@ -301,7 +300,7 @@ public class BoardService {
                 return;
             }
             if (isArchivedSeason(season)) {
-                seasonService.refreshArchive(season);
+                // 已归档赛季榜单为不可变结算快照：仅确认清除归档前残留的待刷新项，不再改写 sport_board
                 changes.forEach(pointsRecordMapper::acknowledge);
                 return;
             }
@@ -414,17 +413,13 @@ public class BoardService {
     }
 
     /**
-     * 查询当前用户在已归档赛季的名次与积分：前 100 名取 sport_board，百名外点查汇总表积分。
+     * 查询当前用户在已归档赛季的名次与积分：仅读取 sport_board 归档快照，百名外返回未上榜。
      */
     private RankPoints findArchivedRank(Integer seasonId, Long userId) {
         SportBoard archived = sportBoardMapper.selectOne(new LambdaQueryWrapper<SportBoard>()
                 .eq(SportBoard::getSeasonId, seasonId)
                 .eq(SportBoard::getUserId, userId));
-        if (archived != null) {
-            return new RankPoints(archived.getRankNo(), archived.getPoints());
-        }
-        Integer points = userSeasonPointsMapper.findPoints(seasonId, userId);
-        return new RankPoints(0, points == null ? 0 : points);
+        return archived == null ? UNRANKED : new RankPoints(archived.getRankNo(), archived.getPoints());
     }
 
     /**

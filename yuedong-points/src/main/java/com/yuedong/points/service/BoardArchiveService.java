@@ -2,7 +2,7 @@
  * 赛季榜单归档服务。
  * 职责：赛季结束后把榜单前 N 名固化到 sport_board，并关闭该赛季。
  * 所属层：service（含定时任务）。
- * 被谁调用：Spring 调度器（每日 03:40 扫描已到期赛季）、SeasonService（手动关闭与归档刷新）。
+ * 被谁调用：Spring 调度器（每日 03:40 扫描已到期赛季）、SeasonService（手动关闭赛季）。
  * 依赖：user_season_points（取前 N 名）、sport_board（写入归档）、sport_season（状态流转）、RedisLock、StringRedisTemplate（清理旧榜）。
  */
 package com.yuedong.points.service;

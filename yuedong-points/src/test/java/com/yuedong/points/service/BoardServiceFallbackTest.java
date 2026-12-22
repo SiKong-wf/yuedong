@@ -139,17 +139,16 @@ class BoardServiceFallbackTest {
     }
 
     @Test
-    void archivedSeasonMyRankOutsideTop100ShouldPointQuerySummaryTable() {
+    void archivedSeasonMyRankOutsideTop100ShouldReturnUnrankedWithoutSummaryTable() {
         when(seasonService.getSeason(3)).thenReturn(season(3, "2026年11月赛季", 2));
         when(sportBoardMapper.selectOne(any())).thenReturn(null);
-        when(userSeasonPointsMapper.findPoints(3, 9999L)).thenReturn(45);
         UserContext.set(9999L, "u9999", "USER");
 
         BoardVO vo = boardService.myRank(3);
 
-        verifyNoInteractions(redisTemplate, pointsRecordMapper);
+        verifyNoInteractions(redisTemplate, pointsRecordMapper, userSeasonPointsMapper);
         assertEquals(0, vo.getMyRank());
-        assertEquals(45, vo.getMyPoints());
+        assertEquals(0, vo.getMyPoints());
     }
 
     @Test
@@ -187,13 +186,26 @@ class BoardServiceFallbackTest {
     }
 
     @Test
-    void incrementShouldSkipRedisForArchivedSeasonAndQueueArchiveRefresh() {
+    void incrementShouldIgnoreArchivedSeasonWithoutRedisOrRefreshQueue() {
         when(seasonService.getByIdCached(3)).thenReturn(season(3, "2026年11月赛季", 2));
 
         boardService.increment(1001L, -10, 3);
 
-        verifyNoInteractions(redisTemplate);
-        verify(pointsRecordMapper).queueRefresh(3, 1001L);
+        verifyNoInteractions(redisTemplate, pointsRecordMapper);
+    }
+
+    @Test
+    void flushShouldAcknowledgeWithoutRefreshingArchiveForArchivedSeason() {
+        PointsRecordMapper.Refresh r1 = new PointsRecordMapper.Refresh(3, 1001L, "v1");
+        when(pointsRecordMapper.pendingRefreshes()).thenReturn(List.of(r1));
+        when(redisLock.tryLock(eq(FLUSH_LOCK), any(Duration.class))).thenReturn("tok");
+        when(seasonService.getByIdCached(3)).thenReturn(season(3, "2026年11月赛季", 2));
+
+        boardService.flushBoardChanges();
+
+        verify(pointsRecordMapper).acknowledge(r1);
+        verify(redisLock).unlock(FLUSH_LOCK, "tok");
+        verifyNoInteractions(userSeasonPointsMapper, redisTemplate);
     }
 
     @Test
