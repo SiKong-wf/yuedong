@@ -36,10 +36,12 @@ import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionTemplate;
+import org.springframework.util.StringUtils;
 
 import java.time.LocalDateTime;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.stream.Collectors;
 
 /**
@@ -63,6 +65,13 @@ public class OrderService {
 
     private static final int TIMEOUT_BATCH_SIZE = 100;
     private static final int MAX_TIMEOUT_BATCHES = 20;
+    private static final long ORDER_EXPIRE_MINUTES = 30L;
+    private static final int PRODUCT_STATUS_ON_SALE = 1;
+    private static final int ORDER_STATUS_PENDING = 0;
+    private static final int ORDER_STATUS_PAID = 1;
+    private static final int ORDER_STATUS_CANCELLED = 2;
+    private static final int COUPON_STATUS_UNUSED = 1;
+    private static final int COUPON_STATUS_USED = 2;
 
     private final ProductMapper productMapper;
     private final SeckillProductMapper seckillProductMapper;
@@ -140,95 +149,29 @@ public class OrderService {
                 .eq(SportOrder::getRequestId, dto.getRequestId()));
         // 幂等命中：同一 requestId 直接返回首次创建的订单，不再重复扣库存
         if (existed != null) {
-            List<SportOrderItem> items = itemsOf(existed.getId());
-            if (existed.getSeckillId() != null || items.size() != 1
-                    || !dto.getProductId().equals(items.get(0).getProductId())
-                    || !java.util.Objects.equals(dto.getQuantity(), items.get(0).getQuantity())
-                    || !java.util.Objects.equals(java.util.Objects.toString(dto.getUserCouponId(), null), existed.getCouponIds())) {
-                throw new BizException(ErrorCode.CONFLICT, "请求号已用于不同订单");
-            }
-            return toVO(existed, items);
+            return matchIdempotentOrder(dto, existed);
         }
 
         Product product = productMapper.selectById(dto.getProductId());
-        if (product == null || product.getStatus() == null || product.getStatus() != 1) {
+        if (product == null || !Objects.equals(product.getStatus(), PRODUCT_STATUS_ON_SALE)) {
             throw new BizException(ErrorCode.PRODUCT_NOT_FOUND, "商品不存在或已下架");
         }
         int quantity = dto.getQuantity() == null || dto.getQuantity() < 1 ? 1 : dto.getQuantity();
         int total = checkedTotal(product.getPrice(), quantity);
+        CouponDiscount discount = resolveCouponDiscount(userId, dto.getUserCouponId(), total);
 
-        int discount = 0;
-        Long userCouponId = dto.getUserCouponId();
-        Long usedCouponId = null;
-        if (userCouponId != null) {
-            UserCoupon userCoupon = userCouponMapper.selectById(userCouponId);
-            if (userCoupon == null || !userId.equals(userCoupon.getUserId())
-                    || userCoupon.getStatus() == null || userCoupon.getStatus() != 1) {
-                throw new BizException(ErrorCode.CONFLICT, "优惠券不可用");
-            }
-            LocalDateTime now = LocalDateTime.now();
-            if (userCoupon.getTermBeginTime() != null && now.isBefore(userCoupon.getTermBeginTime())) {
-                throw new BizException(ErrorCode.CONFLICT, "优惠券尚未生效");
-            }
-            if (userCoupon.getTermEndTime() != null && now.isAfter(userCoupon.getTermEndTime())) {
-                throw new BizException(ErrorCode.CONFLICT, "优惠券已过期");
-            }
-            Coupon coupon = couponMapper.selectById(userCoupon.getCouponId());
-            if (coupon == null) {
-                throw new BizException(ErrorCode.COUPON_NOT_FOUND, "优惠券不存在");
-            }
-            usedCouponId = coupon.getId();
-            discount = couponService.calculateDiscount(coupon, total);
-        }
-
-        int stockChanged = productMapper.decrStock(product.getId(), quantity);
-        if (stockChanged == 0) {
+        if (productMapper.decrStock(product.getId(), quantity) == 0) {
             throw new BizException(ErrorCode.CONFLICT, "商品库存不足");
         }
 
-        int payAmount = Math.max(total - discount, 0);
-        SportOrder order = new SportOrder();
-        long generatedOrderId = IdWorker.getId();
-        order.setId(generatedOrderId);
-        order.setOrderNo(orderNo(generatedOrderId));
-        order.setRequestId(dto.getRequestId());
-        order.setUserId(userId);
-        order.setTotalAmount(total);
-        order.setDiscountAmount(discount);
-        order.setPayAmount(payAmount);
-        // 当前一次下单最多使用一张用户券
-        order.setCouponIds(userCouponId == null ? null : String.valueOf(userCouponId));
-        order.setStatus(0);
-        order.setCreateTime(LocalDateTime.now());
-        order.setExpireAt(order.getCreateTime().plusMinutes(30));
+        int payAmount = Math.max(total - discount.amount(), 0);
+        SportOrder order = buildOrder(dto, userId, total, discount.amount(), payAmount);
         orderMapper.insert(order);
 
-        SportOrderItem item = new SportOrderItem();
-        item.setOrderId(order.getId());
-        item.setProductId(product.getId());
-        item.setProductName(product.getName());
-        item.setProductCover(product.getCoverUrl());
-        item.setPrice(product.getPrice());
-        item.setQuantity(quantity);
-        item.setDiscountAmount(discount);
-        item.setRealAmount(payAmount);
+        SportOrderItem item = buildOrderItem(order.getId(), product, quantity, discount.amount(), payAmount);
         orderItemMapper.insert(item);
 
-        // 条件核销用户券：status 1 → 2 并记录使用时间，防同一张券并发下多单；核销成功再累加模板已使用数
-        if (userCouponId != null) {
-            int couponUpdated = userCouponMapper.update(null, new LambdaUpdateWrapper<UserCoupon>()
-                    .set(UserCoupon::getStatus, 2)
-                    .set(UserCoupon::getUsedTime, LocalDateTime.now())
-                    .eq(UserCoupon::getId, userCouponId)
-                    .eq(UserCoupon::getUserId, userId)
-                    .eq(UserCoupon::getStatus, 1));
-            if (couponUpdated == 0) {
-                throw new BizException(ErrorCode.CONFLICT, "优惠券不可用");
-            }
-            if (usedCouponId != null) {
-                requireChanged(couponMapper.incrUsedNum(usedCouponId, 1));
-            }
-        }
+        consumeUserCoupon(userId, dto.getUserCouponId(), discount.couponId());
         cacheEvictionSupport.afterCommit(() -> {
             productCacheService.evictStock(product.getId());
             productListCacheService.evictCategory(product.getCategoryId());
@@ -244,15 +187,11 @@ public class OrderService {
      */
     @Transactional
     public void cancel(Long orderId) {
-        Long userId = requireUser();
-        SportOrder order = orderMapper.selectById(orderId);
-        if (order == null || !userId.equals(order.getUserId())) {
-            throw new BizException(ErrorCode.NOT_FOUND, "订单不存在");
-        }
-        if (order.getStatus() != null && order.getStatus() == 2) {
+        SportOrder order = requireOwnedOrder(orderId);
+        if (hasStatus(order, ORDER_STATUS_CANCELLED)) {
             return;
         }
-        if (order.getStatus() == null || order.getStatus() != 0) {
+        if (!hasStatus(order, ORDER_STATUS_PENDING)) {
             throw new BizException(ErrorCode.CONFLICT, "当前订单状态不允许取消");
         }
         cancelInternal(order);
@@ -270,7 +209,7 @@ public class OrderService {
         long cursor = 0L;
         for (int batch = 0; batch < MAX_TIMEOUT_BATCHES; batch++) {
             List<SportOrder> orders = orderMapper.selectList(new LambdaQueryWrapper<SportOrder>()
-                    .eq(SportOrder::getStatus, 0)
+                    .eq(SportOrder::getStatus, ORDER_STATUS_PENDING)
                     .le(SportOrder::getExpireAt, deadline)
                     .gt(SportOrder::getId, cursor)
                     .orderByAsc(SportOrder::getId)
@@ -305,15 +244,105 @@ public class OrderService {
             return;
         }
         SportOrder order = orderMapper.selectById(orderId);
-        if (order == null || order.getStatus() == null || order.getStatus() != 0) {
+        if (!hasStatus(order, ORDER_STATUS_PENDING) || order.getSeckillId() == null) {
             return;
         }
-        if (order.getSeckillId() != null && (order.getExpireAt() == null
-                || !order.getExpireAt().isAfter(LocalDateTime.now()))) cancelInternal(order);
+        if (order.getExpireAt() == null || !order.getExpireAt().isAfter(LocalDateTime.now())) {
+            cancelInternal(order);
+        }
     }
 
     private static void requireChanged(int count) {
-        if (count != 1) throw new BizException(ErrorCode.CONFLICT, "库存或优惠券状态异常，事务已回滚");
+        if (count != 1) {
+            throw new BizException(ErrorCode.CONFLICT, "库存或优惠券状态异常，事务已回滚");
+        }
+    }
+
+    private OrderVO matchIdempotentOrder(OrderCreateDTO dto, SportOrder existed) {
+        List<SportOrderItem> items = itemsOf(existed.getId());
+        boolean mismatch = existed.getSeckillId() != null
+                || items.size() != 1
+                || !dto.getProductId().equals(items.get(0).getProductId())
+                || !Objects.equals(dto.getQuantity(), items.get(0).getQuantity())
+                || !Objects.equals(Objects.toString(dto.getUserCouponId(), null), existed.getCouponIds());
+        if (mismatch) {
+            throw new BizException(ErrorCode.CONFLICT, "请求号已用于不同订单");
+        }
+        return toVO(existed, items);
+    }
+
+    private CouponDiscount resolveCouponDiscount(Long userId, Long userCouponId, int total) {
+        if (userCouponId == null) {
+            return CouponDiscount.NONE;
+        }
+        UserCoupon userCoupon = userCouponMapper.selectById(userCouponId);
+        if (userCoupon == null || !userId.equals(userCoupon.getUserId())
+                || !Objects.equals(userCoupon.getStatus(), COUPON_STATUS_UNUSED)) {
+            throw new BizException(ErrorCode.CONFLICT, "优惠券不可用");
+        }
+        LocalDateTime now = LocalDateTime.now();
+        if (userCoupon.getTermBeginTime() != null && now.isBefore(userCoupon.getTermBeginTime())) {
+            throw new BizException(ErrorCode.CONFLICT, "优惠券尚未生效");
+        }
+        if (userCoupon.getTermEndTime() != null && now.isAfter(userCoupon.getTermEndTime())) {
+            throw new BizException(ErrorCode.CONFLICT, "优惠券已过期");
+        }
+        Coupon coupon = couponMapper.selectById(userCoupon.getCouponId());
+        if (coupon == null) {
+            throw new BizException(ErrorCode.COUPON_NOT_FOUND, "优惠券不存在");
+        }
+        return new CouponDiscount(coupon.getId(), couponService.calculateDiscount(coupon, total));
+    }
+
+    private SportOrder buildOrder(OrderCreateDTO dto, Long userId, int total, int discount, int payAmount) {
+        long generatedOrderId = IdWorker.getId();
+        LocalDateTime now = LocalDateTime.now();
+        SportOrder order = new SportOrder();
+        order.setId(generatedOrderId);
+        order.setOrderNo(orderNo(generatedOrderId));
+        order.setRequestId(dto.getRequestId());
+        order.setUserId(userId);
+        order.setTotalAmount(total);
+        order.setDiscountAmount(discount);
+        order.setPayAmount(payAmount);
+        // 当前一次下单最多使用一张用户券
+        order.setCouponIds(dto.getUserCouponId() == null ? null : String.valueOf(dto.getUserCouponId()));
+        order.setStatus(ORDER_STATUS_PENDING);
+        order.setCreateTime(now);
+        order.setExpireAt(now.plusMinutes(ORDER_EXPIRE_MINUTES));
+        return order;
+    }
+
+    private SportOrderItem buildOrderItem(Long orderId, Product product, int quantity, int discount, int payAmount) {
+        SportOrderItem item = new SportOrderItem();
+        item.setOrderId(orderId);
+        item.setProductId(product.getId());
+        item.setProductName(product.getName());
+        item.setProductCover(product.getCoverUrl());
+        item.setPrice(product.getPrice());
+        item.setQuantity(quantity);
+        item.setDiscountAmount(discount);
+        item.setRealAmount(payAmount);
+        return item;
+    }
+
+    // 条件核销用户券：status 1 → 2 并记录使用时间，防同一张券并发下多单；核销成功再累加模板已使用数
+    private void consumeUserCoupon(Long userId, Long userCouponId, Long couponId) {
+        if (userCouponId == null) {
+            return;
+        }
+        int couponUpdated = userCouponMapper.update(null, new LambdaUpdateWrapper<UserCoupon>()
+                .set(UserCoupon::getStatus, COUPON_STATUS_USED)
+                .set(UserCoupon::getUsedTime, LocalDateTime.now())
+                .eq(UserCoupon::getId, userCouponId)
+                .eq(UserCoupon::getUserId, userId)
+                .eq(UserCoupon::getStatus, COUPON_STATUS_UNUSED));
+        if (couponUpdated == 0) {
+            throw new BizException(ErrorCode.CONFLICT, "优惠券不可用");
+        }
+        if (couponId != null) {
+            requireChanged(couponMapper.incrUsedNum(couponId, 1));
+        }
     }
 
     /**
@@ -321,24 +350,32 @@ public class OrderService {
      * 未命中时当前读区分已取消与已付款；随后按明细回补库存并退还已核销优惠券（退券失败整体回滚）。
      */
     private void cancelInternal(SportOrder order) {
-        if (order == null || order.getStatus() == null || order.getStatus() != 0) {
+        if (!hasStatus(order, ORDER_STATUS_PENDING)) {
             return;
         }
-        LocalDateTime now = LocalDateTime.now();
         // 状态 0 → 2，严格校验影响行数为 1，防止手动取消与定时关单并发重复回补库存
         int updated = orderMapper.update(null, new LambdaUpdateWrapper<SportOrder>()
-                .set(SportOrder::getStatus, 2)
-                .set(SportOrder::getCloseTime, now)
+                .set(SportOrder::getStatus, ORDER_STATUS_CANCELLED)
+                .set(SportOrder::getCloseTime, LocalDateTime.now())
                 .eq(SportOrder::getId, order.getId())
-                .eq(SportOrder::getStatus, 0));
+                .eq(SportOrder::getStatus, ORDER_STATUS_PENDING));
         if (updated == 0) {
             SportOrder latest = orderMapper.lockById(order.getId());
-            if (latest != null && Integer.valueOf(2).equals(latest.getStatus())) return;
+            if (hasStatus(latest, ORDER_STATUS_CANCELLED)) {
+                return;
+            }
             throw new BizException(ErrorCode.CONFLICT, "订单已付款或状态已变更，无法取消");
         }
-        // 秒杀单回补 seckill_product、标记台账待异步校准并在提交后清本机售罄挡板；普通单回补 product 并删缓存
+        restoreOrderStock(order);
+        refundOrderCoupon(order);
+    }
+
+    // 秒杀单回补 seckill_product、标记台账待异步校准并在提交后清本机售罄挡板；普通单回补 product 并删缓存
+    private void restoreOrderStock(SportOrder order) {
         List<SportOrderItem> items = itemsOf(order.getId());
-        if (items.isEmpty()) throw new BizException(ErrorCode.CONFLICT, "订单缺少明细，不能回补库存");
+        if (items.isEmpty()) {
+            throw new BizException(ErrorCode.CONFLICT, "订单缺少明细，不能回补库存");
+        }
         for (SportOrderItem item : items) {
             int qty = item.getQuantity() == null ? 1 : item.getQuantity();
             if (order.getSeckillId() != null) {
@@ -354,20 +391,24 @@ public class OrderService {
                 cacheEvictionSupport.afterCommit(() -> productListCacheService.evictCategory(product.getCategoryId()));
             }
         }
-        // 退还订单使用的用户券：CAS 校验状态 2 → 1 后清空使用时间，成功时才回退券模板核销数量
-        if (org.springframework.util.StringUtils.hasText(order.getCouponIds())) {
-            Long userCouponId = Long.valueOf(order.getCouponIds());
-            UserCoupon uc = userCouponMapper.selectById(userCouponId);
-            if (uc == null || !order.getUserId().equals(uc.getUserId())) {
-                throw new BizException(ErrorCode.CONFLICT, "原订单优惠券不存在");
-            }
-            requireChanged(userCouponMapper.update(null, new LambdaUpdateWrapper<UserCoupon>()
-                    .set(UserCoupon::getStatus, 1)
-                    .set(UserCoupon::getUsedTime, null)
-                    .eq(UserCoupon::getId, userCouponId)
-                    .eq(UserCoupon::getStatus, 2)));
-            requireChanged(couponMapper.decrUsedNum(uc.getCouponId(), 1));
+    }
+
+    // 退还订单使用的用户券：CAS 校验状态 2 → 1 后清空使用时间，成功时才回退券模板核销数量
+    private void refundOrderCoupon(SportOrder order) {
+        if (!StringUtils.hasText(order.getCouponIds())) {
+            return;
         }
+        Long userCouponId = Long.valueOf(order.getCouponIds());
+        UserCoupon uc = userCouponMapper.selectById(userCouponId);
+        if (uc == null || !order.getUserId().equals(uc.getUserId())) {
+            throw new BizException(ErrorCode.CONFLICT, "原订单优惠券不存在");
+        }
+        requireChanged(userCouponMapper.update(null, new LambdaUpdateWrapper<UserCoupon>()
+                .set(UserCoupon::getStatus, COUPON_STATUS_UNUSED)
+                .set(UserCoupon::getUsedTime, null)
+                .eq(UserCoupon::getId, userCouponId)
+                .eq(UserCoupon::getStatus, COUPON_STATUS_USED)));
+        requireChanged(couponMapper.decrUsedNum(uc.getCouponId(), 1));
     }
 
     /**
@@ -377,33 +418,29 @@ public class OrderService {
      * @return 支付后的订单视图
      */
     public OrderVO pay(Long orderId) {
-        Long userId = requireUser();
-        SportOrder order = orderMapper.selectById(orderId);
-        if (order == null || !userId.equals(order.getUserId())) {
-            throw new BizException(ErrorCode.NOT_FOUND, "订单不存在");
-        }
-        if (order.getStatus() != null && order.getStatus() == 1) {
+        SportOrder order = requireOwnedOrder(orderId);
+        if (hasStatus(order, ORDER_STATUS_PAID)) {
             return toVO(order, itemsOf(order.getId()));
         }
-        if (order.getStatus() == null || order.getStatus() != 0) {
+        if (!hasStatus(order, ORDER_STATUS_PENDING)) {
             throw new BizException(ErrorCode.CONFLICT, "订单状态不允许支付");
         }
         LocalDateTime now = LocalDateTime.now();
         int updated = orderMapper.update(null, new LambdaUpdateWrapper<SportOrder>()
-                .set(SportOrder::getStatus, 1)
+                .set(SportOrder::getStatus, ORDER_STATUS_PAID)
                 .set(SportOrder::getPayTime, now)
                 .set(SportOrder::getUpdateTime, now)
                 .eq(SportOrder::getId, orderId)
                 .apply("expire_at > CURRENT_TIMESTAMP(3)")
-                .eq(SportOrder::getStatus, 0));
+                .eq(SportOrder::getStatus, ORDER_STATUS_PENDING));
         if (updated == 0) {
             SportOrder latest = orderMapper.lockById(orderId);
-            if (latest != null && latest.getStatus() != null && latest.getStatus() == 1) {
+            if (hasStatus(latest, ORDER_STATUS_PAID)) {
                 return toVO(latest, itemsOf(latest.getId()));
             }
             throw new BizException(ErrorCode.CONFLICT, "订单已关闭或状态不允许支付");
         }
-        order.setStatus(1);
+        order.setStatus(ORDER_STATUS_PAID);
         order.setPayTime(now);
         return toVO(order, itemsOf(order.getId()));
     }
@@ -437,12 +474,21 @@ public class OrderService {
      * <p>非本人订单与不存在统一返回 NOT_FOUND，避免通过错误码探测他人订单是否存在。</p>
      */
     public OrderVO detail(Long orderId) {
+        SportOrder order = requireOwnedOrder(orderId);
+        return toVO(order, itemsOf(orderId));
+    }
+
+    private SportOrder requireOwnedOrder(Long orderId) {
         Long userId = requireUser();
         SportOrder order = orderMapper.selectById(orderId);
         if (order == null || !userId.equals(order.getUserId())) {
             throw new BizException(ErrorCode.NOT_FOUND, "订单不存在");
         }
-        return toVO(order, itemsOf(orderId));
+        return order;
+    }
+
+    private static boolean hasStatus(SportOrder order, int status) {
+        return order != null && Objects.equals(order.getStatus(), status);
     }
 
     private List<SportOrderItem> itemsOf(Long orderId) {
@@ -488,5 +534,9 @@ public class OrderService {
             throw new BizException(ErrorCode.UNAUTHORIZED, "未登录");
         }
         return userId;
+    }
+
+    private record CouponDiscount(Long couponId, int amount) {
+        private static final CouponDiscount NONE = new CouponDiscount(null, 0);
     }
 }

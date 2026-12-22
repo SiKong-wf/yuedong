@@ -7,6 +7,7 @@
 
 package com.yuedong.product.service;
 
+import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.baomidou.mybatisplus.extension.service.impl.ServiceImpl;
 import com.fasterxml.jackson.core.type.TypeReference;
@@ -48,6 +49,9 @@ public class ProductService extends ServiceImpl<ProductMapper, Product> {
 
     private static final String ENABLED_CATEGORY_CACHE_KEY = "yuedong:product:categories:enabled";
     private static final Duration ENABLED_CATEGORY_CACHE_TTL = Duration.ofMinutes(30);
+    private static final int STATUS_ON_SALE = 1;
+    private static final TypeReference<List<ProductCategory>> CATEGORY_LIST_TYPE = new TypeReference<>() {
+    };
 
     private final ProductCategoryMapper categoryMapper;
     private final StringRedisTemplate redisTemplate;
@@ -73,26 +77,35 @@ public class ProductService extends ServiceImpl<ProductMapper, Product> {
         if (local != null) {
             return local;
         }
-        String cachedJson = readCategoryCache();
-        if (cachedJson != null) {
-            try {
-                List<ProductCategory> parsed = objectMapper.readValue(cachedJson, new TypeReference<List<ProductCategory>>() {
-                });
-                List<ProductCategory> snapshot = List.copyOf(parsed);
-                categoryLocalCache.put(ENABLED_CATEGORY_CACHE_KEY, snapshot);
-                return snapshot;
-            } catch (Exception e) {
-                log.warn("商品分类缓存内容损坏，删除后回源 MySQL，key={}", ENABLED_CATEGORY_CACHE_KEY, e);
-                deleteCategoryCacheQuietly();
-            }
+        List<ProductCategory> cached = readCachedCategories();
+        if (cached != null) {
+            return cacheCategoriesLocally(cached);
         }
 
         List<ProductCategory> result = categoryMapper.selectList(
-                new com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper<ProductCategory>()
-                        .eq(ProductCategory::getStatus, 1)
+                new LambdaQueryWrapper<ProductCategory>()
+                        .eq(ProductCategory::getStatus, STATUS_ON_SALE)
                         .orderByAsc(ProductCategory::getSort));
         writeCategoryCache(result);
-        List<ProductCategory> snapshot = List.copyOf(result);
+        return cacheCategoriesLocally(result);
+    }
+
+    private List<ProductCategory> readCachedCategories() {
+        String cachedJson = readCategoryCache();
+        if (cachedJson == null) {
+            return null;
+        }
+        try {
+            return objectMapper.readValue(cachedJson, CATEGORY_LIST_TYPE);
+        } catch (Exception e) {
+            log.warn("商品分类缓存内容损坏，删除后回源 MySQL，key={}", ENABLED_CATEGORY_CACHE_KEY, e);
+            deleteCategoryCacheQuietly();
+            return null;
+        }
+    }
+
+    private List<ProductCategory> cacheCategoriesLocally(List<ProductCategory> categories) {
+        List<ProductCategory> snapshot = List.copyOf(categories);
         categoryLocalCache.put(ENABLED_CATEGORY_CACHE_KEY, snapshot);
         return snapshot;
     }
@@ -150,12 +163,14 @@ public class ProductService extends ServiceImpl<ProductMapper, Product> {
     public PageDTO<ProductVO> pageProducts(ProductPageQuery query, boolean admin) {
         if (!admin && query.getCategoryId() != null && !StringUtils.hasText(query.getKeyword())) {
             List<ProductVO> allProducts = productListCacheService.getCategoryProducts(query.getCategoryId());
-            if (allProducts != null) return paginate(allProducts, query.pageNo(), query.pageSize());
+            if (allProducts != null) {
+                return paginate(allProducts, query.pageNo(), query.pageSize());
+            }
         }
 
         Page<Product> page = new Page<>(query.pageNo(), query.pageSize());
         lambdaQuery()
-                .eq(!admin, Product::getStatus, 1)
+                .eq(!admin, Product::getStatus, STATUS_ON_SALE)
                 .eq(admin && query.getStatus() != null, Product::getStatus, query.getStatus())
                 .eq(query.getCategoryId() != null, Product::getCategoryId, query.getCategoryId())
                 .like(StringUtils.hasText(query.getKeyword()), Product::getName, query.getKeyword())
@@ -190,7 +205,7 @@ public class ProductService extends ServiceImpl<ProductMapper, Product> {
         }
         product.setSold(0);
         save(product);
-        if (product.getId() != null && Integer.valueOf(1).equals(product.getStatus())) {
+        if (product.getId() != null && Objects.equals(STATUS_ON_SALE, product.getStatus())) {
             productBloomFilterService.add(product.getId());
         }
         cacheEvictionSupport.afterCommit(() -> {
@@ -207,10 +222,7 @@ public class ProductService extends ServiceImpl<ProductMapper, Product> {
      */
     @Transactional
     public void updateProduct(Long id, ProductFormDTO dto) {
-        Product old = getById(id);
-        if (old == null) {
-            throw new BizException(ErrorCode.PRODUCT_NOT_FOUND, "商品不存在");
-        }
+        Product old = requireProduct(id);
         Product product = new Product();
         BeanUtils.copyProperties(dto, product);
         product.setId(id);
@@ -234,10 +246,7 @@ public class ProductService extends ServiceImpl<ProductMapper, Product> {
         if (delta == null) {
             throw new BizException(ErrorCode.BAD_REQUEST, "库存调整量不能为空");
         }
-        Product product = getById(id);
-        if (product == null) {
-            throw new BizException(ErrorCode.PRODUCT_NOT_FOUND, "商品不存在");
-        }
+        Product product = requireProduct(id);
         if (delta == 0) {
             return;
         }
@@ -256,12 +265,9 @@ public class ProductService extends ServiceImpl<ProductMapper, Product> {
      */
     @Transactional
     public void changeStatus(Long id, Integer status) {
-        Product product = getById(id);
-        if (product == null) {
-            throw new BizException(ErrorCode.PRODUCT_NOT_FOUND, "商品不存在");
-        }
+        Product product = requireProduct(id);
         lambdaUpdate().set(Product::getStatus, status).eq(Product::getId, id).update();
-        if (Integer.valueOf(1).equals(status)) {
+        if (Objects.equals(STATUS_ON_SALE, status)) {
             productBloomFilterService.add(id);
         }
         cacheEvictionSupport.afterCommit(() -> {
@@ -283,11 +289,18 @@ public class ProductService extends ServiceImpl<ProductMapper, Product> {
      * 查询管理端商品编辑表单数据（包含下架商品与完整 detail 字段）。
      */
     public ProductVO editForm(Long id) {
-        Product product = getById(id);
-        if (product == null) throw new BizException(ErrorCode.PRODUCT_NOT_FOUND, "商品不存在");
+        Product product = requireProduct(id);
         ProductVO form = new ProductVO();
         BeanUtils.copyProperties(product, form);
         return form;
+    }
+
+    private Product requireProduct(Long id) {
+        Product product = getById(id);
+        if (product == null) {
+            throw new BizException(ErrorCode.PRODUCT_NOT_FOUND, "商品不存在");
+        }
+        return product;
     }
 
     private ProductVO toVO(Product p, Map<Long, String> categoryNames) {

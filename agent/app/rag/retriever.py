@@ -149,55 +149,76 @@ def _jieba_words(seg: str) -> tuple[str, ...]:
     return tuple(w.strip() for w in jieba.lcut(seg) if w.strip())
 
 
+def _ascii_tokens(lower: str) -> list[str]:
+    return [word for word in _ASCII_RE.findall(lower) if word not in _STOPWORDS]
+
+
+def _vector_norm(vec: list[float]) -> float:
+    return math.sqrt(math.fsum(v * v for v in vec)) or 1.0
+
+
+def _cosine_top_n(
+    query_vec: list[float],
+    doc_vecs: list[list[float]],
+    doc_norms: list[float],
+    top_n: int,
+) -> list[tuple[int, float]]:
+    q_norm = _vector_norm(query_vec)
+    q_len = len(query_vec)
+    scored: list[tuple[int, float]] = []
+    for idx, dv in enumerate(doc_vecs):
+        if len(dv) != q_len:
+            continue
+        sim = math.fsum(a * b for a, b in zip(query_vec, dv)) / (q_norm * doc_norms[idx])
+        if sim > 0.0:
+            scored.append((idx, sim))
+    scored.sort(key=lambda x: x[1], reverse=True)
+    return scored[:top_n]
+
+
+def _overlap_ratio(query_set: set[str], target_set: set[str]) -> float:
+    return len(query_set & target_set) / len(query_set) if query_set else 0.0
+
+
+def _resolve_threshold(mode: str, threshold: float | None) -> float:
+    if threshold is not None:
+        return threshold
+    return REFUSE_THRESHOLDS.get(mode, REFUSE_THRESHOLDS["default"])
+
+
+def _elapsed_ms(started_at: float) -> float:
+    return round((time.perf_counter() - started_at) * 1000.0, 2)
+
+
 def tokenize_lexical(text: str) -> list[str]:
     """中文词元化（RAG P0）：jieba 词元 + 单字补充（过滤停用词）。
 
     必须保留单字补充：纯 jieba lcut 在 68 题集上 R@1 反降（域内词被切开、丢单字匹配）。
     """
     lower = (text or "").lower()
-    tokens: list[str] = []
-    for word in _ASCII_RE.findall(lower):
-        if word not in _STOPWORDS:
-            tokens.append(word)
+    tokens = _ascii_tokens(lower)
     for seg in _CJK_RE.findall(lower):
-        for w in _jieba_words(seg):
-            if w not in _STOPWORDS:
-                tokens.append(w)
-        for ch in seg:
-            if ch not in _STOPWORDS:
-                tokens.append(ch)
+        tokens.extend(w for w in _jieba_words(seg) if w not in _STOPWORDS)
+        tokens.extend(ch for ch in seg if ch not in _STOPWORDS)
     return tokens
 
 
 def tokenize_bigram(text: str) -> list[str]:
     """旧版 2-gram 词元化（保留作消融对照与回归基线）。"""
     lower = (text or "").lower()
-    tokens: list[str] = []
-    for word in _ASCII_RE.findall(lower):
-        if len(word) >= 1 and word not in _STOPWORDS:
-            tokens.append(word)
+    tokens = _ascii_tokens(lower)
     for seg in _CJK_RE.findall(lower):
-        for i in range(len(seg) - 1):
-            bg = seg[i : i + 2]
-            if bg not in _STOPWORDS:
-                tokens.append(bg)
-        for ch in seg:
-            if ch not in _STOPWORDS:
-                tokens.append(ch)
+        tokens.extend(seg[i : i + 2] for i in range(len(seg) - 1) if seg[i : i + 2] not in _STOPWORDS)
+        tokens.extend(ch for ch in seg if ch not in _STOPWORDS)
     return tokens
 
 
 def query_content_words(text: str) -> list[str]:
     """抽取用于绝对置信度计算的实词（jieba 词元 + 英文/数字，不含单字兜底与停用词）。"""
     lower = (text or "").lower()
-    words: list[str] = []
-    for w in _ASCII_RE.findall(lower):
-        if w not in _STOPWORDS:
-            words.append(w)
+    words = _ascii_tokens(lower)
     for seg in _CJK_RE.findall(lower):
-        for w in _jieba_words(seg):
-            if w not in _STOPWORDS:
-                words.append(w)
+        words.extend(w for w in _jieba_words(seg) if w not in _STOPWORDS)
     return words
 
 
@@ -396,18 +417,14 @@ class KnowledgeRetriever:
             title_toks = tokenize_lexical(ch.title)
             body_toks = tokenize_lexical(ch.content)
 
-            weighted_tf: Counter[str] = Counter()
-            for tok in body_toks:
-                weighted_tf[tok] += 1
+            weighted_tf: Counter[str] = Counter(body_toks)
+            weighted_tf.update(title_toks)
             for tok in heading_toks:
                 weighted_tf[tok] += 2
-            for tok in title_toks:
-                weighted_tf[tok] += 1
 
             doc_tf.append(weighted_tf)
             doc_len.append(max(1, sum(weighted_tf.values())))
-            for tok in weighted_tf:
-                df[tok] += 1
+            df.update(weighted_tf.keys())
 
             # 语义向量特征：词元 + 领域概念标签（仅小节标题概念高权，避免同文件大标题污染所有切片）
             sem_tf: Counter[str] = Counter(weighted_tf)
@@ -418,8 +435,7 @@ class KnowledgeRetriever:
             for c in h_concepts:
                 sem_tf[c] += 6
             sem_tfs.append(sem_tf)
-            for feat in sem_tf:
-                sem_df[feat] += 1
+            sem_df.update(sem_tf.keys())
 
             self._heading_tokens.append(set(heading_toks))
             self._heading_concepts.append(set(h_concepts))
@@ -433,15 +449,18 @@ class KnowledgeRetriever:
             tok: math.log(1.0 + (n_docs - freq + 0.5) / (freq + 0.5))
             for tok, freq in df.items()
         }
-
-        sem_idf = {
+        self._sem_idf = {
             feat: math.log((n_docs + 1.0) / (freq + 1.0)) + 1.0
             for feat, freq in sem_df.items()
         }
-        self._sem_idf = sem_idf
+        self._tfidf_vecs, self._tfidf_norms = self._build_tfidf_vectors(sem_tfs, self._sem_idf)
 
-        dense_vecs: list[dict[str, float]] = []
-        dense_norms: list[float] = []
+    @staticmethod
+    def _build_tfidf_vectors(
+        sem_tfs: list[Counter[str]], sem_idf: dict[str, float]
+    ) -> tuple[list[dict[str, float]], list[float]]:
+        vecs: list[dict[str, float]] = []
+        norms: list[float] = []
         for stf in sem_tfs:
             vec: dict[str, float] = {}
             norm_sq = 0.0
@@ -451,11 +470,9 @@ class KnowledgeRetriever:
                     weight *= 1.8
                 vec[feat] = weight
                 norm_sq += weight * weight
-            dense_vecs.append(vec)
-            dense_norms.append(math.sqrt(norm_sq) if norm_sq > 0 else 1.0)
-
-        self._tfidf_vecs = dense_vecs
-        self._tfidf_norms = dense_norms
+            vecs.append(vec)
+            norms.append(math.sqrt(norm_sq) if norm_sq > 0 else 1.0)
+        return vecs, norms
 
     def _score_legacy_bigram(self, query: str) -> list[tuple[int, float]]:
         """精确复现原版 2-gram 子串匹配逻辑，作为消融基线。"""
@@ -574,16 +591,12 @@ class KnowledgeRetriever:
             bm25_norm = bmap.get(idx, 0.0) / max_bm25
             vec_norm = vmap.get(idx, 0.0) / max_vec
 
-            h_toks = self._heading_tokens[idx]
-            h_concepts = self._heading_concepts[idx]
-            tok_h_overlap = len(q_core_tokens & h_toks) / max(1, len(q_core_tokens)) if q_core_tokens else 0.0
-            con_h_overlap = len(q_concepts & h_concepts) / max(1, len(q_concepts)) if q_concepts else 0.0
+            tok_h_overlap = _overlap_ratio(q_core_tokens, self._heading_tokens[idx])
+            con_h_overlap = _overlap_ratio(q_concepts, self._heading_concepts[idx])
             heading_align = max(tok_h_overlap, con_h_overlap)
 
-            doc_toks = set(self._doc_tf[idx].keys())
-            doc_concepts = self._chunk_concepts[idx]
-            tok_cov = len(q_core_tokens & doc_toks) / max(1, len(q_core_tokens)) if q_core_tokens else 0.0
-            con_cov = len(q_concepts & doc_concepts) / max(1, len(q_concepts)) if q_concepts else 0.0
+            tok_cov = _overlap_ratio(q_core_tokens, set(self._doc_tf[idx].keys()))
+            con_cov = _overlap_ratio(q_concepts, self._chunk_concepts[idx])
             coverage = (0.45 * tok_cov + 0.55 * con_cov) if q_concepts else tok_cov
 
             lower_content = ch.content.lower()
@@ -646,9 +659,7 @@ class KnowledgeRetriever:
             self._dense_error = embedder.error or "embedding count mismatch"
             return
         self._bge_vectors = vectors
-        self._bge_norms = [
-            math.sqrt(math.fsum(v * v for v in vec)) or 1.0 for vec in vectors
-        ]
+        self._bge_norms = [_vector_norm(vec) for vec in vectors]
         self._dense_available = True
 
     def _score_dense(self, query: str, top_n: int = 12) -> list[tuple[int, float]]:
@@ -661,15 +672,7 @@ class KnowledgeRetriever:
             self._dense_available = False
             self._dense_error = self._embedder.error or "query embed failed"
             return []
-        q = qv[0]
-        q_norm = math.sqrt(math.fsum(v * v for v in q)) or 1.0
-        scored: list[tuple[int, float]] = []
-        for idx, dv in enumerate(self._bge_vectors):
-            sim = math.fsum(a * b for a, b in zip(q, dv)) / (q_norm * self._bge_norms[idx])
-            if sim > 0.0:
-                scored.append((idx, sim))
-        scored.sort(key=lambda x: x[1], reverse=True)
-        return scored[:top_n]
+        return _cosine_top_n(qv[0], self._bge_vectors, self._bge_norms, top_n)
 
     def _ensure_api_dense(self) -> None:
         """懒加载外部 Embedding API 编码器并用磁盘缓存编码全部知识切片。"""
@@ -697,9 +700,7 @@ class KnowledgeRetriever:
             self._api_dense_error = embedder.error or "api embedding count mismatch"
             return
         self._api_vectors = vectors
-        self._api_norms = [
-            math.sqrt(math.fsum(v * v for v in vec)) or 1.0 for vec in vectors
-        ]
+        self._api_norms = [_vector_norm(vec) for vec in vectors]
         self._api_cache_hit = cache_hit
         self._api_dense_available = True
         self._api_dense_error = None
@@ -714,16 +715,7 @@ class KnowledgeRetriever:
             self._api_dense_error = self._api_embedder.error or "api query embed failed"
             return []
         self._api_dense_error = None
-        q_norm = math.sqrt(math.fsum(v * v for v in q)) or 1.0
-        scored: list[tuple[int, float]] = []
-        for idx, dv in enumerate(self._api_vectors):
-            if len(dv) != len(q):
-                continue
-            sim = math.fsum(a * b for a, b in zip(q, dv)) / (q_norm * self._api_norms[idx])
-            if sim > 0.0:
-                scored.append((idx, sim))
-        scored.sort(key=lambda x: x[1], reverse=True)
-        return scored[:top_n]
+        return _cosine_top_n(q, self._api_vectors, self._api_norms, top_n)
 
     def _ensure_api_reranker(self) -> None:
         if self._api_reranker_attempted:
@@ -753,6 +745,154 @@ class KnowledgeRetriever:
         self._reranker_available = bool(reranker.available)
         self._reranker_error = reranker.error
 
+    def _local_hybrid_rerank(
+        self, q: str, bm25_hits: list[tuple[int, float]]
+    ) -> tuple[list[tuple[int, float]], list[tuple[int, float]]]:
+        """本地 BM25 + TF-IDF 向量 RRF 融合 + 交叉特征精排（默认及外部不可用时的降级链路）。"""
+        vec_hits = self._score_vector(q)
+        rrf_hits = self._fuse_rrf(bm25_hits, vec_hits)
+        rerank_hits = self._rerank(
+            q, rrf_hits, bm25_scores=dict(bm25_hits), vec_scores=dict(vec_hits)
+        )
+        return vec_hits, rerank_hits
+
+    def _rerank_docs(self, pool: list[tuple[int, float]]) -> list[str]:
+        return [f"{self.chunks[idx].heading}\n{self.chunks[idx].content}" for idx, _ in pool]
+
+    def _hits_hybrid_api_rerank(
+        self, q: str, meta: dict[str, Any]
+    ) -> tuple[
+        list[tuple[int, float]],
+        list[tuple[int, float]],
+        list[tuple[int, float]],
+        dict[int, float],
+    ]:
+        t0 = time.perf_counter()
+        bm25_hits = self._score_bm25(q)
+        meta["stageMs"]["bm25_ms"] = _elapsed_ms(t0)
+
+        t1 = time.perf_counter()
+        dense_hits = self._score_api_dense(q)
+        meta["stageMs"]["dense_ms"] = _elapsed_ms(t1)
+
+        if not self._api_dense_available or (not dense_hits and self._api_dense_error):
+            # 外部 Embedding API 未配置或调用失败 → 优雅降级为本地 hybrid_rerank（BM25 + TF-IDF）
+            meta.update(
+                {
+                    "backend": "unavailable",
+                    "degradedMode": "api_embed_unavailable",
+                    "backendError": self._api_dense_error,
+                }
+            )
+            vec_hits, rerank_hits = self._local_hybrid_rerank(q, bm25_hits)
+            return rerank_hits, bm25_hits, vec_hits, dict(rerank_hits)
+
+        meta["backend"] = "api"
+        meta["cacheHit"] = self._api_cache_hit
+        rrf_hits = self._fuse_rrf(bm25_hits, dense_hits)
+        base = self._rerank(
+            q, rrf_hits, bm25_scores=dict(bm25_hits), vec_scores=dict(dense_hits)
+        )
+        self._ensure_api_reranker()
+        if not self._api_reranker_available or self._api_reranker is None:
+            meta["degradedMode"] = "api_rerank_unavailable"
+            meta["backendError"] = self._api_reranker_error
+            return base, bm25_hits, dense_hits, dict(base)
+        if not base:
+            return base, bm25_hits, dense_hits, {}
+
+        pool = base[:API_RERANK_POOL_SIZE]
+        docs = self._rerank_docs(pool)
+        t2 = time.perf_counter()
+        ce_scores = self._api_reranker.score(q, docs)
+        meta["stageMs"]["rerank_ms"] = _elapsed_ms(t2)
+        meta["apiDenseScores"] = dict(dense_hits)
+
+        if ce_scores is None or len(ce_scores) != len(docs):
+            meta["degradedMode"] = "api_rerank_unavailable"
+            meta["backendError"] = self._api_reranker.error
+            return base, bm25_hits, dense_hits, dict(base)
+
+        merged = sorted(
+            [
+                (idx, 0.35 * float(bs) + 0.65 * float(cs))
+                for (idx, bs), cs in zip(pool, ce_scores)
+            ],
+            key=lambda x: x[1],
+            reverse=True,
+        )
+        hits = merged + base[len(pool) :]
+        meta["rerankReason"] = "api_rerank"
+        meta["apiRerankScores"] = {idx: float(cs) for (idx, _), cs in zip(pool, ce_scores)}
+        return hits, bm25_hits, dense_hits, dict(hits)
+
+    def _hits_hybrid_bge_rerank(
+        self, q: str, meta: dict[str, Any]
+    ) -> tuple[
+        list[tuple[int, float]],
+        list[tuple[int, float]],
+        list[tuple[int, float]],
+        dict[int, float],
+    ]:
+        bm25_hits = self._score_bm25(q)
+        dense_hits = self._score_dense(q)
+        if not self._dense_available:
+            # 向量不可用 → 降级为关键词 + 旧语义特征路径
+            meta.update(
+                {
+                    "backend": "unavailable",
+                    "degradedMode": "keyword_only",
+                    "backendError": self._dense_error,
+                }
+            )
+            vec_hits, rerank_hits = self._local_hybrid_rerank(q, bm25_hits)
+            return rerank_hits, bm25_hits, vec_hits, dict(rerank_hits)
+
+        meta["backend"] = "fastembed"
+        rrf_hits = self._fuse_rrf(bm25_hits, dense_hits)
+        base = self._rerank(
+            q, rrf_hits, bm25_scores=dict(bm25_hits), vec_scores=dict(dense_hits)
+        )
+        self._ensure_reranker()
+        if not self._reranker_available:
+            meta["degradedMode"] = "reranker_unavailable"
+            meta["backendError"] = self._reranker_error
+            return base, bm25_hits, dense_hits, dict(base)
+        if not base:
+            return base, bm25_hits, dense_hits, {}
+
+        top1_bm25 = bm25_hits[0][0] if bm25_hits else None
+        top1_dense = dense_hits[0][0] if dense_hits else None
+        margin = (base[0][1] - base[1][1]) if len(base) > 1 else 1.0
+        trigger: str | None = None
+        if top1_bm25 != top1_dense:
+            trigger = "top1_disagree"
+        elif margin < RERANK_MARGIN_THRESHOLD:
+            trigger = "close_margin"
+        if not trigger:
+            return base, bm25_hits, dense_hits, dict(base)
+
+        pool = base[:RERANK_POOL_SIZE]
+        docs = self._rerank_docs(pool)
+        ce_scores = self._reranker.score(q, docs)
+        if ce_scores is None or len(ce_scores) != len(docs):
+            meta["degradedMode"] = "reranker_error"
+            meta["backendError"] = self._reranker_error
+            return base, bm25_hits, dense_hits, dict(base)
+
+        ce_max = max(ce_scores) or 1.0
+        merged = sorted(
+            [
+                (idx, 0.5 * float(bs) + 0.5 * (float(cs) / ce_max))
+                for (idx, bs), cs in zip(pool, ce_scores)
+            ],
+            key=lambda x: x[1],
+            reverse=True,
+        )
+        hits = merged + base[len(pool) :]
+        meta["rerankReason"] = trigger
+        return hits, bm25_hits, dense_hits, dict(hits)
+
     def _hits_for_mode(
         self, q: str, mode: str
     ) -> tuple[
@@ -765,8 +905,7 @@ class KnowledgeRetriever:
         """按 mode 计算排序结果与各阶段中间分（raw bm25 / raw vector / fused rerank）+ 元数据。"""
         bm25_hits: list[tuple[int, float]] = []
         vec_hits: list[tuple[int, float]] = []
-        rrf_hits: list[tuple[int, float]] = []
-        rerank_hits: list[tuple[int, float]] = []
+        rerank_scores: dict[int, float] = {}
         meta: dict[str, Any] = {
             "backend": "none",
             "degradedMode": None,
@@ -781,7 +920,7 @@ class KnowledgeRetriever:
         elif mode == "bm25":
             t0 = time.perf_counter()
             bm25_hits = self._score_bm25(q)
-            meta["stageMs"]["bm25_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
+            meta["stageMs"]["bm25_ms"] = _elapsed_ms(t0)
             hits = bm25_hits
         elif mode == "vector":
             vec_hits = self._score_vector(q)
@@ -790,167 +929,86 @@ class KnowledgeRetriever:
         elif mode == "hybrid_rrf":
             bm25_hits = self._score_bm25(q)
             vec_hits = self._score_vector(q)
-            rrf_hits = self._fuse_rrf(bm25_hits, vec_hits)
-            hits = rrf_hits
+            hits = self._fuse_rrf(bm25_hits, vec_hits)
         elif mode == "hybrid_api_rerank":
-            t0 = time.perf_counter()
-            bm25_hits = self._score_bm25(q)
-            meta["stageMs"]["bm25_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
-
-            t1 = time.perf_counter()
-            dense_hits = self._score_api_dense(q)
-            meta["stageMs"]["dense_ms"] = round((time.perf_counter() - t1) * 1000.0, 2)
-
-            if not self._api_dense_available or (not dense_hits and self._api_dense_error):
-                # 外部 Embedding API 未配置或调用失败 → 优雅降级为本地 hybrid_rerank（BM25 + TF-IDF）
-                meta.update(
-                    {
-                        "backend": "unavailable",
-                        "degradedMode": "api_embed_unavailable",
-                        "backendError": self._api_dense_error,
-                    }
-                )
-                vec_hits = self._score_vector(q)
-                rrf_hits = self._fuse_rrf(bm25_hits, vec_hits)
-                rerank_hits = self._rerank(
-                    q,
-                    rrf_hits,
-                    bm25_scores=dict(bm25_hits),
-                    vec_scores=dict(vec_hits),
-                )
-                hits = rerank_hits
-            else:
-                vec_hits = dense_hits
-                meta["backend"] = "api"
-                meta["cacheHit"] = self._api_cache_hit
-                rrf_hits = self._fuse_rrf(bm25_hits, dense_hits)
-                base = self._rerank(
-                    q,
-                    rrf_hits,
-                    bm25_scores=dict(bm25_hits),
-                    vec_scores=dict(dense_hits),
-                )
-                hits = base
-                rerank_hits = dict(base)
-                self._ensure_api_reranker()
-                if not self._api_reranker_available or self._api_reranker is None:
-                    meta["degradedMode"] = "api_rerank_unavailable"
-                    meta["backendError"] = self._api_reranker_error
-                elif base:
-                    pool = base[:API_RERANK_POOL_SIZE]
-                    docs = [
-                        f"{self.chunks[idx].heading}\n{self.chunks[idx].content}"
-                        for idx, _ in pool
-                    ]
-                    t2 = time.perf_counter()
-                    ce_scores = self._api_reranker.score(q, docs)
-                    meta["stageMs"]["rerank_ms"] = round((time.perf_counter() - t2) * 1000.0, 2)
-                    if ce_scores is not None and len(ce_scores) == len(docs):
-                        api_rerank_map = {
-                            idx: float(cs) for (idx, _), cs in zip(pool, ce_scores)
-                        }
-                        merged = sorted(
-                            [
-                                (idx, 0.35 * float(bs) + 0.65 * float(cs))
-                                for (idx, bs), cs in zip(pool, ce_scores)
-                            ],
-                            key=lambda x: x[1],
-                            reverse=True,
-                        )
-                        hits = merged + base[len(pool) :]
-                        rerank_hits = dict(hits)
-                        meta["rerankReason"] = "api_rerank"
-                        meta["apiRerankScores"] = api_rerank_map
-                        meta["apiDenseScores"] = dict(dense_hits)
-                    else:
-                        meta["degradedMode"] = "api_rerank_unavailable"
-                        meta["backendError"] = self._api_reranker.error
-                        meta["apiDenseScores"] = dict(dense_hits)
+            hits, bm25_hits, vec_hits, rerank_scores = self._hits_hybrid_api_rerank(q, meta)
         elif mode == "hybrid_bge_rerank":
-            bm25_hits = self._score_bm25(q)
-            dense_hits = self._score_dense(q)
-            if not self._dense_available:
-                # 向量不可用 → 降级为关键词 + 旧语义特征路径
-                meta.update(
-                    {
-                        "backend": "unavailable",
-                        "degradedMode": "keyword_only",
-                        "backendError": self._dense_error,
-                    }
-                )
-                vec_hits = self._score_vector(q)
-                rrf_hits = self._fuse_rrf(bm25_hits, vec_hits)
-                rerank_hits = self._rerank(
-                    q,
-                    rrf_hits,
-                    bm25_scores=dict(bm25_hits),
-                    vec_scores=dict(vec_hits),
-                )
-                hits = rerank_hits
-            else:
-                vec_hits = dense_hits
-                meta["backend"] = "fastembed"
-                rrf_hits = self._fuse_rrf(bm25_hits, dense_hits)
-                base = self._rerank(
-                    q,
-                    rrf_hits,
-                    bm25_scores=dict(bm25_hits),
-                    vec_scores=dict(dense_hits),
-                )
-                hits = base
-                rerank_hits = dict(base)
-                self._ensure_reranker()
-                if not self._reranker_available:
-                    meta["degradedMode"] = "reranker_unavailable"
-                    meta["backendError"] = self._reranker_error
-                elif base:
-                    top1_bm25 = bm25_hits[0][0] if bm25_hits else None
-                    top1_dense = dense_hits[0][0] if dense_hits else None
-                    margin = (base[0][1] - base[1][1]) if len(base) > 1 else 1.0
-                    trigger: str | None = None
-                    if top1_bm25 != top1_dense:
-                        trigger = "top1_disagree"
-                    elif margin < RERANK_MARGIN_THRESHOLD:
-                        trigger = "close_margin"
-                    if trigger:
-                        pool = base[:RERANK_POOL_SIZE]
-                        docs = [
-                            f"{self.chunks[idx].heading}\n{self.chunks[idx].content}"
-                            for idx, _ in pool
-                        ]
-                        ce_scores = self._reranker.score(q, docs)
-                        if ce_scores is not None and len(ce_scores) == len(docs):
-                            ce_max = max(ce_scores) or 1.0
-                            merged = sorted(
-                                [
-                                    (
-                                        idx,
-                                        0.5 * float(bs) + 0.5 * (float(cs) / ce_max),
-                                    )
-                                    for (idx, bs), cs in zip(pool, ce_scores)
-                                ],
-                                key=lambda x: x[1],
-                                reverse=True,
-                            )
-                            hits = merged + base[len(pool) :]
-                            rerank_hits = dict(hits)
-                            meta["rerankReason"] = trigger
-                        else:
-                            meta["degradedMode"] = "reranker_error"
-                            meta["backendError"] = self._reranker_error
+            hits, bm25_hits, vec_hits, rerank_scores = self._hits_hybrid_bge_rerank(q, meta)
         else:
             bm25_hits = self._score_bm25(q)
-            vec_hits = self._score_vector(q)
-            rrf_hits = self._fuse_rrf(bm25_hits, vec_hits)
-            rerank_hits = self._rerank(
-                q,
-                rrf_hits,
-                bm25_scores=dict(bm25_hits),
-                vec_scores=dict(vec_hits),
-            )
+            vec_hits, rerank_hits = self._local_hybrid_rerank(q, bm25_hits)
             hits = rerank_hits
+            rerank_scores = dict(rerank_hits)
 
-        return hits, dict(bm25_hits), dict(vec_hits), dict(rerank_hits), meta
+        return hits, dict(bm25_hits), dict(vec_hits), rerank_scores, meta
+
+    def _calibrate_confidence(
+        self,
+        q: str,
+        top_idx: int | None,
+        top_raw_bm25: float,
+        meta: dict[str, Any],
+    ) -> tuple[float, str, bool]:
+        confidence, basis, zero_signal = self._confidence(q, top_idx, top_raw_bm25)
+        if top_idx is None:
+            return confidence, basis, zero_signal
+        # 外部 API 模式拿到真实稠密余弦 / 交叉编码分时，将其融入绝对置信度校准（压制半相关词面欺骗）
+        api_rerank_map = meta.get("apiRerankScores")
+        if isinstance(api_rerank_map, dict) and top_idx in api_rerank_map:
+            rr_val = float(api_rerank_map[top_idx])
+            return 0.40 * confidence + 0.60 * rr_val, f"{basis};rerank={rr_val:.3f}", zero_signal
+        api_dense_map = meta.get("apiDenseScores")
+        if isinstance(api_dense_map, dict) and top_idx in api_dense_map:
+            ds_val = max(0.0, min(1.0, float(api_dense_map[top_idx])))
+            return 0.65 * confidence + 0.35 * ds_val, f"{basis};dense_sim={ds_val:.3f}", zero_signal
+        return confidence, basis, zero_signal
+
+    @staticmethod
+    def _evaluate_refusal(
+        q: str,
+        top_idx: int | None,
+        confidence: float,
+        basis: str,
+        zero_signal: bool,
+        th: float,
+    ) -> tuple[bool, str | None, float, str]:
+        oos_reason = check_out_of_scope_intent(q)
+        if oos_reason is not None:
+            return (
+                True,
+                oos_reason,
+                min(confidence, max(0.0, th - 0.15)),
+                f"{basis};intent_gate={oos_reason}",
+            )
+        if top_idx is None:
+            return True, "empty", confidence, basis
+        if confidence < th:
+            return True, ("low_score" if zero_signal else "low_confidence"), confidence, basis
+        return False, None, confidence, basis
+
+    def _format_chunk_hit(
+        self,
+        rank: int,
+        idx: int,
+        score: float,
+        raw_bm25: dict[int, float],
+        raw_vec: dict[int, float],
+        raw_rerank: dict[int, float],
+    ) -> dict[str, Any]:
+        ch = self.chunks[idx]
+        return {
+            "rank": rank,
+            "chunkId": ch.chunk_id,
+            "source": ch.source,
+            "title": ch.title,
+            "heading": ch.heading,
+            "citation": ch.citation,
+            "content": ch.content[:1200],
+            "score": round(float(score), 4),
+            "kwScore": round(float(raw_bm25.get(idx, 0.0)), 4) if raw_bm25 else None,
+            "vecSim": round(float(raw_vec[idx]), 4) if idx in raw_vec else None,
+            "rerankScore": round(float(raw_rerank[idx]), 4) if idx in raw_rerank else None,
+        }
 
     def _build_result(
         self,
@@ -964,62 +1022,18 @@ class KnowledgeRetriever:
         threshold: float | None,
         meta: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        th = threshold if threshold is not None else REFUSE_THRESHOLDS.get(
-            mode, REFUSE_THRESHOLDS["default"]
-        )
+        th = _resolve_threshold(mode, threshold)
         meta = meta or {}
         top_idx = hits[0][0] if hits else None
         top_raw_bm25 = raw_bm25.get(top_idx, 0.0) if top_idx is not None else 0.0
-        confidence, basis, zero_signal = self._confidence(q, top_idx, top_raw_bm25)
-
-        # 外部 API 模式拿到真实稠密余弦 / 交叉编码分时，将其融入绝对置信度校准（压制半相关词面欺骗）
-        api_rerank_map = meta.get("apiRerankScores") if isinstance(meta.get("apiRerankScores"), dict) else None
-        api_dense_map = meta.get("apiDenseScores") if isinstance(meta.get("apiDenseScores"), dict) else None
-        if top_idx is not None and api_rerank_map and top_idx in api_rerank_map:
-            rr_val = float(api_rerank_map[top_idx])
-            confidence = 0.40 * confidence + 0.60 * rr_val
-            basis = f"{basis};rerank={rr_val:.3f}"
-        elif top_idx is not None and api_dense_map and top_idx in api_dense_map:
-            ds_val = max(0.0, min(1.0, float(api_dense_map[top_idx])))
-            confidence = 0.65 * confidence + 0.35 * ds_val
-            basis = f"{basis};dense_sim={ds_val:.3f}"
-
-        oos_reason = check_out_of_scope_intent(q)
-        if oos_reason is not None:
-            should_refuse = True
-            refuse_reason = oos_reason
-            confidence = min(confidence, max(0.0, th - 0.15))
-            basis = f"{basis};intent_gate={oos_reason}"
-        elif top_idx is None:
-            should_refuse, refuse_reason = True, "empty"
-        elif confidence < th:
-            should_refuse = True
-            refuse_reason = "low_score" if zero_signal else "low_confidence"
-        else:
-            should_refuse, refuse_reason = False, None
-
-        chunks: list[dict[str, Any]] = []
-        for rank, (idx, score) in enumerate(hits[:top_k], start=1):
-            ch = self.chunks[idx]
-            chunks.append(
-                {
-                    "rank": rank,
-                    "chunkId": ch.chunk_id,
-                    "source": ch.source,
-                    "title": ch.title,
-                    "heading": ch.heading,
-                    "citation": ch.citation,
-                    "content": ch.content[:1200],
-                    "score": round(float(score), 4),
-                    "kwScore": round(float(raw_bm25.get(idx, 0.0)), 4)
-                    if raw_bm25
-                    else None,
-                    "vecSim": round(float(raw_vec[idx]), 4) if idx in raw_vec else None,
-                    "rerankScore": round(float(raw_rerank[idx]), 4)
-                    if idx in raw_rerank
-                    else None,
-                }
-            )
+        confidence, basis, zero_signal = self._calibrate_confidence(q, top_idx, top_raw_bm25, meta)
+        should_refuse, refuse_reason, confidence, basis = self._evaluate_refusal(
+            q, top_idx, confidence, basis, zero_signal, th
+        )
+        chunks = [
+            self._format_chunk_hit(rank, idx, score, raw_bm25, raw_vec, raw_rerank)
+            for rank, (idx, score) in enumerate(hits[:top_k], start=1)
+        ]
 
         return {
             "mode": mode,
@@ -1063,14 +1077,7 @@ class KnowledgeRetriever:
                 "confidence": 0.0,
                 "confidenceBasis": "coverage=0.000;bm25_raw=0.000",
                 "refuseReason": "empty",
-                "threshold": round(
-                    float(
-                        threshold
-                        if threshold is not None
-                        else REFUSE_THRESHOLDS.get(mode, REFUSE_THRESHOLDS["default"])
-                    ),
-                    4,
-                ),
+                "threshold": round(float(_resolve_threshold(mode, threshold)), 4),
                 "thresholdMode": "absolute",
                 "hits": [],
                 "chunks": [],
@@ -1099,44 +1106,20 @@ class KnowledgeRetriever:
 
         bm25_hits = self._score_bm25(q)
         if mode == "hybrid_api_rerank":
-            vec_hits = self._score_api_dense(q)
-            if not vec_hits:
-                vec_hits = self._score_vector(q)
-            rrf_hits = self._fuse_rrf(bm25_hits, vec_hits) if vec_hits else []
-            rerank_hits = (
-                self._rerank(
-                    q, rrf_hits, bm25_scores=dict(bm25_hits), vec_scores=dict(vec_hits)
-                )
-                if rrf_hits
-                else []
-            )
+            vec_hits = self._score_api_dense(q) or self._score_vector(q)
         elif mode == "hybrid_bge_rerank":
             vec_hits = self._score_dense(q)
-            rrf_hits = self._fuse_rrf(bm25_hits, vec_hits) if vec_hits else []
-            rerank_hits = (
-                self._rerank(
-                    q, rrf_hits, bm25_scores=dict(bm25_hits), vec_scores=dict(vec_hits)
-                )
-                if rrf_hits
-                else []
-            )
+        elif mode in ("vector", "hybrid_rrf", "hybrid_rerank"):
+            vec_hits = self._score_vector(q)
         else:
-            vec_hits = (
-                self._score_vector(q)
-                if mode in ("vector", "hybrid_rrf", "hybrid_rerank")
-                else []
-            )
-            rrf_hits = self._fuse_rrf(bm25_hits, vec_hits) if vec_hits else []
-            rerank_hits = (
-                self._rerank(
-                    q,
-                    rrf_hits,
-                    bm25_scores=dict(bm25_hits),
-                    vec_scores=dict(vec_hits),
-                )
-                if mode == "hybrid_rerank"
-                else []
-            )
+            vec_hits = []
+
+        rrf_hits = self._fuse_rrf(bm25_hits, vec_hits) if vec_hits else []
+        rerank_hits = (
+            self._rerank(q, rrf_hits, bm25_scores=dict(bm25_hits), vec_scores=dict(vec_hits))
+            if rrf_hits and mode in ("hybrid_api_rerank", "hybrid_bge_rerank", "hybrid_rerank")
+            else []
+        )
 
         def _stage(items: list[tuple[int, float]]) -> list[dict[str, Any]]:
             return [

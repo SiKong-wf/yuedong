@@ -63,6 +63,15 @@ import java.util.stream.Collectors;
 public class PointsService extends ServiceImpl<PointsRecordMapper, PointsRecord> {
 
     private static final int SECONDS_PER_UNIT = 600;
+    private static final int TYPE_SPORT = 1;
+    private static final int TYPE_SIGN = 2;
+    private static final int TYPE_SIGN_STREAK = 3;
+    private static final int TYPE_ADJUST = 4;
+    private static final String BIZ_PREFIX_SPORT = "sport:";
+    private static final String BIZ_PREFIX_ADJUST = "adjust:";
+    private static final String DAILY_INIT_FIELD = "_init";
+    private static final Duration DAILY_COUNTER_TTL = Duration.ofDays(2);
+    private static final int MAX_SPORT_POINTS_QUERY = 200;
 
     /** Lua 约定：当日计数 key 不存在时返回该哨兵值，表示需要先用数据库回填再重试。 */
     private static final long DAILY_KEY_MISSING = -1L;
@@ -100,11 +109,11 @@ public class PointsService extends ServiceImpl<PointsRecordMapper, PointsRecord>
         if (rawPoints <= 0) {
             return;
         }
-        String bizKey = "sport:" + event.getRecordId();
+        String bizKey = BIZ_PREFIX_SPORT + event.getRecordId();
         // bizDate 取提交日而非消费日，保证补投/延迟消息仍计入正确日期。
         LocalDate bizDate = event.getBizDate() == null ? LocalDate.now() : event.getBizDate();
         Season season = seasonService.forDate(bizDate);
-        String totalKey = RedisKeys.DAILY_TOTAL + bizDate + ":" + event.getUserId();
+        String totalKey = dailyTotalKey(bizDate, event.getUserId());
         // 单次 Lua 完成「存在性检查 + recordId 幂等占位 + 上限裁剪」，key 缺失时由 evalDailyCap 内部回填并重试。
         int realPoints = evalDailyCap(totalKey, rawPoints, event.getUserId(), event.getRecordId(), bizDate);
         if (realPoints <= 0) {
@@ -117,37 +126,39 @@ public class PointsService extends ServiceImpl<PointsRecordMapper, PointsRecord>
         record.setSportRecordId(event.getRecordId());
         record.setUserSportId(event.getUserSportId());
         record.setBizKey(bizKey);
-        record.setPointsType(1);
+        record.setPointsType(TYPE_SPORT);
         record.setPoints(realPoints);
         record.setSeasonId(season.getId());
         record.setBizDate(bizDate);
         try {
             save(record);
         } catch (DuplicateKeyException e) {
-            // 仅在重复投递或先行失效墓碑撞上 uk_user_biz 时才回查：常规路径零前置 SELECT。
-            PointsRecord winner = lambdaQuery()
-                    .eq(PointsRecord::getUserId, event.getUserId())
-                    .eq(PointsRecord::getBizKey, bizKey)
-                    .one();
-            if (winner != null && Integer.valueOf(4).equals(winner.getPointsType())) {
-                releaseDailyCapQuietly(event.getUserId(), event.getRecordId(), bizDate);
-                log.info("运动记录已先行失效，忽略迟到的计分事件：userId={}, recordId={}",
-                        event.getUserId(), event.getRecordId());
-            } else if (lambdaQuery().eq(PointsRecord::getUserId, event.getUserId())
-                    .eq(PointsRecord::getBizKey, "adjust:" + event.getRecordId()).count() > 0) {
-                // 已入账且已冲正：冲正时额度占位已释放，本次重投在 Lua 中重新占用了额度，需归还
-                releaseDailyCapQuietly(event.getUserId(), event.getRecordId(), bizDate);
-            } else if (winner != null && !Integer.valueOf(rawPoints).equals(winner.getPoints())) {
-                log.warn("幂等命中但分数不一致：userId={}, bizKey={}, 已入账={} 分, 当前规则算出={} 分"
-                                + "（前者小于后者可能是当初被日上限裁剪，属正常）",
-                        event.getUserId(), bizKey, winner.getPoints(), rawPoints);
-            }
+            handleDuplicateCreated(event, bizKey, bizDate, rawPoints);
             return;
         }
-        // 同事务增量维护赛季积分汇总表，保证汇总表与账本强一致。
-        userSeasonPointsMapper.addPoints(season.getId(), event.getUserId(), realPoints);
-        // 事务提交后无锁 ZINCRBY 增量更新实时榜单，失败时自动落 board_refresh 兜底。
-        boardService.increment(event.getUserId(), realPoints, season.getId());
+        syncSeasonAndBoard(season.getId(), event.getUserId(), realPoints);
+    }
+
+    private void handleDuplicateCreated(SportRecordCreatedEvent event, String bizKey,
+                                        LocalDate bizDate, int rawPoints) {
+        // 仅在重复投递或先行失效墓碑撞上 uk_user_biz 时才回查：常规路径零前置 SELECT。
+        PointsRecord winner = findByBizKey(event.getUserId(), bizKey);
+        if (winner != null && Integer.valueOf(TYPE_ADJUST).equals(winner.getPointsType())) {
+            releaseDailyCapQuietly(event.getUserId(), event.getRecordId(), bizDate);
+            log.info("运动记录已先行失效，忽略迟到的计分事件：userId={}, recordId={}",
+                    event.getUserId(), event.getRecordId());
+            return;
+        }
+        if (existsByBizKey(event.getUserId(), BIZ_PREFIX_ADJUST + event.getRecordId())) {
+            // 已入账且已冲正：冲正时额度占位已释放，本次重投在 Lua 中重新占用了额度，需归还
+            releaseDailyCapQuietly(event.getUserId(), event.getRecordId(), bizDate);
+            return;
+        }
+        if (winner != null && !Integer.valueOf(rawPoints).equals(winner.getPoints())) {
+            log.warn("幂等命中但分数不一致：userId={}, bizKey={}, 已入账={} 分, 当前规则算出={} 分"
+                            + "（前者小于后者可能是当初被日上限裁剪，属正常）",
+                    event.getUserId(), bizKey, winner.getPoints(), rawPoints);
+        }
     }
 
     /**
@@ -162,46 +173,27 @@ public class PointsService extends ServiceImpl<PointsRecordMapper, PointsRecord>
         if (event.getUserId() == null || event.getRecordId() == null) {
             return;
         }
-        String adjustKey = "adjust:" + event.getRecordId();
-        if (lambdaQuery().eq(PointsRecord::getUserId, event.getUserId())
-                .eq(PointsRecord::getBizKey, adjustKey).count() > 0) {
+        String adjustKey = BIZ_PREFIX_ADJUST + event.getRecordId();
+        if (existsByBizKey(event.getUserId(), adjustKey)) {
             return;
         }
-        String bizKey = "sport:" + event.getRecordId();
-        PointsRecord original = lambdaQuery()
-                .eq(PointsRecord::getUserId, event.getUserId())
-                .eq(PointsRecord::getBizKey, bizKey)
-                .one();
+        String bizKey = BIZ_PREFIX_SPORT + event.getRecordId();
+        PointsRecord original = findByBizKey(event.getUserId(), bizKey);
         if (original == null) {
-            LocalDate bizDate = event.getBizDate() == null ? LocalDate.now() : event.getBizDate();
-            Season season = seasonService.forDate(bizDate);
-            PointsRecord tombstone = new PointsRecord();
-            tombstone.setUserId(event.getUserId());
-            tombstone.setSportRecordId(event.getRecordId());
-            tombstone.setBizKey(bizKey);
-            tombstone.setPointsType(4);
-            tombstone.setPoints(0);
-            tombstone.setSeasonId(season == null ? null : season.getId());
-            tombstone.setBizDate(bizDate);
-            try {
-                save(tombstone);
-                log.info("运动失效事件早于创建事件到达，已写入墓碑拦截后续加分：userId={}, recordId={}",
-                        event.getUserId(), event.getRecordId());
-                return;
-            } catch (DuplicateKeyException e) {
-                throw new IllegalStateException("运动计分流水并发入账中，稍后重试冲正：recordId=" + event.getRecordId(), e);
-            }
+            writeInvalidationTombstone(event, bizKey);
+            return;
         }
         if (original.getPoints() == null || original.getPoints() <= 0) {
             return;
         }
+        int delta = -original.getPoints();
         PointsRecord adjust = new PointsRecord();
         adjust.setUserId(original.getUserId());
         adjust.setSportRecordId(original.getSportRecordId());
         adjust.setUserSportId(original.getUserSportId());
         adjust.setBizKey(adjustKey);
-        adjust.setPointsType(4);
-        adjust.setPoints(-original.getPoints());
+        adjust.setPointsType(TYPE_ADJUST);
+        adjust.setPoints(delta);
         adjust.setSeasonId(original.getSeasonId());
         // 沿用原流水的业务日期，使「今日积分」按发生日汇总时正负相抵。
         adjust.setBizDate(original.getBizDate());
@@ -210,11 +202,28 @@ public class PointsService extends ServiceImpl<PointsRecordMapper, PointsRecord>
         } catch (DuplicateKeyException e) {
             return;
         }
-        if (original.getSeasonId() != null) {
-            userSeasonPointsMapper.addPoints(original.getSeasonId(), original.getUserId(), -original.getPoints());
-        }
-        boardService.increment(original.getUserId(), -original.getPoints(), original.getSeasonId());
+        syncSeasonAndBoard(original.getSeasonId(), original.getUserId(), delta);
         releaseDailyCapAfterCommit(original.getUserId(), original.getSportRecordId(), original.getBizDate());
+    }
+
+    private void writeInvalidationTombstone(SportRecordInvalidatedEvent event, String bizKey) {
+        LocalDate bizDate = event.getBizDate() == null ? LocalDate.now() : event.getBizDate();
+        Season season = seasonService.forDate(bizDate);
+        PointsRecord tombstone = new PointsRecord();
+        tombstone.setUserId(event.getUserId());
+        tombstone.setSportRecordId(event.getRecordId());
+        tombstone.setBizKey(bizKey);
+        tombstone.setPointsType(TYPE_ADJUST);
+        tombstone.setPoints(0);
+        tombstone.setSeasonId(season == null ? null : season.getId());
+        tombstone.setBizDate(bizDate);
+        try {
+            save(tombstone);
+            log.info("运动失效事件早于创建事件到达，已写入墓碑拦截后续加分：userId={}, recordId={}",
+                    event.getUserId(), event.getRecordId());
+        } catch (DuplicateKeyException e) {
+            throw new IllegalStateException("运动计分流水并发入账中，稍后重试冲正：recordId=" + event.getRecordId(), e);
+        }
     }
 
     /**
@@ -229,7 +238,7 @@ public class PointsService extends ServiceImpl<PointsRecordMapper, PointsRecord>
         PointsRecord record = new PointsRecord();
         record.setUserId(userId);
         record.setBizKey(bizKey);
-        record.setPointsType(2);
+        record.setPointsType(TYPE_SIGN);
         record.setPoints(points);
         record.setSeasonId(season.getId());
         record.setBizDate(bizDate);
@@ -238,8 +247,7 @@ public class PointsService extends ServiceImpl<PointsRecordMapper, PointsRecord>
         } catch (DuplicateKeyException e) {
             return 0;
         }
-        userSeasonPointsMapper.addPoints(season.getId(), userId, points);
-        boardService.increment(userId, points, season.getId());
+        syncSeasonAndBoard(season.getId(), userId, points);
         return points;
     }
 
@@ -255,9 +263,9 @@ public class PointsService extends ServiceImpl<PointsRecordMapper, PointsRecord>
                 .filter(item -> item.getPointsType() != null && item.getTotal() != null)
                 .collect(Collectors.toMap(PointsTypeSumVO::getPointsType, PointsTypeSumVO::getTotal));
         List<PointsTypeStatVO> items = List.of(
-                new PointsTypeStatVO(1, "运动积分", sum.getOrDefault(1, 0), sportDailyCap),
-                new PointsTypeStatVO(2, "签到", sum.getOrDefault(2, 0), 0),
-                new PointsTypeStatVO(4, "调整", sum.getOrDefault(4, 0), 0));
+                new PointsTypeStatVO(TYPE_SPORT, "运动积分", sum.getOrDefault(TYPE_SPORT, 0), sportDailyCap),
+                new PointsTypeStatVO(TYPE_SIGN, "签到", sum.getOrDefault(TYPE_SIGN, 0), 0),
+                new PointsTypeStatVO(TYPE_ADJUST, "调整", sum.getOrDefault(TYPE_ADJUST, 0), 0));
         int total = sum.values().stream().mapToInt(Integer::intValue).sum();
         return new PointsTodayVO(total, items);
     }
@@ -272,10 +280,10 @@ public class PointsService extends ServiceImpl<PointsRecordMapper, PointsRecord>
         if (recordIds == null || recordIds.isEmpty()) {
             return List.of();
         }
-        List<Long> ids = recordIds.stream().limit(200).toList();
+        List<Long> ids = recordIds.stream().limit(MAX_SPORT_POINTS_QUERY).toList();
         List<PointsRecord> records = lambdaQuery()
                 .eq(PointsRecord::getUserId, userId)
-                .eq(PointsRecord::getPointsType, 1)
+                .eq(PointsRecord::getPointsType, TYPE_SPORT)
                 .in(PointsRecord::getSportRecordId, ids)
                 .list();
         return records.stream()
@@ -292,6 +300,32 @@ public class PointsService extends ServiceImpl<PointsRecordMapper, PointsRecord>
                 .page(page);
         List<PointsRecordVO> list = page.getRecords().stream().map(this::toVO).toList();
         return PageDTO.of(page.getTotal(), page.getPages(), list);
+    }
+
+    private PointsRecord findByBizKey(Long userId, String bizKey) {
+        return lambdaQuery()
+                .eq(PointsRecord::getUserId, userId)
+                .eq(PointsRecord::getBizKey, bizKey)
+                .one();
+    }
+
+    private boolean existsByBizKey(Long userId, String bizKey) {
+        return lambdaQuery()
+                .eq(PointsRecord::getUserId, userId)
+                .eq(PointsRecord::getBizKey, bizKey)
+                .count() > 0;
+    }
+
+    private void syncSeasonAndBoard(Integer seasonId, Long userId, int delta) {
+        // 同事务增量维护赛季积分汇总表，提交后无锁 ZINCRBY 刷新实时榜单（失败自动落 board_refresh 兜底）。
+        if (seasonId != null) {
+            userSeasonPointsMapper.addPoints(seasonId, userId, delta);
+        }
+        boardService.increment(userId, delta, seasonId);
+    }
+
+    private static String dailyTotalKey(LocalDate bizDate, Long userId) {
+        return RedisKeys.DAILY_TOTAL + bizDate + ":" + userId;
     }
 
     /**
@@ -312,7 +346,9 @@ public class PointsService extends ServiceImpl<PointsRecordMapper, PointsRecord>
                 throw new IllegalStateException("日积分计数回填失败，等待重试");
             }
         }
-        if (actual == null) throw new IllegalStateException("日积分计数无结果，等待重试");
+        if (actual == null) {
+            throw new IllegalStateException("日积分计数无结果，等待重试");
+        }
         return actual.intValue();
     }
 
@@ -331,7 +367,7 @@ public class PointsService extends ServiceImpl<PointsRecordMapper, PointsRecord>
         List<PointsRecord> records = lambdaQuery()
                 .eq(PointsRecord::getUserId, userId)
                 .eq(PointsRecord::getBizDate, date)
-                .in(PointsRecord::getPointsType, List.of(1, 4))
+                .in(PointsRecord::getPointsType, List.of(TYPE_SPORT, TYPE_ADJUST))
                 .list();
         Map<String, Integer> netByField = new HashMap<>();
         for (PointsRecord record : records) {
@@ -350,10 +386,10 @@ public class PointsService extends ServiceImpl<PointsRecordMapper, PointsRecord>
             }
         });
         if (entries.isEmpty()) {
-            entries.put("_init", "0");
+            entries.put(DAILY_INIT_FIELD, "0");
         }
         redisTemplate.opsForHash().putAll(key, entries);
-        redisTemplate.expire(key, Duration.ofDays(2));
+        redisTemplate.expire(key, DAILY_COUNTER_TTL);
     }
 
     /**
@@ -363,27 +399,27 @@ public class PointsService extends ServiceImpl<PointsRecordMapper, PointsRecord>
         if (userId == null || recordId == null || bizDate == null) {
             return;
         }
-        Runnable action = () -> releaseDailyCapQuietly(userId, recordId, bizDate);
-        if (TransactionSynchronizationManager.isSynchronizationActive()) {
-            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
-                @Override
-                public void afterCommit() {
-                    action.run();
-                }
-            });
-        } else {
-            action.run();
+        if (!TransactionSynchronizationManager.isSynchronizationActive()) {
+            releaseDailyCapQuietly(userId, recordId, bizDate);
+            return;
         }
+        TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+            @Override
+            public void afterCommit() {
+                releaseDailyCapQuietly(userId, recordId, bizDate);
+            }
+        });
     }
 
     private void releaseDailyCapQuietly(Long userId, Long recordId, LocalDate bizDate) {
-        String totalKey = RedisKeys.DAILY_TOTAL + bizDate + ":" + userId;
+        String totalKey = dailyTotalKey(bizDate, userId);
         try {
-            if (Boolean.TRUE.equals(redisTemplate.hasKey(totalKey))) {
-                // 先写入 _init=0 哨兵再删 field，避免删空最后一个字段导致整键消失触发下次无谓回填
-                redisTemplate.opsForHash().putIfAbsent(totalKey, "_init", "0");
-                redisTemplate.opsForHash().delete(totalKey, String.valueOf(recordId));
+            if (!Boolean.TRUE.equals(redisTemplate.hasKey(totalKey))) {
+                return;
             }
+            // 先写入 _init=0 哨兵再删 field，避免删空最后一个字段导致整键消失触发下次无谓回填
+            redisTemplate.opsForHash().putIfAbsent(totalKey, DAILY_INIT_FIELD, "0");
+            redisTemplate.opsForHash().delete(totalKey, String.valueOf(recordId));
         } catch (Exception e) {
             log.warn("释放当日运动积分上限缓存额度失败，userId={}, recordId={}", userId, recordId, e);
         }
@@ -407,10 +443,10 @@ public class PointsService extends ServiceImpl<PointsRecordMapper, PointsRecord>
             return "";
         }
         return switch (type) {
-            case 1 -> "运动积分";
-            case 2 -> "签到";
-            case 3 -> "连续签到奖励";
-            case 4 -> "调整";
+            case TYPE_SPORT -> "运动积分";
+            case TYPE_SIGN -> "签到";
+            case TYPE_SIGN_STREAK -> "连续签到奖励";
+            case TYPE_ADJUST -> "调整";
             default -> "其他";
         };
     }

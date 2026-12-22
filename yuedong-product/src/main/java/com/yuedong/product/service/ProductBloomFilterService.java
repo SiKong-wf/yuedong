@@ -172,31 +172,14 @@ public class ProductBloomFilterService {
      * 首次预热：仅在 Redis 中尚无生效布隆指针时加分布式锁扫描上架商品并初始化。
      */
     public void warmupIfNeeded() {
-        if (!enabled) {
+        if (!enabled || syncExistingActivePointer()) {
             return;
         }
-        String existingActive = readRedisValue(ACTIVE_POINTER_KEY);
-        if (StringUtils.hasText(existingActive)) {
-            updateLocalActivePointer(existingActive);
-            return;
-        }
-        RLock lock = redissonClient.getLock(INIT_LOCK_KEY);
-        boolean locked = tryLockImmediately(lock, "预热");
-        if (!locked) {
-            return;
-        }
-        try {
-            String doubleChecked = readRedisValue(ACTIVE_POINTER_KEY);
-            if (StringUtils.hasText(doubleChecked)) {
-                updateLocalActivePointer(doubleChecked);
-                return;
+        runWithLock(INIT_LOCK_KEY, "预热", "商品布隆过滤器冷启动预热失败，将保持 fail-open 放行", () -> {
+            if (!syncExistingActivePointer()) {
+                buildAndSwitchFilter(null);
             }
-            buildAndSwitchFilter(null);
-        } catch (Exception e) {
-            log.warn("商品布隆过滤器冷启动预热失败，将保持 fail-open 放行", e);
-        } finally {
-            unlockQuietly(lock, "预热");
-        }
+        });
     }
 
     /**
@@ -207,19 +190,31 @@ public class ProductBloomFilterService {
         if (!enabled) {
             return;
         }
-        RLock lock = redissonClient.getLock(REBUILD_LOCK_KEY);
-        boolean locked = tryLockImmediately(lock, "每周重建");
-        if (!locked) {
+        runWithLock(REBUILD_LOCK_KEY, "每周重建", "每周定时重建商品布隆过滤器失败，继续沿用旧版本", () ->
+                buildAndSwitchFilter(readRedisValue(ACTIVE_POINTER_KEY)));
+    }
+
+    private void runWithLock(String lockKey, String scene, String failureMessage, Runnable action) {
+        RLock lock = redissonClient.getLock(lockKey);
+        if (!tryLockImmediately(lock, scene)) {
             return;
         }
         try {
-            String oldActive = readRedisValue(ACTIVE_POINTER_KEY);
-            buildAndSwitchFilter(oldActive);
+            action.run();
         } catch (Exception e) {
-            log.warn("每周定时重建商品布隆过滤器失败，继续沿用旧版本", e);
+            log.warn(failureMessage, e);
         } finally {
-            unlockQuietly(lock, "每周重建");
+            unlockQuietly(lock, scene);
         }
+    }
+
+    private boolean syncExistingActivePointer() {
+        String activeName = readRedisValue(ACTIVE_POINTER_KEY);
+        if (!StringUtils.hasText(activeName)) {
+            return false;
+        }
+        updateLocalActivePointer(activeName);
+        return true;
     }
 
     private void buildAndSwitchFilter(String oldActiveName) {
@@ -229,27 +224,7 @@ public class ProductBloomFilterService {
         newFilter.tryInit(expectedInsertions, falseProbability);
         writeRedisValue(BUILDING_POINTER_KEY, newFilterName, BUILDING_POINTER_TTL);
         try {
-            long lastId = 0L;
-            long totalLoaded = 0L;
-            while (true) {
-                List<Long> batch = productMapper.selectOnSaleIdsAfter(lastId, SCAN_BATCH_SIZE);
-                if (batch == null || batch.isEmpty()) {
-                    break;
-                }
-                newFilter.add(batch);
-                totalLoaded += batch.size();
-                lastId = batch.get(batch.size() - 1);
-                if (batch.size() < SCAN_BATCH_SIZE) {
-                    break;
-                }
-            }
-            // 切换前补扫一次重建窗口内新插入的上架商品（单调递增雪花 ID）
-            List<Long> tailBatch = productMapper.selectOnSaleIdsAfter(lastId, SCAN_BATCH_SIZE);
-            if (tailBatch != null && !tailBatch.isEmpty()) {
-                newFilter.add(tailBatch);
-                totalLoaded += tailBatch.size();
-            }
-
+            long totalLoaded = populateOnSaleIds(newFilter);
             redisTemplate.opsForValue().set(ACTIVE_POINTER_KEY, newFilterName);
             updateLocalActivePointer(newFilterName);
             log.info("商品布隆过滤器构建并切换完成，active={}, loadedCount={}, old={}",
@@ -264,6 +239,30 @@ public class ProductBloomFilterService {
         } finally {
             deleteRedisKeyQuietly(BUILDING_POINTER_KEY);
         }
+    }
+
+    private long populateOnSaleIds(RBloomFilter<Long> newFilter) {
+        long lastId = 0L;
+        long totalLoaded = 0L;
+        while (true) {
+            List<Long> batch = productMapper.selectOnSaleIdsAfter(lastId, SCAN_BATCH_SIZE);
+            if (batch == null || batch.isEmpty()) {
+                break;
+            }
+            newFilter.add(batch);
+            totalLoaded += batch.size();
+            lastId = batch.get(batch.size() - 1);
+            if (batch.size() < SCAN_BATCH_SIZE) {
+                break;
+            }
+        }
+        // 切换前补扫一次重建窗口内新插入的上架商品（单调递增雪花 ID）
+        List<Long> tailBatch = productMapper.selectOnSaleIdsAfter(lastId, SCAN_BATCH_SIZE);
+        if (tailBatch != null && !tailBatch.isEmpty()) {
+            newFilter.add(tailBatch);
+            totalLoaded += tailBatch.size();
+        }
+        return totalLoaded;
     }
 
     private void scheduleDeleteOldFilter(String oldFilterName) {

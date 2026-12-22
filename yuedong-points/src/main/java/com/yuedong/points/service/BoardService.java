@@ -45,11 +45,15 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Semaphore;
+import java.util.function.Function;
 
 /**
  * 数据分层：{@code sport_points_record}（不可变账本）→ {@code user_season_points}（同事务维护的每人每赛季汇总）
@@ -106,7 +110,7 @@ public class BoardService {
             .maximumSize(1_000)
             .expireAfterWrite(Duration.ofSeconds(10))
             .build();
-    private final Cache<String, int[]> fallbackRankCache = Caffeine.newBuilder()
+    private final Cache<String, RankPoints> fallbackRankCache = Caffeine.newBuilder()
             .maximumSize(20_000)
             .expireAfterWrite(Duration.ofSeconds(10))
             .build();
@@ -116,7 +120,12 @@ public class BoardService {
     @Value("${yuedong.internal.token:}")
     private String internalToken;
 
+    private static final RankPoints UNRANKED = new RankPoints(0, 0);
+
     private record FallbackPage(long total, List<UserPointsSumVO> rows) {
+    }
+
+    private record RankPoints(int rank, int points) {
     }
 
     /**
@@ -157,32 +166,26 @@ public class BoardService {
             return emptyBoard(season);
         }
         if (isArchivedSeason(season)) {
-            return myRankArchived(season, userId);
+            return buildMyRankVO(season, findArchivedRank(season.getId(), userId));
         }
         String key = RedisKeys.BOARD_TOTAL + season.getId();
         try {
             if (dirtySeasons.contains(season.getId()) && !rebuildSeasonWithLock(season.getId(), true)) {
-                return myRankFromDatabase(season, userId);
+                return buildMyRankVO(season, findDatabaseRank(season.getId(), userId));
             }
-            Long rank = redisTemplate.opsForZSet().reverseRank(key, member(userId));
-            Double score = redisTemplate.opsForZSet().score(key, member(userId));
-            if (rank == null && !isInEmptyCooldown(season.getId())) {
-                Long total = redisTemplate.opsForZSet().zCard(key);
-                if (total == null || total == 0) {
-                    if (!rebuildSeasonWithLock(season.getId(), false)) {
-                        return myRankFromDatabase(season, userId);
-                    }
-                    rank = redisTemplate.opsForZSet().reverseRank(key, member(userId));
-                    score = redisTemplate.opsForZSet().score(key, member(userId));
+            RankPoints myRank = readRedisRank(key, userId);
+            if (myRank.rank() == 0 && !isInEmptyCooldown(season.getId()) && isBoardEmpty(key)) {
+                if (!rebuildSeasonWithLock(season.getId(), false)) {
+                    return buildMyRankVO(season, findDatabaseRank(season.getId(), userId));
                 }
+                myRank = readRedisRank(key, userId);
             }
-            return buildMyRankVO(season, rank == null ? 0 : rank.intValue() + 1,
-                    score == null ? 0 : score.intValue());
+            return buildMyRankVO(season, myRank);
         } catch (DataAccessException e) {
             dirtySeasons.add(season.getId());
             log.warn("查询 Redis 我的排名失败，降级查询 MySQL 汇总表，seasonId={}, userId={}",
                     season.getId(), userId, e);
-            return myRankFromDatabase(season, userId);
+            return buildMyRankVO(season, findDatabaseRank(season.getId(), userId));
         }
     }
 
@@ -200,7 +203,7 @@ public class BoardService {
 
     // ZREVRANGE 同分时按字典序倒排，用定宽反码使较小的正整数 ID 在前。
     static String member(long uid) {
-        return String.format(java.util.Locale.ROOT, "%019d", Long.MAX_VALUE - uid);
+        return String.format(Locale.ROOT, "%019d", Long.MAX_VALUE - uid);
     }
 
     private static long userOf(String member) {
@@ -214,18 +217,19 @@ public class BoardService {
      * 补偿写入失败时依赖每日 03:00 全量重建兜底。
      */
     public void increment(Long userId, int points, Integer seasonId) {
-        if (userId == null || seasonId == null || points == 0) return;
-        Runnable action = () -> applyIncrement(userId, points, seasonId);
-        if (TransactionSynchronizationManager.isSynchronizationActive()) {
-            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
-                @Override
-                public void afterCommit() {
-                    action.run();
-                }
-            });
-        } else {
-            action.run();
+        if (userId == null || seasonId == null || points == 0) {
+            return;
         }
+        if (!TransactionSynchronizationManager.isSynchronizationActive()) {
+            applyIncrement(userId, points, seasonId);
+            return;
+        }
+        TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+            @Override
+            public void afterCommit() {
+                applyIncrement(userId, points, seasonId);
+            }
+        });
     }
 
     private void applyIncrement(Long userId, int points, Integer seasonId) {
@@ -311,35 +315,39 @@ public class BoardService {
                 }
                 return;
             }
-            List<Long> userIds = changes.stream().map(PointsRecordMapper.Refresh::userId).distinct().toList();
-            Map<Long, Integer> scores = new HashMap<>();
-            for (UserPointsSumVO row : userSeasonPointsMapper.listByUsers(seasonId, userIds)) {
-                if (row.getUserId() != null && row.getTotal() != null) {
-                    scores.put(row.getUserId(), row.getTotal());
-                }
-            }
-            Set<ZSetOperations.TypedTuple<String>> upserts = new HashSet<>();
-            List<String> removals = new ArrayList<>();
-            for (Long uid : userIds) {
-                Integer score = scores.get(uid);
-                if (score == null || score == 0) {
-                    removals.add(member(uid));
-                } else {
-                    upserts.add(ZSetOperations.TypedTuple.of(member(uid), score.doubleValue()));
-                }
-            }
-            if (!upserts.isEmpty()) {
-                redisTemplate.opsForZSet().add(key, upserts);
-            }
-            if (!removals.isEmpty()) {
-                redisTemplate.opsForZSet().remove(key, removals.toArray());
-            }
+            syncSeasonUsers(seasonId, key, changes);
             emptyCooldown.remove(seasonId);
             // 只按版本确认：处理期间同一用户又有新变动时，新版本行不会被误删
             changes.forEach(pointsRecordMapper::acknowledge);
         } catch (RuntimeException e) {
             dirtySeasons.add(seasonId);
             log.warn("榜单补偿批量刷新失败，保留待刷新项 seasonId={}, size={}", seasonId, changes.size(), e);
+        }
+    }
+
+    private void syncSeasonUsers(Integer seasonId, String key, List<PointsRecordMapper.Refresh> changes) {
+        List<Long> userIds = changes.stream().map(PointsRecordMapper.Refresh::userId).distinct().toList();
+        Map<Long, Integer> scores = new HashMap<>();
+        for (UserPointsSumVO row : userSeasonPointsMapper.listByUsers(seasonId, userIds)) {
+            if (row.getUserId() != null && row.getTotal() != null) {
+                scores.put(row.getUserId(), row.getTotal());
+            }
+        }
+        Set<ZSetOperations.TypedTuple<String>> upserts = new HashSet<>();
+        List<String> removals = new ArrayList<>();
+        for (Long uid : userIds) {
+            Integer score = scores.get(uid);
+            if (score == null || score == 0) {
+                removals.add(member(uid));
+            } else {
+                upserts.add(ZSetOperations.TypedTuple.of(member(uid), score.doubleValue()));
+            }
+        }
+        if (!upserts.isEmpty()) {
+            redisTemplate.opsForZSet().add(key, upserts);
+        }
+        if (!removals.isEmpty()) {
+            redisTemplate.opsForZSet().remove(key, removals.toArray());
         }
     }
 
@@ -358,20 +366,20 @@ public class BoardService {
     }
 
     private BoardVO readRedisBoardPage(Season season, String key, long total, BoardQuery query) {
-        int pageNo = query.pageNo();
         int pageSize = query.pageSize();
-        long offset = (long) (pageNo - 1) * pageSize;
-        long pages = total == 0 ? 0 : (total + pageSize - 1) / pageSize;
+        long offset = (long) (query.pageNo() - 1) * pageSize;
 
         Set<ZSetOperations.TypedTuple<String>> tuples =
                 redisTemplate.opsForZSet().reverseRangeWithScores(key, offset, offset + pageSize - 1);
-        List<BoardItemVO> list = new ArrayList<>();
+        List<BoardItemVO> list = List.of();
         if (tuples != null && !tuples.isEmpty()) {
             List<Long> userIds = tuples.stream()
-                    .map(t -> t.getValue() == null ? null : userOf(t.getValue()))
-                    .filter(id -> id != null)
+                    .map(ZSetOperations.TypedTuple::getValue)
+                    .filter(Objects::nonNull)
+                    .map(BoardService::userOf)
                     .toList();
             Map<Long, UserBriefDTO> userMap = fetchUserMap(userIds);
+            list = new ArrayList<>(userIds.size());
             // 名次由分页偏移推导，不依赖 ZSet 自带排名，避免与并发写入产生不一致。
             int rank = (int) offset + 1;
             for (ZSetOperations.TypedTuple<String> tuple : tuples) {
@@ -383,16 +391,7 @@ public class BoardService {
                 list.add(toBoardItem(rank++, userId, score, userMap.get(userId)));
             }
         }
-
-        BoardVO vo = buildPageVO(season, total, pages, list);
-        Long userId = UserContext.getUserId();
-        if (userId != null) {
-            Long rank = redisTemplate.opsForZSet().reverseRank(key, member(userId));
-            Double score = redisTemplate.opsForZSet().score(key, member(userId));
-            vo.setMyRank(rank == null ? 0 : rank.intValue() + 1);
-            vo.setMyPoints(score == null ? 0 : score.intValue());
-        }
-        return vo;
+        return buildPageVO(season, total, totalPages(total, pageSize), list, uid -> readRedisRank(key, uid));
     }
 
     /**
@@ -410,29 +409,22 @@ public class BoardService {
         List<BoardItemVO> list = records.stream()
                 .map(row -> toBoardItem(row.getRankNo(), row.getUserId(), row.getPoints(), userMap.get(row.getUserId())))
                 .toList();
-
-        BoardVO vo = buildPageVO(season, page.getTotal(), page.getPages(), list);
-        Long userId = UserContext.getUserId();
-        if (userId != null) {
-            BoardVO myRank = myRankArchived(season, userId);
-            vo.setMyRank(myRank.getMyRank());
-            vo.setMyPoints(myRank.getMyPoints());
-        }
-        return vo;
+        return buildPageVO(season, page.getTotal(), page.getPages(), list,
+                uid -> findArchivedRank(season.getId(), uid));
     }
 
     /**
      * 查询当前用户在已归档赛季的名次与积分：前 100 名取 sport_board，百名外点查汇总表积分。
      */
-    private BoardVO myRankArchived(Season season, Long userId) {
+    private RankPoints findArchivedRank(Integer seasonId, Long userId) {
         SportBoard archived = sportBoardMapper.selectOne(new LambdaQueryWrapper<SportBoard>()
-                .eq(SportBoard::getSeasonId, season.getId())
+                .eq(SportBoard::getSeasonId, seasonId)
                 .eq(SportBoard::getUserId, userId));
         if (archived != null) {
-            return buildMyRankVO(season, archived.getRankNo(), archived.getPoints());
+            return new RankPoints(archived.getRankNo(), archived.getPoints());
         }
-        Integer points = userSeasonPointsMapper.findPoints(season.getId(), userId);
-        return buildMyRankVO(season, 0, points == null ? 0 : points);
+        Integer points = userSeasonPointsMapper.findPoints(seasonId, userId);
+        return new RankPoints(0, points == null ? 0 : points);
     }
 
     /**
@@ -447,7 +439,6 @@ public class BoardService {
                 userSeasonPointsMapper.countRankedUsers(season.getId()),
                 userSeasonPointsMapper.listPageBySeason(season.getId(), offset, pageSize)));
         long total = page.total();
-        long pages = total == 0 ? 0 : (total + pageSize - 1) / pageSize;
 
         List<UserPointsSumVO> rows = page.rows() == null ? List.of() : page.rows();
         Map<Long, UserBriefDTO> userMap = fetchUserMap(rows.stream().map(UserPointsSumVO::getUserId).toList());
@@ -456,42 +447,49 @@ public class BoardService {
         for (UserPointsSumVO sum : rows) {
             list.add(toBoardItem(rank++, sum.getUserId(), sum.getTotal(), userMap.get(sum.getUserId())));
         }
-
-        BoardVO vo = buildPageVO(season, total, pages, list);
-        Long userId = UserContext.getUserId();
-        if (userId != null) {
-            BoardVO myRank = myRankFromDatabase(season, userId);
-            vo.setMyRank(myRank.getMyRank());
-            vo.setMyPoints(myRank.getMyPoints());
-        }
-        return vo;
+        return buildPageVO(season, total, totalPages(total, pageSize), list,
+                uid -> findDatabaseRank(season.getId(), uid));
     }
 
     /**
      * Redis 异常时计算个人排名：积分走主键点查；名次 COUNT 受信号量限流，拿不到许可时名次返回 0（只展示积分）。
      */
-    private BoardVO myRankFromDatabase(Season season, Long userId) {
-        String cacheKey = season.getId() + ":" + userId;
-        int[] cached = fallbackRankCache.getIfPresent(cacheKey);
+    private RankPoints findDatabaseRank(Integer seasonId, Long userId) {
+        String cacheKey = seasonId + ":" + userId;
+        RankPoints cached = fallbackRankCache.getIfPresent(cacheKey);
         if (cached != null) {
-            return buildMyRankVO(season, cached[0], cached[1]);
+            return cached;
         }
-        Integer pointsValue = userSeasonPointsMapper.findPoints(season.getId(), userId);
+        Integer pointsValue = userSeasonPointsMapper.findPoints(seasonId, userId);
         int points = pointsValue == null ? 0 : pointsValue;
         if (points == 0) {
-            fallbackRankCache.put(cacheKey, new int[]{0, 0});
-            return buildMyRankVO(season, 0, 0);
+            fallbackRankCache.put(cacheKey, UNRANKED);
+            return UNRANKED;
         }
         if (!fallbackRankPermits.tryAcquire()) {
-            return buildMyRankVO(season, 0, points);
+            return new RankPoints(0, points);
         }
         try {
-            int rank = (int) userSeasonPointsMapper.countAhead(season.getId(), points, userId) + 1;
-            fallbackRankCache.put(cacheKey, new int[]{rank, points});
-            return buildMyRankVO(season, rank, points);
+            int rank = (int) userSeasonPointsMapper.countAhead(seasonId, points, userId) + 1;
+            RankPoints result = new RankPoints(rank, points);
+            fallbackRankCache.put(cacheKey, result);
+            return result;
         } finally {
             fallbackRankPermits.release();
         }
+    }
+
+    private RankPoints readRedisRank(String key, Long userId) {
+        String member = member(userId);
+        Long rank = redisTemplate.opsForZSet().reverseRank(key, member);
+        Double score = redisTemplate.opsForZSet().score(key, member);
+        return new RankPoints(rank == null ? 0 : rank.intValue() + 1,
+                score == null ? 0 : score.intValue());
+    }
+
+    private boolean isBoardEmpty(String key) {
+        Long total = redisTemplate.opsForZSet().zCard(key);
+        return total == null || total <= 0;
     }
 
     /**
@@ -506,15 +504,9 @@ public class BoardService {
             return false;
         }
         try {
-            String key = RedisKeys.BOARD_TOTAL + seasonId;
-            if (!force && !dirtySeasons.contains(seasonId)) {
-                Long existing = redisTemplate.opsForZSet().zCard(key);
-                if (existing != null && existing > 0) {
-                    return true;
-                }
-                if (isInEmptyCooldown(seasonId)) {
-                    return true;
-                }
+            if (!force && !dirtySeasons.contains(seasonId)
+                    && (!isBoardEmpty(RedisKeys.BOARD_TOTAL + seasonId) || isInEmptyCooldown(seasonId))) {
+                return true;
             }
             doRebuildSeason(seasonId);
             return true;
@@ -535,30 +527,7 @@ public class BoardService {
         redisTemplate.opsForValue().set(flagKey, "1", REBUILD_LOCK_TTL);
         try {
             redisTemplate.delete(tempKey);
-            long afterUserId = 0L;
-            int users = 0;
-            while (true) {
-                List<UserPointsSumVO> batch =
-                        userSeasonPointsMapper.listBatchForRebuild(seasonId, afterUserId, REBUILD_BATCH);
-                if (batch == null || batch.isEmpty()) {
-                    break;
-                }
-                Set<ZSetOperations.TypedTuple<String>> tuples = new HashSet<>(batch.size());
-                for (UserPointsSumVO sum : batch) {
-                    if (sum.getUserId() == null || sum.getTotal() == null) {
-                        continue;
-                    }
-                    tuples.add(ZSetOperations.TypedTuple.of(member(sum.getUserId()), sum.getTotal().doubleValue()));
-                    afterUserId = Math.max(afterUserId, sum.getUserId());
-                }
-                if (!tuples.isEmpty()) {
-                    redisTemplate.opsForZSet().add(tempKey, tuples);
-                    users += tuples.size();
-                }
-                if (batch.size() < REBUILD_BATCH) {
-                    break;
-                }
-            }
+            int users = writeSeasonSnapshot(seasonId, tempKey);
             if (users > 0) {
                 // 原子 RENAME 覆盖，不出现目标 key 消失的空档
                 redisTemplate.rename(tempKey, key);
@@ -574,12 +543,40 @@ public class BoardService {
         }
     }
 
+    private int writeSeasonSnapshot(Integer seasonId, String tempKey) {
+        long afterUserId = 0L;
+        int users = 0;
+        while (true) {
+            List<UserPointsSumVO> batch =
+                    userSeasonPointsMapper.listBatchForRebuild(seasonId, afterUserId, REBUILD_BATCH);
+            if (batch == null || batch.isEmpty()) {
+                break;
+            }
+            Set<ZSetOperations.TypedTuple<String>> tuples = new HashSet<>(batch.size());
+            for (UserPointsSumVO sum : batch) {
+                if (sum.getUserId() == null || sum.getTotal() == null) {
+                    continue;
+                }
+                tuples.add(ZSetOperations.TypedTuple.of(member(sum.getUserId()), sum.getTotal().doubleValue()));
+                afterUserId = Math.max(afterUserId, sum.getUserId());
+            }
+            if (!tuples.isEmpty()) {
+                redisTemplate.opsForZSet().add(tempKey, tuples);
+                users += tuples.size();
+            }
+            if (batch.size() < REBUILD_BATCH) {
+                break;
+            }
+        }
+        return users;
+    }
+
     private Map<Long, UserBriefDTO> fetchUserMap(List<Long> userIds) {
         if (userIds == null || userIds.isEmpty()) {
             return Map.of();
         }
         Map<Long, UserBriefDTO> result = new HashMap<>(userIds.size());
-        List<Long> missingIds = new ArrayList<>();
+        Set<Long> missingIds = new LinkedHashSet<>();
         for (Long uid : userIds) {
             if (uid == null || result.containsKey(uid)) {
                 continue;
@@ -587,24 +584,26 @@ public class BoardService {
             UserBriefDTO cached = userBriefCache.getIfPresent(uid);
             if (cached != null) {
                 result.put(uid, cached);
-            } else if (!missingIds.contains(uid)) {
+            } else {
                 missingIds.add(uid);
             }
         }
-        if (!missingIds.isEmpty()) {
-            try {
-                List<UserBriefDTO> users = userClient.listByIds(missingIds, internalToken);
-                if (users != null) {
-                    for (UserBriefDTO user : users) {
-                        if (user != null && user.getId() != null) {
-                            userBriefCache.put(user.getId(), user);
-                            result.put(user.getId(), user);
-                        }
-                    }
-                }
-            } catch (Exception e) {
-                log.warn("查询榜单用户信息失败，忽略未命中昵称", e);
+        if (missingIds.isEmpty()) {
+            return result;
+        }
+        try {
+            List<UserBriefDTO> users = userClient.listByIds(new ArrayList<>(missingIds), internalToken);
+            if (users == null) {
+                return result;
             }
+            for (UserBriefDTO user : users) {
+                if (user != null && user.getId() != null) {
+                    userBriefCache.put(user.getId(), user);
+                    result.put(user.getId(), user);
+                }
+            }
+        } catch (Exception e) {
+            log.warn("查询榜单用户信息失败，忽略未命中昵称", e);
         }
         return result;
     }
@@ -619,23 +618,34 @@ public class BoardService {
         return item;
     }
 
-    private BoardVO buildPageVO(Season season, long total, long pages, List<BoardItemVO> list) {
+    private BoardVO buildPageVO(Season season, long total, long pages, List<BoardItemVO> list,
+                                Function<Long, RankPoints> myRankLoader) {
         BoardVO vo = new BoardVO();
         vo.setSeasonId(season.getId());
         vo.setSeasonName(season.getName());
         vo.setTotal(total);
         vo.setPages(pages);
         vo.setList(list);
+        Long userId = UserContext.getUserId();
+        if (userId != null) {
+            RankPoints myRank = myRankLoader.apply(userId);
+            vo.setMyRank(myRank.rank());
+            vo.setMyPoints(myRank.points());
+        }
         return vo;
     }
 
-    private BoardVO buildMyRankVO(Season season, int myRank, int myPoints) {
+    private BoardVO buildMyRankVO(Season season, RankPoints myRank) {
         BoardVO vo = new BoardVO();
         vo.setSeasonId(season.getId());
         vo.setSeasonName(season.getName());
-        vo.setMyRank(myRank);
-        vo.setMyPoints(myPoints);
+        vo.setMyRank(myRank.rank());
+        vo.setMyPoints(myRank.points());
         return vo;
+    }
+
+    private static long totalPages(long total, int pageSize) {
+        return total == 0 ? 0 : (total + pageSize - 1) / pageSize;
     }
 
     private boolean isArchivedSeason(Season season) {
@@ -648,11 +658,7 @@ public class BoardService {
     }
 
     private BoardVO emptyBoard(Season season) {
-        BoardVO vo = new BoardVO();
-        vo.setSeasonId(season.getId());
-        vo.setSeasonName(season.getName());
-        vo.setMyRank(0);
-        vo.setMyPoints(0);
+        BoardVO vo = buildMyRankVO(season, UNRANKED);
         vo.setTotal(0L);
         vo.setPages(0L);
         vo.setList(List.of());
