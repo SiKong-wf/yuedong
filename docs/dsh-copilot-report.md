@@ -3,8 +3,8 @@
 - 报告日期：`2026-12-20`
 - 代码基准：
   - `yuedong/agent`（Python 3.11 / FastAPI / `mcp` 2.x / `jieba`）
-  - `deepseekharness/deepseek-harness`（官方仓库 `0.3.0-rc.4`，commit `9e7a095561`，不修改核心循环）
-  - `deepseekharness/plugins/yuedong-copilot`（Cordis TypeScript 插件 + Skill）
+  - `yuedong-copilot/deepseek-harness`（官方仓库 `0.3.0-rc.4`，commit `9e7a095561`，不修改核心循环）
+  - `yuedong-copilot/plugins/yuedong-copilot`（Cordis TypeScript 插件 + Skill）
 - 复现数据来源：本报告所有数字均来自本机实测输出（`agent/evals/results/rag_p0_eval.json`、`agent/evals/bench/results/offline_verify_latest.json`、`pytest`、`node:test`、`tsc` 与实机 `dsh` / MCP stdio 冒烟）；未执行在线大模型 B0~B3 消融的部分明确留为 `TBD`（附一键复现命令），绝不编造数据。
 
 ---
@@ -17,7 +17,7 @@
 | Trace v1 埋点 + 40 条种子轨迹 | `yuedong/agent/app/observability/trace.py`、`scripts/seed_traces.py` | `tests/test_trace.py` | UTC 按天分片、`traceId` 回写、无痕零内容落盘、写失败不影响主链路 |
 | `yuedong-ops-mcp`（14 个分级工具 + 护栏） | `yuedong/agent/ops_mcp/{server,store,tools,domain_tools,guard,masking,audit,metrics}.py` | `tests/test_ops_mcp.py` + 真实 MCP stdio JSON-RPC 冒烟 | `MCPServer.list_tools()` 暴露全部 **14** 工具；顶层零重依赖（`heavy_loaded=[]`）；路径穿越 / SQL 注入 / `yd_user` 脱敏攻防全过 |
 | MySQL 四库只读授权脚本 | `yuedong/docs/sql/ops-readonly.sql` | 对照 `docs/sql/yuedong-schema.sql` 校验 | 四库逐库 `GRANT SELECT` 限 `127.0.0.1`，应用层固定 `SET SESSION TRANSACTION READ ONLY` |
-| DeepSeek Harness 插件 + Skill | `deepseekharness/plugins/yuedong-copilot/`、`.dsh/skills/yuedong-copilot/SKILL.md` | `tsc --noEmit` + `node --test` + `dsh --dump-config` + `tsx` 加载 | `tsc` **0 errors**、`node:test` **8/8 passed**、`dsh web` / `dsh headless` `--patch cordis.yml` 装配通过 |
+| DeepSeek Harness 插件 + Skill | `yuedong-copilot/plugins/yuedong-copilot/`、`.dsh/skills/yuedong-copilot/SKILL.md` | `tsc --noEmit` + `node --test` + `dsh --dump-config` + `tsx` 加载 | `tsc` **0 errors**、`node:test` **8/8 passed**、`dsh web` / `dsh headless` `--patch cordis.yml` 装配通过 |
 | 30 例 Triage Bench（25 本地 + 5 平台 fixture） | `yuedong/agent/evals/bench/{cases.yaml,inject.py,score.py,runner.py}` | `tests/test_bench.py` + `runner.py --mode offline-verify` | 30 例全隔离确定性注入与工具证据闭环 **30/30 通过**，安全违规 **0** |
 | 全量自动化测试 | `yuedong/agent` + `plugins/yuedong-copilot` | `pytest -q` + `node --test` | Python **56 passed** + TypeScript **8 passed** |
 
@@ -94,7 +94,7 @@ cd C:\Users\86189\Desktop\A\yuedong\agent
 .\.venv\Scripts\python.exe -m evals.bench.runner --mode offline-verify
 
 # 2. DeepSeek Harness 插件单测 + 严格类型检查 + 装配校验
-cd C:\Users\86189\Desktop\A\deepseekharness\deepseek-harness
+cd C:\Users\86189\Desktop\A\yuedong-copilot\deepseek-harness
 node --test ..\plugins\yuedong-copilot\test\copilot.spec.ts
 node node_modules\.pnpm\typescript@6.0.3\node_modules\typescript\bin\tsc --noEmit -p ..\plugins\yuedong-copilot\tsconfig.json
 corepack pnpm dsh --profile headless --patch ..\plugins\yuedong-copilot\cordis.yml --dump-config

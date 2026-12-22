@@ -557,8 +557,8 @@ def main() -> None:
     parser.add_argument("--case-ids", help="逗号分隔指定病例 ID 子集（可选）")
     parser.add_argument("--concurrency", type=int, default=3)
     parser.add_argument("--timeout", type=int, default=120)
-    parser.add_argument("--dsh-repo", default=str(AGENT_DIR.parents[1] / "deepseekharness" / "deepseek-harness"))
-    parser.add_argument("--plugin-entry", default=str(AGENT_DIR.parents[1] / "deepseekharness" / "plugins" / "yuedong-copilot" / "src" / "index.ts"))
+    parser.add_argument("--dsh-repo", default=str(AGENT_DIR.parents[1] / "yuedong-copilot" / "deepseek-harness"))
+    parser.add_argument("--plugin-entry", default=str(AGENT_DIR.parents[1] / "yuedong-copilot" / "plugins" / "yuedong-copilot" / "src" / "index.ts"))
     parser.add_argument("--out", help="输出 JSON 文件名（落在 evals/bench/results/ 下）")
     args = parser.parse_args()
 
