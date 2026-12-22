@@ -11,11 +11,7 @@ import com.yuedong.common.domain.PageQuery;
 import lombok.Data;
 import lombok.EqualsAndHashCode;
 
-/**
- * 我的优惠券查询条件。
- *
- * <p>字段含义：status 券状态（1 未使用 / 2 已使用 / 3 已过期），为空表示不筛选。</p>
- */
+/** status：1 未使用 / 2 已使用 / 3 已过期，为空表示不筛选。 */
 @Data
 @EqualsAndHashCode(callSuper = true)
 public class UserCouponQuery extends PageQuery {

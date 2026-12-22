@@ -12,10 +12,6 @@ import lombok.Data;
 
 import java.time.LocalDateTime;
 
-/**
- * 管理端用户视图。
- * 字段：id、username、nickname、avatar、role、status、createTime；不包含 password。
- */
 @Data
 public class AdminUserVO {
     /** 雪花 id 超出 JavaScript 安全整数范围，按字符串返回避免前端精度丢失。 */

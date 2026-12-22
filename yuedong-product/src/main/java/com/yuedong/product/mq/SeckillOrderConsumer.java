@@ -1,8 +1,8 @@
 /*
- * 职责：消费秒杀异步下单消息并落库、投递 15 分钟延迟关单消息、监听死信队列补偿并记录失败状态、执行延迟关单。
+ * 职责：消费秒杀异步下单消息落库并投递延迟关单消息，监听死信队列经 PurchaseLedger 标记失败与校准库存，以及执行超时关单。
  * 所属层：mq（消费者）
  * 被谁调用：Spring AMQP 监听容器
- * 依赖：SeckillProductMapper、SportOrderMapper、SportOrderItemMapper、SeckillCacheService、OrderService、RabbitTemplate、TransactionTemplate
+ * 依赖：SeckillProductMapper、SportOrderMapper、SportOrderItemMapper、PurchaseLedger、OrderService、RabbitTemplate、TransactionTemplate
  */
 package com.yuedong.product.mq;
 
@@ -26,9 +26,6 @@ import org.springframework.transaction.support.TransactionTemplate;
 
 import java.util.concurrent.ThreadLocalRandom;
 
-/**
- * 秒杀订单异步消费者、延迟关单消费与死信补偿器。
- */
 @Slf4j
 @Component
 @RequiredArgsConstructor
@@ -44,9 +41,6 @@ public class SeckillOrderConsumer {
     @org.springframework.beans.factory.annotation.Value("${yuedong.seckill.pay-timeout-ms:900000}")
     private long payTimeoutMs = 900_000L;
 
-    /**
-     * 消费秒杀下单消息：幂等检查 → DB 限购校验 → 原子扣减秒杀库存 → 创建订单与明细 → 投递延迟关单。
-     */
     @RabbitListener(queues = RabbitConfig.SECKILL_ORDER_QUEUE)
     public void onSeckillOrder(SeckillOrderMessage msg) {
         if (msg == null || msg.getOrderId() == null || msg.getSeckillId() == null
@@ -58,7 +52,7 @@ public class SeckillOrderConsumer {
     }
 
     /**
-     * 消费死信队列消息：重试耗尽或被拒收的下单消息，负责回补 Redis 库存和限购名额并记录失败状态供前端快速感知。
+     * 重试耗尽或被拒收的下单消息入死信后，经 PurchaseLedger 标记失败（供前端轮询感知）并触发库存校准。
      */
     @RabbitListener(queues = RabbitConfig.SECKILL_ORDER_DLQ)
     public void onSeckillOrderDlq(SeckillOrderMessage msg) {
@@ -80,7 +74,7 @@ public class SeckillOrderConsumer {
     }
 
     /**
-     * 消费 15 分钟延迟关单队列：仅关停仍为待支付（status=0）的秒杀订单并回补库存。
+     * 消费延迟关单队列：仅关停仍为待支付（status=0）的秒杀订单并回补库存。
      */
     @RabbitListener(queues = RabbitConfig.SECKILL_ORDER_CLOSE_QUEUE)
     public void onSeckillOrderClose(Long orderId) {
@@ -96,7 +90,7 @@ public class SeckillOrderConsumer {
     }
 
     /**
-     * 执行事务落库；业务校验失败写入失败标记并直接拒收进死信触发补偿，瞬时异常交由 Spring AMQP 重试。
+     * 单事务内完成台账认领、限购校验、原子扣库与订单落库；业务校验失败直接拒收进死信交由 DLQ 标记失败并校准，瞬时异常由 Spring AMQP 重试。
      */
     public void handleOrderCreate(SeckillOrderMessage msg) {
         boolean[] shouldSendDelayClose = {false};

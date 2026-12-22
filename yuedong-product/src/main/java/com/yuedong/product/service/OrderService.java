@@ -1,8 +1,8 @@
 /*
  * 职责：订单域业务逻辑，负责下单（扣库存 + 核销优惠券）、模拟支付、取消与超时关单、订单查询。
  * 所属层：service（含定时任务）
- * 被谁调用：OrderController（用户操作）、Spring 调度线程（cancelTimeoutOrders 每 5 分钟执行）
- * 依赖：ProductMapper、CouponMapper、UserCouponMapper、SportOrderMapper、SportOrderItemMapper、CouponService、ProductListCacheService、ProductCacheService、CacheEvictionSupport
+ * 被谁调用：OrderController、SeckillOrderConsumer（延迟关单）、Spring 调度线程（cancelTimeoutOrders 每 5 分钟执行）
+ * 依赖：ProductMapper、SeckillProductMapper、CouponMapper、UserCouponMapper、SportOrderMapper、SportOrderItemMapper、CouponService、ProductListCacheService、ProductCacheService、SeckillCacheService、CacheEvictionSupport、TransactionTemplate
  */
 
 package com.yuedong.product.service;
@@ -43,10 +43,8 @@ import java.util.Map;
 import java.util.stream.Collectors;
 
 /**
- * 订单服务：下单、模拟支付、取消、订单查询，以及超时未支付关单的定时任务。
- *
- * <p>状态机：0 待支付 → 1 已支付（pay），0 待支付 → 2 已取消（cancel 或超时关单）。
- * 所有状态变更都以“当前状态 = 0”为前提，保证库存回补与优惠券退还最多执行一次。</p>
+ * 状态机：0 待支付 → 1 已支付（pay），0 待支付 → 2 已取消（cancel 或超时关单）。
+ * 所有状态变更都以“当前状态 = 0”为前提，保证库存回补与优惠券退还最多执行一次。
  *
  * <p>关键约束：库存、销量、优惠券核销数一律通过 Mapper 的原子 SQL 变更；
  * 下单与取消在事务内完成，定时任务按游标分批并在独立事务内逐单处理，单笔失败回滚且不阻塞后续订单。</p>
@@ -162,7 +160,6 @@ public class OrderService {
         int discount = 0;
         Long userCouponId = dto.getUserCouponId();
         Long usedCouponId = null;
-        // 校验用户券：必须属于本人、状态为 1（未使用），且在有效期内，再按券规则试算优惠
         if (userCouponId != null) {
             UserCoupon userCoupon = userCouponMapper.selectById(userCouponId);
             if (userCoupon == null || !userId.equals(userCoupon.getUserId())
@@ -184,7 +181,6 @@ public class OrderService {
             discount = couponService.calculateDiscount(coupon, total);
         }
 
-        // 先扣库存，失败则直接结束；事务会回滚后续操作
         int stockChanged = productMapper.decrStock(product.getId(), quantity);
         if (stockChanged == 0) {
             throw new BizException(ErrorCode.CONFLICT, "商品库存不足");
@@ -194,15 +190,14 @@ public class OrderService {
         SportOrder order = new SportOrder();
         long generatedOrderId = IdWorker.getId();
         order.setId(generatedOrderId);
-        // 订单号基于唯一雪花主键派生（YD + orderId），天然无碰撞
         order.setOrderNo(orderNo(generatedOrderId));
         order.setRequestId(dto.getRequestId());
         order.setUserId(userId);
         order.setTotalAmount(total);
         order.setDiscountAmount(discount);
         order.setPayAmount(payAmount);
+        // 当前一次下单最多使用一张用户券
         order.setCouponIds(userCouponId == null ? null : String.valueOf(userCouponId));
-        // 初始状态 0 待支付；couponIds 记录本次使用的用户券 id（当前一次下单最多使用一张）
         order.setStatus(0);
         order.setCreateTime(LocalDateTime.now());
         order.setExpireAt(order.getCreateTime().plusMinutes(30));
@@ -302,7 +297,7 @@ public class OrderService {
     }
 
     /**
-     * 秒杀订单 15 分钟延迟关单入口：仅在订单仍为待支付（0）时关单并立即回补 MySQL 与 Redis 秒杀池。
+     * 秒杀订单延迟关单入口：仅在订单仍为待支付（0）且已到过期时间时关单，回补 MySQL 秒杀库存并标记台账触发异步校准。
      */
     @Transactional
     public void closeTimeoutSeckillOrder(Long orderId) {
@@ -322,12 +317,8 @@ public class OrderService {
     }
 
     /**
-     * 取消订单的内部实现，供用户取消与超时关单共用。
-     *
-     * <p>只有 status = 0 的订单才会继续执行；状态更新带 eq(status, 0) 条件，避免与并发支付互相覆盖。
-     * 状态改为 2 之后按明细回补库存与销量，最后把已核销的用户券退回（2 → 1）并回退券模板核销数。</p>
-     *
-     * 未命中时当前读区分已取消与已付款。退券失败必须回滚。
+     * 取消订单内部实现（供用户取消与超时关单共用）：以 status = 0 为条件防并发支付覆盖，
+     * 未命中时当前读区分已取消与已付款；随后按明细回补库存并退还已核销优惠券（退券失败整体回滚）。
      */
     private void cancelInternal(SportOrder order) {
         if (order == null || order.getStatus() == null || order.getStatus() != 0) {
@@ -345,7 +336,7 @@ public class OrderService {
             if (latest != null && Integer.valueOf(2).equals(latest.getStatus())) return;
             throw new BizException(ErrorCode.CONFLICT, "订单已付款或状态已变更，无法取消");
         }
-        // 按订单明细回补库存：秒杀单回补 seckill_product 与 Redis 秒杀池，普通单回补 product 并删缓存
+        // 秒杀单回补 seckill_product、标记台账待异步校准并在提交后清本机售罄挡板；普通单回补 product 并删缓存
         List<SportOrderItem> items = itemsOf(order.getId());
         if (items.isEmpty()) throw new BizException(ErrorCode.CONFLICT, "订单缺少明细，不能回补库存");
         for (SportOrderItem item : items) {
@@ -380,10 +371,8 @@ public class OrderService {
     }
 
     /**
-     * 模拟支付：把待支付订单直接置为已支付，不接入第三方支付渠道。
-     *
-     * <p>幂等：已支付（1）的订单重复调用直接返回当前订单；非待支付状态抛 CONFLICT。
-     * 本方法不加事务注解，只有一条 updateById，单语句本身原子。</p>
+     * 模拟支付：以 status = 0 且未过期为条件执行原子 CAS 更新，防止与超时关单并发覆盖；
+     * 已支付（1）重复调用幂等返回，其他状态抛 CONFLICT。
      *
      * @return 支付后的订单视图
      */
@@ -400,7 +389,6 @@ public class OrderService {
             throw new BizException(ErrorCode.CONFLICT, "订单状态不允许支付");
         }
         LocalDateTime now = LocalDateTime.now();
-        // CAS 条件更新（仅 status=0 可转为 1），防止与延迟超时关单并发覆盖导致“已退库存却变成已支付”
         int updated = orderMapper.update(null, new LambdaUpdateWrapper<SportOrder>()
                 .set(SportOrder::getStatus, 1)
                 .set(SportOrder::getPayTime, now)
@@ -457,17 +445,11 @@ public class OrderService {
         return toVO(order, itemsOf(orderId));
     }
 
-    /**
-     * 按订单 id 查询全部明细，取消时用于逐行回补库存。
-     */
     private List<SportOrderItem> itemsOf(Long orderId) {
         return orderItemMapper.selectList(new LambdaQueryWrapper<SportOrderItem>()
                 .eq(SportOrderItem::getOrderId, orderId));
     }
 
-    /**
-     * 订单实体 + 明细转订单视图。
-     */
     private OrderVO toVO(SportOrder order, List<SportOrderItem> items) {
         OrderVO vo = new OrderVO();
         vo.setId(order.getId());
@@ -484,9 +466,6 @@ public class OrderService {
         return vo;
     }
 
-    /**
-     * 订单明细实体转明细视图。
-     */
     private OrderItemVO toItemVO(SportOrderItem item) {
         OrderItemVO vo = new OrderItemVO();
         vo.setProductId(item.getProductId());
@@ -499,18 +478,10 @@ public class OrderService {
         return vo;
     }
 
-    /**
-     * 生成订单号：YD + 雪花订单主键 id，确保全局唯一且零碰撞。
-     */
     private String orderNo(Long orderId) {
         return "YD" + orderId;
     }
 
-    /**
-     * 取当前登录用户 id，未登录时抛 UNAUTHORIZED。
-     *
-     * <p>用户 id 来自网关透传的 X-User-Id 头，经 UserContextFilter 写入 ThreadLocal。</p>
-     */
     private Long requireUser() {
         Long userId = UserContext.getUserId();
         if (userId == null) {

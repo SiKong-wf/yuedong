@@ -1,7 +1,7 @@
 /*
- * 职责：product 表数据访问层，在 BaseMapper 之外提供库存扣减与回补的原子 SQL。
+ * 职责：product 表数据访问层，提供库存/销量原子更新、轻量库存快照与布隆预热游标查询 SQL。
  * 所属层：mapper
- * 被谁调用：ProductService（商品增改查）、OrderService（下单扣库存、取消/超时回补库存）
+ * 被谁调用：ProductService、ProductCacheService、ProductListCacheService、ProductBloomFilterService、OrderService、SeckillService
  * 依赖：MyBatis-Plus BaseMapper、product 表
  */
 
@@ -16,32 +16,19 @@ import org.apache.ibatis.annotations.Update;
 import java.util.List;
 
 /**
- * 商品 Mapper。
- *
- * <p>库存与销量变更一律使用单条带条件的 UPDATE，由数据库行锁保证并发安全，
- * 不做“先查询再更新”，以避免超卖与丢失更新。</p>
+ * 库存与销量变更一律使用单条带条件 UPDATE，由数据库行锁保证并发安全，避免超卖与丢失更新。
  */
 public interface ProductMapper extends BaseMapper<Product> {
 
     /**
-     * 扣减库存并累加销量（下单时调用）。
-     *
-     * <p>WHERE 同时校验 status = 1 与 stock >= quantity，返回 0 表示库存不足或商品已下架，
-     * 调用方据此抛业务异常。SQL 里的条件即乐观校验，不需要额外加锁。</p>
-     *
-     * @return 影响行数，1 成功，0 失败
+     * 原子扣减库存并累加销量；WHERE 校验 status = 1 且 stock &gt;= quantity，返回 0 表示库存不足或已下架。
      */
     @Update("UPDATE product SET stock = stock - #{quantity}, sold = sold + #{quantity} " +
             "WHERE id = #{id} AND status = 1 AND stock >= #{quantity}")
     int decrStock(@Param("id") Long id, @Param("quantity") int quantity);
 
     /**
-     * 回补库存并回退销量（取消订单、超时关单时调用）。
-     *
-     * <p>GREATEST(sold - quantity, 0) 兜底防止销量被减成负数；由于不校验状态，
-     * 调用方必须保证同一订单只回补一次（见 OrderService#cancelInternal 的状态条件更新）。</p>
-     *
-     * @return 影响行数
+     * 回补库存并回退销量（GREATEST 防止销量为负）；不校验状态，调用方需保证同一订单仅回补一次。
      */
     @Update("UPDATE product SET stock = stock + #{quantity}, sold = GREATEST(sold - #{quantity}, 0) " +
             "WHERE id = #{id}")

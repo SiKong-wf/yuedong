@@ -22,10 +22,8 @@ import java.util.stream.Collectors;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * 商品模型字段契约测试。
- *
- * <p>副标题与轮播图属于未采用的展示扩展，实体、表单和响应模型都不应继续暴露这些字段，
- * 避免数据库、接口和前端三处模型再次漂移。</p>
+ * 副标题与轮播图属于未采用的展示扩展，实体、表单和响应模型都不应继续暴露这些字段，
+ * 避免数据库、接口和前端三处模型再次漂移。
  */
 class ProductSchemaContractTest {
 

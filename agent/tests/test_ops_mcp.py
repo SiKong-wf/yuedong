@@ -1,4 +1,4 @@
-"""ops_mcp 三个只读工具与种子轨迹生成测试（隔离临时 DATA_DIR）。"""
+"""ops_mcp 14 工具、安全护栏与脱敏、审计落盘及种子轨迹生成测试（隔离临时 DATA_DIR）。"""
 
 from __future__ import annotations
 
@@ -255,7 +255,6 @@ async def test_workspace_inspect_and_memory_retire_dry_run_then_backup():
     backups = list((settings.data_path / "users" / "2" / "retired" / ".backup").glob(f"{note.slug}.*.md"))
     assert len(backups) == 1
 
-    # 验证审计日志落盘
     audit_file = audit_log_path()
     assert audit_file.exists()
     audit_lines = [json.loads(ln) for ln in audit_file.read_text(encoding="utf-8").splitlines() if ln.strip()]

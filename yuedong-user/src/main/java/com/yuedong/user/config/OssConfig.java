@@ -11,16 +11,12 @@ import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 
 /**
- * OSS 客户端配置。
- * 说明：OSSClient 内部维护 HTTP 连接池，必须作为单例复用；destroyMethod=shutdown
+ * OSSClient 内部维护 HTTP 连接池，必须作为单例复用；destroyMethod=shutdown
  * 保证应用停止时关闭连接池，避免线程与连接泄漏。
  */
 @Configuration
 public class OssConfig {
 
-    /**
-     * 创建 OSSClient Bean。
-     */
     @Bean(destroyMethod = "shutdown")
     public OSSClient ossClient(OssProperties properties) {
         return new OSSClient(properties.getEndpoint(),

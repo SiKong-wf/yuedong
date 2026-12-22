@@ -13,13 +13,7 @@ import jakarta.validation.constraints.NotNull;
 import lombok.Data;
 
 /**
- * 创建订单入参。
- *
- * <p>字段含义：productId 商品 id；quantity 数量，默认 1；userCouponId 使用的用户券 id，
- * 可为空；requestId 客户端下单请求号。</p>
- *
- * <p>关键约束：requestId 必填，同一用户重复提交相同 requestId 时直接返回首次创建的订单，
- * 依赖 sport_order 的 uk_request_id 唯一索引兜底。</p>
+ * requestId 配合 sport_order.uk_request_id 唯一索引实现同用户下单幂等，重复提交直接返回首次创建的订单。
  */
 @Data
 public class OrderCreateDTO {

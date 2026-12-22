@@ -10,10 +10,7 @@ import com.fasterxml.jackson.databind.annotation.JsonSerialize;
 import com.fasterxml.jackson.databind.ser.std.ToStringSerializer;
 import lombok.Data;
 
-/**
- * 用户信息视图。
- * 字段：id、username、nickname、avatar、role；刻意不包含 password 与 status。
- */
+/** 刻意不包含 password 与 status。 */
 @Data
 public class UserVO {
     @JsonSerialize(using = ToStringSerializer.class)

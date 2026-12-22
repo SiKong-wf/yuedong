@@ -1,5 +1,5 @@
 /*
- * 职责：管理端秒杀活动接口，提供活动列表、创建、发布预热与下线。
+ * 职责：管理端秒杀活动接口，提供活动列表、创建、发布预热、校准预热与下线。
  * 所属层：controller
  * 被谁调用：yuedong-web 管理后台经网关 /api/admin/seckill/** 转发（需 ADMIN 权限）
  * 依赖：SeckillService
@@ -22,9 +22,6 @@ import org.springframework.web.bind.annotation.RestController;
 
 import java.util.List;
 
-/**
- * 管理端秒杀活动接口。
- */
 @RestController
 @RequestMapping("/admin/seckill")
 @RequiredArgsConstructor

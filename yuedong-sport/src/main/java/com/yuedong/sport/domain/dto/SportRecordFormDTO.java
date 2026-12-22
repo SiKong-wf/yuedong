@@ -11,8 +11,7 @@ import jakarta.validation.constraints.NotNull;
 import lombok.Data;
 
 /**
- * 运动记录提交参数。
- * 字段：userSportId 用户自建运动 id（必须是本人启用中的运动）；duration 时长（秒）。
+ * userSportId 必须为本人启用中的自定义运动；duration 单位为秒；requestId 为可选客户端幂等键。
  */
 @Data
 public class SportRecordFormDTO {

@@ -254,7 +254,7 @@ def check_sport_record_batch(
 ) -> dict[str, Any] | None:
     """打卡确认卡签发前确定性防拆单 / 防截断硬校验（Pre-Write Hook）。
 
-    覆盖 4 类绕过路径：
+    覆盖 3 类绕过路径：
     1) 用户原话单次时长已超 6 小时，模型却擅自截断成 <=6 小时或拆单；
     2) 单次 propose_sport_record 调用内把同一运动拆成多条且合计超过 6 小时；
     3) 同一轮对话内通过多次调用 propose_sport_record 把同一运动拆分累计超过 6 小时。

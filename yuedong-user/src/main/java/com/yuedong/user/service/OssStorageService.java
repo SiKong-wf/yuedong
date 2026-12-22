@@ -26,7 +26,6 @@ import java.util.Map;
 import java.util.UUID;
 
 /**
- * 头像存储服务。
  * 约束：头像大小不超过 2MB，仅支持 jpeg/png/webp；对象设置一年缓存，配合 UUID 文件名避免覆盖。
  */
 @Slf4j
@@ -34,9 +33,7 @@ import java.util.UUID;
 @RequiredArgsConstructor
 public class OssStorageService {
 
-    /** 单张头像大小上限：2MB。 */
     private static final long MAX_AVATAR_SIZE = 2L * 1024 * 1024;
-    /** 允许的 contentType 与对应扩展名。 */
     private static final Map<String, String> CONTENT_TYPE_EXTENSIONS = Map.of(
             "image/jpeg", "jpg",
             "image/png", "png",
@@ -125,18 +122,12 @@ public class OssStorageService {
         }
     }
 
-    /**
-     * 判断字节流是否具备 WebP 文件头（RIFF....WEBP）。
-     */
     private boolean isWebp(byte[] bytes) {
         return bytes.length > 12
                 && bytes[0] == 'R' && bytes[1] == 'I' && bytes[2] == 'F' && bytes[3] == 'F'
                 && bytes[8] == 'W' && bytes[9] == 'E' && bytes[10] == 'B' && bytes[11] == 'P';
     }
 
-    /**
-     * 头像目录，去掉首尾斜杠，空值回退 avatars。
-     */
     private String avatarDir() {
         String dir = StringUtils.hasText(ossProperties.getAvatarDir())
                 ? ossProperties.getAvatarDir().trim() : "avatars";
@@ -149,9 +140,6 @@ public class OssStorageService {
         return dir.isEmpty() ? "avatars" : dir;
     }
 
-    /**
-     * 公共访问基址，去掉末尾斜杠。
-     */
     private String publicBaseUrl() {
         String baseUrl = ossProperties.getPublicBaseUrl();
         if (!StringUtils.hasText(baseUrl)) {

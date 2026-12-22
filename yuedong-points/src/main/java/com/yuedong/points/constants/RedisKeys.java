@@ -2,21 +2,22 @@
  * 积分服务 Redis key 常量。
  * 职责：集中定义日积分计数、签到 BitMap、赛季榜 ZSet 的 key 前缀与拼接规则，避免各处硬编码。
  * 所属层：constants（基础设施）。
- * 被谁调用：PointsService（日计数）、SignService（签到位图）、BoardService（榜单与重建锁）。
+ * 被谁调用：PointsService（日计数）、SignService / SignReconcileService（签到位图）、
+ *           BoardService / BoardArchiveService（榜单与锁）、SignRecordCleanupService（清理锁）。
  * 依赖：无。
  */
 package com.yuedong.points.constants;
 
 /**
- * Redis key 规范。
- *
- * <p>各常量均为「前缀 + 业务段」，实际 key 由调用方追加日期、用户或赛季后缀：
+ * 各常量均为「前缀 + 业务段」，调用方追加日期、用户或赛季后缀：
  * <ul>
- *   <li>{@link #BOARD_TOTAL}：ZSet，member=userId，score=赛季累计积分，key 形如 {@code yuedong:board:total:{seasonId}}；</li>
- *   <li>{@link #DAILY_TOTAL}：Hash，field=sportRecordId、value=实发积分（空日回填哨兵 {@code _init=0}），key 形如 {@code yuedong:points:daily:total:{yyyy-MM-dd}:{userId}}；</li>
+ *   <li>{@link #BOARD_TOTAL}：ZSet，member 为定宽反码编码的 userId（同分按 userId 升序），score 为赛季累计积分，
+ *       key 形如 {@code yuedong:board:total:v2:{seasonId}}；</li>
+ *   <li>{@link #DAILY_TOTAL}：Hash，field=sportRecordId、value=实发积分（空日回填哨兵 {@code _init=0}），
+ *       key 形如 {@code yuedong:points:daily:total:{yyyy-MM-dd}:{userId}}；</li>
  *   <li>{@link #SIGN}：BitMap，第 n-1 位表示当月第 n 天是否签到，key 形如 {@code yuedong:sign:{userId}:{yyyyMM}}。</li>
  * </ul>
- * 约束：key 一旦上线即与线上数据绑定，修改会导致历史计数与签到记录「失效」，需谨慎。
+ * 约束：key 上线后即与线上数据绑定，修改会导致历史计数与签到缓存失效，需谨慎。
  */
 public interface RedisKeys {
     String PREFIX = "yuedong:";

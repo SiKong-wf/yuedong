@@ -13,18 +13,14 @@ import org.springframework.cloud.client.discovery.EnableDiscoveryClient;
 import org.springframework.scheduling.annotation.EnableScheduling;
 
 /**
- * 运动服务启动类。
- * 包扫描覆盖 com.yuedong.common，以复用其中的用户上下文过滤器与全局异常处理。
- *
- * <p>{@code @EnableScheduling} 支撑发件箱任务：每 2 秒投递待发消息（OutboxTask#relay）、
- * 每天 05:00 清理已发历史并巡检失败消息（OutboxTask#cleanup）。
+ * 包扫描覆盖 com.yuedong.common，以复用用户上下文过滤器与全局异常处理；
+ * {@code @EnableScheduling} 支撑发件箱投递/清理（OutboxTask）与健康巡检（OutboxHealthCheck）。
  */
 @EnableDiscoveryClient
 @EnableScheduling
 @SpringBootApplication(scanBasePackages = {"com.yuedong.sport", "com.yuedong.common"})
 @MapperScan("com.yuedong.sport.mapper")
 public class SportApplication {
-    /** 应用入口。 */
     public static void main(String[] args) {
         java.util.TimeZone.setDefault(java.util.TimeZone.getTimeZone("Asia/Shanghai"));
         SpringApplication.run(SportApplication.class, args);

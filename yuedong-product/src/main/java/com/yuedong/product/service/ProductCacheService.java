@@ -1,7 +1,7 @@
 /*
- * 职责：商品详情与库存缓存，负责长详情、短库存的 Cache-Aside 读取、防穿透拦截和缓存失效。
+ * 职责：商品详情与库存缓存，负责详情 L1/L2 缓存与短 TTL 库存 Cache-Aside 读取、布隆/空值防穿透，以及 Pub/Sub 跨节点失效广播。
  * 所属层：service
- * 被谁调用：ProductService 详情查询、商品与订单写路径
+ * 被谁调用：ProductService（详情查询与商品写路径）、OrderService（库存缓存失效）、ProductCachePubSubConfig（Pub/Sub 广播订阅）
  * 依赖：StringRedisTemplate、ObjectMapper、RedissonClient、ProductMapper、ProductCategoryMapper、ProductBloomFilterService
  */
 
@@ -31,12 +31,10 @@ import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 
 /**
- * 商品详情与库存缓存。
- *
- * <p>详情缓存排除 stock/sold，TTL 为 30±5 分钟；L1 未命中时先经布隆过滤器与 60 秒空值哨兵防穿透，
+ * 详情缓存排除 stock/sold，Redis TTL 为 30~35 分钟（叠加随机抖动防雪崩）；L1 未命中时先经布隆过滤器与 60 秒空值哨兵防穿透，
  * 回源使用 JVM SingleFlight、Redisson 锁和锁内双重检查。
  * 库存单独缓存 5 秒，回源仅使用单机 SingleFlight + 轻量列查询，不加分布式锁以减少常规请求开销。
- * MySQL 始终是交易权威数据源。</p>
+ * MySQL 始终是交易权威数据源。
  */
 @Service
 @Slf4j
@@ -132,9 +130,6 @@ public class ProductCacheService {
         publishDetailEvictQuietly(productId);
     }
 
-    /**
-     * 仅清理当前节点的本地 Caffeine L1 详情缓存。
-     */
     public void evictLocalDetail(Long productId) {
         if (productId != null) {
             localDetailCache.invalidate(productId);
@@ -166,16 +161,10 @@ public class ProductCacheService {
         }
     }
 
-    /**
-     * 删除商品库存缓存。
-     */
     public void evictStock(Long productId) {
         deleteQuietly(stockKey(productId));
     }
 
-    /**
-     * 删除商品详情与库存缓存。
-     */
     public void evictAll(Long productId) {
         evictDetail(productId);
         evictStock(productId);

@@ -228,7 +228,7 @@ def reconcile_plan_with_records(
             continue
         week_records.append(rec)
 
-    # 按运动名称汇总本周已练分钟数，同时按天核销匹配项
+    # 提取本周打卡分钟数池，按运动名称顺序核销各课表项
     remaining_minutes: list[dict[str, Any]] = [
         {
             "sport": str(rec.get("sportName") or "").strip(),
@@ -252,7 +252,6 @@ def reconcile_plan_with_records(
                 continue
             if _sport_matches(item.sport, rec["sport"]):
                 take = min(rec["minutes"], max(0.0, item.target_min - done_min))
-                # 如果刚好只有这一项匹配，可把超出也计入展示
                 done_min += take
                 rec["minutes"] -= take
                 if done_min >= item.target_min:

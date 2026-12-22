@@ -1,6 +1,6 @@
 <!--
-  主框架：深墨绿训练导航 + 暖纸色内容区。
-  桌面端固定侧栏，窄屏切换为可关闭抽屉；用户信息、权限菜单与路由逻辑保持不变。
+  主框架（MainLayout）：固定侧栏导航（窄屏切换为抽屉）+ 顶栏身份区 + 子路由出口。
+  职责：仅负责导航、管理员菜单显隐、个人资料入口与退出登录；业务数据由各子页面自行加载。
 -->
 <template>
   <div class="app-shell">
@@ -110,7 +110,6 @@
 
 <script setup>
 import { ElMenu, ElMenuItem } from 'element-plus'
-// 布局只负责导航、身份展示和移动端抽屉；业务数据仍由各页面自行加载。
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useAuthStore } from '../store'

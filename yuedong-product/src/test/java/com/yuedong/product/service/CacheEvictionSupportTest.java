@@ -16,9 +16,6 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-/**
- * 事务提交后缓存失效支持组件测试。
- */
 class CacheEvictionSupportTest {
 
     private final CacheEvictionSupport support = new CacheEvictionSupport();

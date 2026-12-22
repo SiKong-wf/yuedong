@@ -13,12 +13,7 @@ import lombok.NoArgsConstructor;
 
 import java.util.List;
 
-/**
- * 签到日历返回体。
- *
- * <p>字段说明：month 查询月份（yyyy-MM）；signedDays 已签到日期列表（1 起、升序）；
- * continuousDays 截至该月的连续签到天数（最近一次签到不在该月时为 0）。
- */
+/** {@code signedDays} 为 1 起升序日期；{@code continuousDays} 为截至该月最后一次签到的连续天数（该月无签到时为 0）。 */
 @Data
 @NoArgsConstructor
 @AllArgsConstructor

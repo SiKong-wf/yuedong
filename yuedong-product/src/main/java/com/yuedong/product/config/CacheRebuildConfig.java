@@ -14,10 +14,8 @@ import org.springframework.scheduling.concurrent.ThreadPoolTaskExecutor;
 import java.util.concurrent.ThreadPoolExecutor;
 
 /**
- * 缓存重建异步执行器配置。
- *
- * <p>核心线程 2、最大线程 4、等待队列 50；队列满时拒绝任务，由缓存服务记录日志并跳过重建，
- * 不能影响商品查询主流程。</p>
+ * 核心线程 2、最大线程 4、等待队列 50；队列满时采用 AbortPolicy 直接拒绝，
+ * 由缓存服务记录日志并跳过本次重建，避免影响商品查询主流程。
  */
 @Configuration
 public class CacheRebuildConfig {

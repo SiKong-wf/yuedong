@@ -11,9 +11,6 @@ import lombok.Data;
 
 import java.time.LocalDateTime;
 
-/**
- * 秒杀活动创建入参。
- */
 @Data
 public class SeckillFormDTO {
 

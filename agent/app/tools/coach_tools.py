@@ -173,7 +173,7 @@ async def get_leaderboard_gap(
     my_rank = board.get("myRank")
     my_points = int(board.get("myPoints") or 0)
 
-    # 确定对比目标行
+    # 目标名次：优先用显式指定，其次在榜内时追上一名，否则默认追第 10 名（或榜尾）
     goal_rank = int(target_rank) if target_rank else (max(1, int(my_rank) - 1) if my_rank and int(my_rank) <= size else min(10, len(items)))
     candidates = items
     if goal_rank > size:

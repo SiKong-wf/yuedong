@@ -14,11 +14,8 @@ import lombok.Data;
 import java.time.LocalDateTime;
 
 /**
- * 用户实体。
- * 字段说明：id 雪花主键；username 登录名（唯一索引 uk_username）；password 为 BCrypt 哈希；
- * nickname 昵称；avatar 头像地址；role 角色（USER/ADMIN）；status 状态（0 禁用、1 启用）；
- * createTime/updateTime 由数据库默认值维护。
- * 约束：password 只用于服务端校验，任何对外 VO 都不得直接返回。
+ * 约束：username 唯一索引 uk_username；password 为 BCrypt 哈希，任何对外 VO 不得返回；
+ * role 取值 USER/ADMIN；status 0 禁用、1 启用；createTime/updateTime 由数据库默认值维护。
  */
 @Data
 @TableName("yd_user")

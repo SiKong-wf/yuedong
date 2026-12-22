@@ -1,7 +1,8 @@
 /*
- * 职责：秒杀异步下单 RabbitMQ 拓扑配置，声明主交换机、下单队列、死信补偿队列及 15 分钟延迟关单队列。
+ * 职责：秒杀异步下单、超时延迟关单及优惠券异步领取的 RabbitMQ 拓扑配置与 JSON 消息转换器注册。
  * 所属层：config
- * 被谁调用：Spring AMQP 启动时声明；SeckillService 发送；SeckillOrderConsumer 消费
+ * 被谁调用：Spring AMQP 启动时声明；SeckillService / CouponService 发送；SeckillOrderConsumer / CouponReceiveConsumer 消费
+ * 依赖：Spring AMQP、Jackson ObjectMapper
  */
 package com.yuedong.product.config;
 
@@ -18,7 +19,7 @@ import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 
 /**
- * 秒杀下单与延迟关单 RabbitMQ 拓扑。
+ * 队列路由拓扑：
  *
  * <pre>
  * 1) 下单主链路：

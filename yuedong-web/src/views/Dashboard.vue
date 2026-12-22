@@ -1,6 +1,8 @@
 <!--
-  今日概览：以今日积分为视觉主角，串联排名、赛季积分、连续签到与最近运动。
-  所有数值仍来自原接口，不引入模拟业务数据。
+  页面：今日概览（Dashboard）。
+  路由：/（需要登录，见 router.js）。
+  依赖接口：getTodayPoints（今日积分）、getMyRank（赛季排名）、getSignRecords（本月签到）、
+  getSportRecords（最近运动记录）、sign（每日签到）。
 -->
 <template>
   <div class="dashboard">

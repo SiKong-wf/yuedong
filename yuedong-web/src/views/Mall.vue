@@ -1,8 +1,10 @@
 <!--
   页面：运动商城（Mall）。
   路由：/mall（需要登录，见 router.js）。
-  依赖接口：getProductCategories（分类）、getProducts（商品分页+分类过滤）、getAvailableCoupons（可领取券）、
-  receiveCoupon（领券）、getMyCoupons（购买时选择可用券）、createOrder（下单）、payOrder（模拟支付）。
+  依赖接口：getProductCategories（分类）、getProducts（商品分页+分类过滤）、
+  getAvailableCoupons（可领取券）、receiveCoupon（异步领券）、getCouponReceipt（轮询领券回执）、
+  getSeckillList（秒杀列表）、submitSeckillOrder（秒杀抢购）、getSeckillOrderResult（轮询秒杀排队结果）、
+  getMyCoupons（购买时选择可用券）、createOrder（下单）、payOrder（模拟支付）。
 -->
 <template>
   <div>
@@ -272,9 +274,6 @@ import {
   ElInputNumber, ElMessage, ElMessageBox, ElOption, ElPagination, ElProgress,
   ElSelect, ElTag
 } from 'element-plus'
-// 商城页组件职责：展示可领取优惠券与商品列表，支持领券、选券下单与模拟支付。
-// 关键状态：categories/products（分类与商品分页）、coupons（可领取券）、myCoupons（下单可选券）、
-// categoryId/page（筛选与分页）、selected + buyForm（购买弹窗：数量、所选券、幂等 requestId）。
 import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import {
@@ -300,6 +299,7 @@ const grabbingId = ref(null)
 const nowMs = ref(Date.now())
 let clockTimer = null
 let pollTimer = null
+// 递增版本号，取消旧轮询或关闭弹窗后忽略在途响应
 let pollVersion = 0
 let pointerFrame = 0
 const seckillDialog = reactive({
@@ -320,13 +320,11 @@ const selected = ref(null)
 const page = reactive({ pageNo: 1, pageSize: 8, total: 0 })
 const buyForm = reactive({ quantity: 1, userCouponId: null, requestId: '' })
 
-// 当前选中的优惠券对象（按 buyForm.userCouponId 从我的券中匹配）
 const selectedCoupon = computed(() =>
   myCoupons.value.find((c) => c.id === buyForm.userCouponId)
 )
 
-// 预估支付金额：先算商品总价，再按 discountType 1 无门槛立减 / 2 折扣（discountValue 为折扣力度，如 80 表示 8 折）计算优惠，
-// 最终结果不小于 0。金额单位均为分。
+// 预估支付金额（单位分）：discountType 1 无门槛立减，2 折率（如 80=8 折），结果不小于 0
 const estimatedPay = computed(() => {
   if (!selected.value) return 0
   const total = selected.value.price * buyForm.quantity
@@ -338,12 +336,10 @@ const estimatedPay = computed(() => {
   return Math.max(total - Math.min(discount, total), 0)
 })
 
-// 金额格式化：分转元，保留两位小数
 function yuan(fen) {
   return ((fen || 0) / 100).toFixed(2)
 }
 
-// 优惠券规则文案：按 discountType 生成「无门槛 / 折扣」描述
 function couponText(c) {
   if (c.discountType === 1) return `无门槛减${yuan(c.discountValue)}`
   if (c.discountType === 2) return `${c.discountValue / 10}折`
@@ -365,7 +361,6 @@ function isSupportedCoupon(coupon) {
   return coupon.discountType === 1 || coupon.discountType === 2
 }
 
-// 领券按钮文案：区分已领取、未到发放开始时间、已领完、可领取
 function couponBtnText(c) {
   if (receiving.has(c.id)) return '处理中'
   if (c.remainingLimit === 0) return '已达限额'
@@ -433,7 +428,6 @@ function productClass(index) {
   return 'is-standard'
 }
 
-// 分页加载商品；未选分类时不传 categoryId
 async function loadProducts() {
   loading.value = true
   try {
@@ -458,7 +452,7 @@ async function loadCoupons() {
   }
 }
 
-// 领取优惠券：成功后刷新可领取列表（按钮状态变为已领取/已领完）
+// 异步领券：同一券重试复用 requestId 保证幂等，提交后轮询回执（最多 12 次 × 500ms）等待 MQ 落库
 const receiving = reactive(new Set())
 const couponRequests = new Map()
 async function receive(c) {
@@ -485,8 +479,7 @@ async function receive(c) {
   }
 }
 
-// 打开购买弹窗：记录商品、重置数量与选券，生成 requestId 作为下单幂等号，
-// 并预取本人「未使用」（status = 1）的优惠券供选择
+// 每次打开弹窗生成新的下单幂等 requestId，并预取未使用（status = 1）优惠券
 async function openBuy(p) {
   selected.value = p
   buyForm.quantity = 1
@@ -497,8 +490,6 @@ async function openBuy(p) {
   buyVisible.value = true
 }
 
-// 提交订单：创建订单（带幂等号）后弹出模拟支付确认；
-// 选择「立即支付」调用支付接口，选择「稍后支付」仅提示可去我的订单继续，最后刷新商品与券
 async function submitOrder() {
   submitting.value = true
   try {
@@ -679,7 +670,6 @@ function goOrders() {
   router.push('/orders')
 }
 
-// 初始化：先取分类，再并行加载商品、可领取券与秒杀活动
 onMounted(async () => {
   clockTimer = setInterval(() => {
     nowMs.value = Date.now()

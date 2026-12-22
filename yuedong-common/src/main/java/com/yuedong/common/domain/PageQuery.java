@@ -9,26 +9,17 @@ package com.yuedong.common.domain;
 import lombok.Data;
 
 /**
- * 分页查询参数基类。
- *
- * <p>pageNo 从 1 开始，默认 1；pageSize 默认 10、最大 100。
- * 字段允许前端传 null，实际取值请调用 {@link #pageNo()}、{@link #pageSize()} 做兜底。</p>
+ * 页码从 1 开始；字段允许前端传 {@code null}，取值须经 {@link #pageNo()} 与 {@link #pageSize()}（上限 100，防单次拉取过多数据）兜底。
  */
 @Data
 public class PageQuery {
     private Integer pageNo = 1;
     private Integer pageSize = 10;
 
-    /**
-     * 返回合法页码：null 或小于 1 时按 1 处理。
-     */
     public int pageNo() {
         return pageNo == null || pageNo < 1 ? 1 : pageNo;
     }
 
-    /**
-     * 返回合法页大小：null 或小于 1 时按 10 处理，超过 100 时截断为 100，防止一次拉取过多数据。
-     */
     public int pageSize() {
         if (pageSize == null || pageSize < 1) {
             return 10;
@@ -36,9 +27,6 @@ public class PageQuery {
         return Math.min(pageSize, 100);
     }
 
-    /**
-     * 计算 SQL 偏移量，供 MyBatis-Plus 分页查询使用。
-     */
     public long offset() {
         return (long) (pageNo() - 1) * pageSize();
     }

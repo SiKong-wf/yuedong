@@ -1,6 +1,6 @@
 /*
  * 积分日上限与 Hash 回填单元测试。
- * 职责：验证 PointsService 调用 Lua 时透传 recordId、key 缺失时按 sportRecordId->points 回填 Hash 以及空日哨兵占位。
+ * 职责：验证日上限 Lua 传参、Hash 回填与空日哨兵、失效冲正与乱序墓碑、冲正后重投归还额度及重复签到幂等。
  * 所属层：test。
  * 被谁调用：JUnit 5（mvn test）。
  * 依赖：Mockito 模拟 Redis 与 Mapper。
@@ -42,9 +42,6 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
-/**
- * {@link PointsService} 日上限 Hash 改造单元测试（无需外部 Redis/MySQL）。
- */
 @ExtendWith(MockitoExtension.class)
 class PointsServiceDailyCapTest {
 

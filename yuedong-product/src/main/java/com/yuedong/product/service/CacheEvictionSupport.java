@@ -1,7 +1,7 @@
 /*
  * 职责：统一管理事务提交后的缓存失效任务，避免数据库回滚后缓存被提前删除。
  * 所属层：service（事务支持组件）
- * 被谁调用：ProductService、OrderService 的商品分类列表、详情与库存缓存失效
+ * 被谁调用：ProductService、OrderService、CouponService、SeckillService 的写路径缓存失效与预热同步
  * 依赖：Spring TransactionSynchronizationManager
  */
 
@@ -12,9 +12,7 @@ import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 /**
- * 事务提交后执行缓存失效。
- *
- * <p>有事务时注册 afterCommit 回调；无事务时直接执行，兼容超时关单等非事务调用路径。</p>
+ * 有事务时注册 afterCommit 回调；无事务时直接执行，兼容超时关单等非事务调用路径。
  */
 @Component
 public class CacheEvictionSupport {

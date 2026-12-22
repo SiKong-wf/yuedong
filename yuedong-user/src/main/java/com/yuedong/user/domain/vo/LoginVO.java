@@ -10,10 +10,7 @@ import lombok.AllArgsConstructor;
 import lombok.Data;
 import lombok.NoArgsConstructor;
 
-/**
- * 登录响应。
- * 字段：token 为 JWT 原文，前端需以 Authorization: Bearer &lt;token&gt; 携带；user 为脱敏用户信息。
- */
+/** token 为 JWT 原文，前端需以 Authorization: Bearer &lt;token&gt; 携带。 */
 @Data
 @NoArgsConstructor
 @AllArgsConstructor

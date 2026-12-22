@@ -1,7 +1,7 @@
-/**
+/*
  * 文件说明：用户自定义运动服务（service 层）。
  * 职责：我的运动的查询、新增、改名、停用/启用与删除。
- * 被谁调用：UserSportController、SportService（名称回填）。
+ * 被谁调用：UserSportController。
  * 依赖：UserSportMapper（经 ServiceImpl 复用 CRUD）、SportRecordMapper、UserContext。
  */
 package com.yuedong.sport.service;
@@ -25,23 +25,17 @@ import org.springframework.transaction.annotation.Transactional;
 import java.util.List;
 
 /**
- * 用户自定义运动服务。
- * 名称约束：同一用户下唯一；已有运动记录时不允许改名或物理删除，只能停用。
+ * 约束：名称同一用户下唯一；已有运动记录时不允许改名或物理删除，只能停用。
  */
 @Service
 @RequiredArgsConstructor
 public class UserSportService extends ServiceImpl<UserSportMapper, UserSport> {
 
-    /** 每个用户最多可创建的自定义运动数量。 */
     private static final int MAX_COUNT = 50;
 
     private final SportRecordMapper sportRecordMapper;
 
-    /**
-     * 查询当前用户的“我的运动”，默认只返回启用的，供下拉选择使用。
-     *
-     * @param includeDisabled 管理列表需要同时看到已停用的项
-     */
+    /** 默认只返回启用项供下拉选择；includeDisabled 为 true 时包含已停用项供管理列表使用。 */
     public List<UserSportVO> listMy(boolean includeDisabled) {
         Long userId = requireUser();
         List<UserSport> list = lambdaQuery()
@@ -52,9 +46,6 @@ public class UserSportService extends ServiceImpl<UserSportMapper, UserSport> {
         return list.stream().map(this::toVO).toList();
     }
 
-    /**
-     * 新增自定义运动：校验数量上限与重名后落库。
-     */
     @Transactional
     public Long create(UserSportFormDTO dto) {
         Long userId = requireUser();
@@ -112,9 +103,7 @@ public class UserSportService extends ServiceImpl<UserSportMapper, UserSport> {
     }
 
     /**
-     * 删除自定义运动：无记录时物理删除，有记录时置为停用，保证历史记录仍能回显名称。
-     *
-     * @return 操作结果提示
+     * 无记录时物理删除，有记录时置为停用，保证历史记录仍能回显名称。
      */
     @Transactional
     public String delete(Long id) {
@@ -128,9 +117,6 @@ public class UserSportService extends ServiceImpl<UserSportMapper, UserSport> {
         return "已删除";
     }
 
-    /**
-     * 重新启用已停用的自定义运动。
-     */
     @Transactional
     public void enable(Long id) {
         Long userId = requireUser();
@@ -138,9 +124,7 @@ public class UserSportService extends ServiceImpl<UserSportMapper, UserSport> {
         lambdaUpdate().set(UserSport::getStatus, 1).eq(UserSport::getId, id).update();
     }
 
-    /**
-     * 取当前用户拥有的自定义运动，不存在或不属于本人一律按不存在处理。
-     */
+    /** 加行锁查询当前用户的自定义运动；不存在或不属于本人一律按不存在处理。 */
     private UserSport requireMine(Long id, Long userId) {
         UserSport sport = baseMapper.lockById(id);
         if (sport == null || !userId.equals(sport.getUserId())) {
@@ -149,9 +133,6 @@ public class UserSportService extends ServiceImpl<UserSportMapper, UserSport> {
         return sport;
     }
 
-    /**
-     * 统计某个自定义运动已产生的运动记录数，用于判断能否改名或物理删除。
-     */
     private long recordCount(Long userId, Long userSportId) {
         return sportRecordMapper.selectCount(new LambdaQueryWrapper<SportRecord>()
                 .eq(SportRecord::getUserId, userId)
@@ -169,9 +150,6 @@ public class UserSportService extends ServiceImpl<UserSportMapper, UserSport> {
         return name;
     }
 
-    /**
-     * 实体转视图对象。
-     */
     private UserSportVO toVO(UserSport sport) {
         UserSportVO vo = new UserSportVO();
         vo.setId(sport.getId());
@@ -182,9 +160,6 @@ public class UserSportService extends ServiceImpl<UserSportMapper, UserSport> {
         return vo;
     }
 
-    /**
-     * 取当前登录用户 id，未登录直接抛 401。
-     */
     private Long requireUser() {
         Long userId = UserContext.getUserId();
         if (userId == null) {

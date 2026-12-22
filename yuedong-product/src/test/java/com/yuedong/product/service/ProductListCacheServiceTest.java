@@ -42,12 +42,6 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
-/**
- * 分类商品列表缓存单元测试。
- *
- * <p>Key 固定为 yuedong:product:category:{categoryId}；逻辑过期后立即返回旧值并提交异步重建，
- * Redisson 锁保证多 JVM 下只有一个线程真正回源 MySQL。</p>
- */
 @ExtendWith(MockitoExtension.class)
 class ProductListCacheServiceTest {
 

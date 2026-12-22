@@ -52,9 +52,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Semaphore;
 
 /**
- * 赛季总榜服务。
- *
- * <p>数据分层：{@code sport_points_record}（不可变账本）→ {@code user_season_points}（同事务维护的每人每赛季汇总）
+ * 数据分层：{@code sport_points_record}（不可变账本）→ {@code user_season_points}（同事务维护的每人每赛季汇总）
  * → Redis ZSet（实时排序）。
  *
  * <p>核心策略：
@@ -80,9 +78,7 @@ public class BoardService {
     private static final Duration REBUILD_LOCK_TTL = Duration.ofMinutes(5);
     private static final Duration FLUSH_LOCK_TTL = Duration.ofSeconds(30);
     private static final long EMPTY_COOLDOWN_MILLIS = 30_000L;
-    /** 重建时单批从汇总表读取的行数。 */
     private static final int REBUILD_BATCH = 2_000;
-    /** 降级时允许同时执行个人排名 COUNT 的最大并发数。 */
     private static final int FALLBACK_RANK_PERMITS = 8;
 
     private static final RedisScript<Long> INCR_BOARD_SCRIPT =
@@ -110,7 +106,6 @@ public class BoardService {
             .maximumSize(1_000)
             .expireAfterWrite(Duration.ofSeconds(10))
             .build();
-    /** 降级个人排名短时缓存。 */
     private final Cache<String, int[]> fallbackRankCache = Caffeine.newBuilder()
             .maximumSize(20_000)
             .expireAfterWrite(Duration.ofSeconds(10))
@@ -118,7 +113,6 @@ public class BoardService {
     /** 降级时个人排名 COUNT 的并发闸门，拿不到许可只返回积分不返回名次。 */
     private final Semaphore fallbackRankPermits = new Semaphore(FALLBACK_RANK_PERMITS);
 
-    // 调用用户服务内部接口所需的共享 token，由 yuedong.internal.token 注入，与 user 服务校验值一致。
     @Value("${yuedong.internal.token:}")
     private String internalToken;
 
@@ -126,10 +120,7 @@ public class BoardService {
     }
 
     /**
-     * 分页查询赛季总榜，并附带当前登录用户的排名与积分。
-     *
-     * @param query 赛季 id（为空取当前赛季）与分页参数
-     * @return 榜单页数据；未登录或未上榜时 myRank/myPoints 为 0
+     * 分页查询赛季总榜并附带当前登录用户排名（未登录或未上榜时 myRank/myPoints 为 0）。
      */
     public BoardVO query(BoardQuery query) {
         Season season = seasonService.getSeason(query.getSeasonId());
@@ -157,9 +148,7 @@ public class BoardService {
     }
 
     /**
-     * 查询当前用户在指定赛季的排名与积分，不分页、不查用户资料。
-     *
-     * @param seasonId 赛季 id，为空或 0 表示当前赛季
+     * 查询当前用户在指定赛季的排名与积分（不分页、不查用户资料）；{@code seasonId} 为空或 0 表示当前赛季。
      */
     public BoardVO myRank(Integer seasonId) {
         Season season = seasonService.getSeason(seasonId);
@@ -197,9 +186,6 @@ public class BoardService {
         }
     }
 
-    /**
-     * 列出全部赛季（按 id 倒序），供前端赛季切换下拉使用。
-     */
     public List<SeasonVO> seasons() {
         return seasonService.listSeasons().stream().map(season -> {
             SeasonVO vo = new SeasonVO();
@@ -371,9 +357,6 @@ public class BoardService {
         }
     }
 
-    /**
-     * 从 Redis 读取榜单分页数据，并补齐用户信息与当前用户排名。
-     */
     private BoardVO readRedisBoardPage(Season season, String key, long total, BoardQuery query) {
         int pageNo = query.pageNo();
         int pageSize = query.pageSize();
@@ -664,9 +647,6 @@ public class BoardService {
         return until != null && until > System.currentTimeMillis();
     }
 
-    /**
-     * 构造未登录/无数据时的空榜单返回体。
-     */
     private BoardVO emptyBoard(Season season) {
         BoardVO vo = new BoardVO();
         vo.setSeasonId(season.getId());

@@ -14,17 +14,12 @@ import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 
 /**
- * MyBatis-Plus 分页配置。
- *
- * <p>约束：{@code maxLimit=100} 与公共 {@code PageQuery#pageSize()} 的上限保持一致，
+ * {@code maxLimit=100} 与公共 {@code PageQuery#pageSize()} 的上限保持一致，
  * 作为最后一道防线防止调用方传入超大 pageSize 拖垮数据库；缺少该拦截器时分页参数会被静默忽略，
  * 接口将退化为全表返回。
  */
 @Configuration
 public class MybatisPlusConfig {
-    /**
-     * 构建拦截器链，当前仅包含 MySQL 方言的分页拦截器（单页上限 100 条）。
-     */
     @Bean
     public MybatisPlusInterceptor mybatisPlusInterceptor() {
         MybatisPlusInterceptor interceptor = new MybatisPlusInterceptor();

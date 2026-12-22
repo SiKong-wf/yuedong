@@ -12,11 +12,7 @@ import com.fasterxml.jackson.databind.ser.std.ToStringSerializer;
 import lombok.Data;
 
 /**
- * 商品详情。
- *
- * <p>字段含义：在商品列表字段基础上增加 detail 图文详情。</p>
- *
- * <p>关键约束：只有上架（status = 1）的商品才会返回本对象，下架或不存在时抛 PRODUCT_NOT_FOUND。</p>
+ * price 单位为分；仅上架商品（status = 1）可返回本对象，下架或不存在时抛 PRODUCT_NOT_FOUND。
  */
 @Data
 public class ProductDetailVO {

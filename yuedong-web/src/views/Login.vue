@@ -1,4 +1,8 @@
-<!-- 登录页：品牌故事与登录表单分栏，保留演示账号与原有登录逻辑。 -->
+<!--
+  页面：登录（Login）。
+  路由：/login（已登录访问时由路由守卫重定向至首页）。
+  依赖接口：auth.login（见 store.js -> api.js）。
+-->
 <template>
   <div class="login-page">
     <section class="auth-visual" aria-label="悦动品牌介绍">

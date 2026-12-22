@@ -2,7 +2,8 @@
  * Redis 分布式锁。
  * 职责：为定时任务提供跨实例互斥，保证同一任务在同一时刻只有一个服务实例执行。
  * 所属层：support。
- * 被谁调用：BoardService（榜单重建）、SignReconcileService（签到对账）、SignRecordCleanupService（签到清理）。
+ * 被谁调用：BoardService（补偿刷新与榜单重建）、BoardArchiveService（赛季归档）、
+ *           SignReconcileService（签到对账）、SignRecordCleanupService（签到清理）。
  * 依赖：StringRedisTemplate、lua/unlock.lua。
  */
 package com.yuedong.points.support;
@@ -24,7 +25,7 @@ import java.util.UUID;
  * <p>为什么不用框架锁：这里的任务都是「抢不到就跳过」，不需要阻塞等待、可重入、公平锁；
  * 任务耗时也远小于锁的存活时间，不需要看门狗续期。
  *
- * <p>关于 TTL 的准确含义：**它是「进程崩溃后自动解锁」的兜底，不是任务的执行上限**。
+ * <p>关于 TTL 的准确含义：它是「进程崩溃后自动解锁」的兜底，不是任务的执行上限。
  * Redis 的 key 过期不会中断正在执行的线程，因此超时保护要由任务自己负责（SQL 执行时间上限、
  * 分批循环里检查已耗时），不能指望锁 TTL 把卡死的任务「踢掉」。
  *
@@ -36,18 +37,16 @@ import java.util.UUID;
 @RequiredArgsConstructor
 public class RedisLock {
 
-    /** 仅当值等于自己的 token 时才删除，避免误删其它实例后来获取的锁。 */
     private static final RedisScript<Long> UNLOCK_SCRIPT =
             RedisScript.of(new ClassPathResource("lua/unlock.lua"), Long.class);
 
     private final StringRedisTemplate redisTemplate;
 
     /**
-     * 尝试获取锁，不阻塞。
+     * 非阻塞尝试加锁。
      *
-     * @param key 锁 key
-     * @param ttl 存活时间：进程崩溃后由此自动释放，不是任务执行上限
-     * @return 持有凭证（释放时传回）；返回 {@code null} 表示锁已被其它实例持有
+     * @param ttl 存活时间：仅作进程崩溃后的自动释放兜底，非任务执行上限
+     * @return 持有凭证（释放时传回）；{@code null} 表示锁已被其他实例持有
      */
     public String tryLock(String key, Duration ttl) {
         String token = UUID.randomUUID().toString();

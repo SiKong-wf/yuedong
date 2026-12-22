@@ -75,9 +75,6 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
-/**
- * 秒杀全链路单元测试。
- */
 @ExtendWith(MockitoExtension.class)
 class SeckillServiceTest {
 

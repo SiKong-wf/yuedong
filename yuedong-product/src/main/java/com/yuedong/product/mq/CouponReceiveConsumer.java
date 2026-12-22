@@ -1,8 +1,8 @@
 /*
- * 职责：消费异步领券消息落库（以预生成雪花主键 id 判重实现幂等），以及监听死信队列补偿回滚 Redis 名额。
+ * 职责：消费异步领券消息并经 PurchaseLedger 幂等落库，监听死信队列标记失败并触发库存校准。
  * 所属层：mq（消费者）
  * 被谁调用：Spring AMQP 监听容器
- * 依赖：CouponMapper、UserCouponMapper、CouponCacheService、TransactionTemplate
+ * 依赖：CouponMapper、UserCouponMapper、PurchaseLedger、TransactionTemplate
  */
 package com.yuedong.product.mq;
 
@@ -19,9 +19,6 @@ import org.springframework.amqp.rabbit.annotation.RabbitListener;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.support.TransactionTemplate;
 
-/**
- * 优惠券异步领取消费者与死信补偿器。
- */
 @Slf4j
 @Component
 @RequiredArgsConstructor
@@ -32,9 +29,6 @@ public class CouponReceiveConsumer {
     private final PurchaseLedger ledger;
     private final TransactionTemplate transactionTemplate;
 
-    /**
-     * 消费异步领券消息：占 DB 名额 → 指定雪花主键落库 user_coupon。
-     */
     @RabbitListener(queues = RabbitConfig.COUPON_RECEIVE_QUEUE)
     public void onCouponReceive(CouponReceiveMessage msg) {
         if (msg == null || msg.getUserCouponId() == null || msg.getCouponId() == null || msg.getUserId() == null) {
@@ -45,7 +39,7 @@ public class CouponReceiveConsumer {
     }
 
     /**
-     * 消费死信队列消息：重试耗尽或被拒收的领券消息，负责回补 Redis 名额与个人已领计数。
+     * 重试耗尽或被拒收的领券消息入死信后，经 PurchaseLedger 标记失败并触发库存校准。
      */
     @RabbitListener(queues = RabbitConfig.COUPON_RECEIVE_DLQ)
     public void onCouponReceiveDlq(CouponReceiveMessage msg) {
@@ -66,7 +60,7 @@ public class CouponReceiveConsumer {
     }
 
     /**
-     * 在单事务内扣减券模板余量并落库用户券；主键冲突说明消息已消费过，回滚计数并返回完成幂等。
+     * 在单事务内经 PurchaseLedger 幂等认领、扣减券模板余量并落库用户券；提交后推进 Redis 回执为 READY。
      */
     public void handleCouponReceive(CouponReceiveMessage msg) {
         boolean[] claimed = {false};

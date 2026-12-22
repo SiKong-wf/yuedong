@@ -13,9 +13,6 @@ import org.springframework.boot.ApplicationArguments;
 import org.springframework.boot.ApplicationRunner;
 import org.springframework.stereotype.Component;
 
-/**
- * 优惠券启动预热器。
- */
 @Slf4j
 @Component
 @RequiredArgsConstructor

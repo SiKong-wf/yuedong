@@ -1,8 +1,8 @@
 /*
- * 职责：商品域业务逻辑，覆盖分类查询、商品分页与详情、管理端商品新增/编辑/上下架。
+ * 职责：商品域业务逻辑，覆盖分类查询、商品分页与详情、管理端商品新增/编辑/调库存/上下架。
  * 所属层：service
  * 被谁调用：ProductController（前台只读）、AdminProductController（后台维护）；OrderService 直接读商品表
- * 依赖：ProductMapper、ProductCategoryMapper、StringRedisTemplate、ObjectMapper、ProductListCacheService、ProductCacheService、CacheEvictionSupport；依赖 MyBatis-Plus ServiceImpl 与分页插件
+ * 依赖：ProductMapper、ProductCategoryMapper、StringRedisTemplate、ObjectMapper、ProductListCacheService、ProductCacheService、ProductBloomFilterService、CacheEvictionSupport
  */
 
 package com.yuedong.product.service;
@@ -39,12 +39,7 @@ import java.util.Objects;
 import java.util.stream.Collectors;
 
 /**
- * 商品服务，提供分类查询、商品分页与详情、以及管理端商品维护。
- *
- * <p>继承 MyBatis-Plus 的 ServiceImpl，可直接使用 getById/save/updateById 与 lambdaQuery/lambdaUpdate；
- * 所有写方法都标注 @Transactional，运行期异常时整体回滚。</p>
- *
- * <p>关键约束：前台（非管理端）查询一律限定 status = 1，下架商品不允许被用户看到或下单。</p>
+ * 关键约束：前台（非管理端）查询一律限定 status = 1，下架商品不允许被用户看到或下单。
  */
 @Service
 @Slf4j
@@ -102,9 +97,6 @@ public class ProductService extends ServiceImpl<ProductMapper, Product> {
         return snapshot;
     }
 
-    /**
-     * 读取分类缓存；Redis 异常时返回 null，由调用方回源 MySQL。
-     */
     private String readCategoryCache() {
         try {
             return redisTemplate.opsForValue().get(ENABLED_CATEGORY_CACHE_KEY);
@@ -114,9 +106,6 @@ public class ProductService extends ServiceImpl<ProductMapper, Product> {
         }
     }
 
-    /**
-     * 将分类列表回填 Redis；写入失败只记录日志，不阻塞数据库查询结果。
-     */
     private void writeCategoryCache(List<ProductCategory> categories) {
         try {
             redisTemplate.opsForValue().set(
@@ -180,9 +169,7 @@ public class ProductService extends ServiceImpl<ProductMapper, Product> {
     }
 
     /**
-     * 查询上架商品详情。
-     *
-     * <p>详情与库存由 ProductCacheService 分别缓存后合并；商品不存在或已下架统一抛 PRODUCT_NOT_FOUND。</p>
+     * 查询上架商品详情（详情与库存由 ProductCacheService 分别缓存后合并，不存在或已下架抛 PRODUCT_NOT_FOUND）。
      */
     public ProductDetailVO detail(Long id) {
         return productCacheService.getDetail(id);
@@ -283,9 +270,6 @@ public class ProductService extends ServiceImpl<ProductMapper, Product> {
         });
     }
 
-    /**
-     * 将分类全量商品在内存中分页，保持前台分页接口结构不变。
-     */
     private PageDTO<ProductVO> paginate(List<ProductVO> allProducts, int pageNo, int pageSize) {
         long total = allProducts.size();
         long pages = (total + pageSize - 1) / pageSize;
@@ -296,7 +280,7 @@ public class ProductService extends ServiceImpl<ProductMapper, Product> {
     }
 
     /**
-     * 实体转列表项 VO，并回填分类名称。
+     * 查询管理端商品编辑表单数据（包含下架商品与完整 detail 字段）。
      */
     public ProductVO editForm(Long id) {
         Product product = getById(id);
@@ -313,11 +297,6 @@ public class ProductService extends ServiceImpl<ProductMapper, Product> {
         return vo;
     }
 
-    /**
-     * 一次性加载全部分类的 id → 名称映射，供列表与详情回填分类名。
-     *
-     * <p>合并函数 (a, b) -&gt; a 用于忽略重复 id，避免 toMap 抛重复键异常。</p>
-     */
     private Map<Long, String> categoryNames() {
         return categoryMapper.selectList(null).stream()
                 .collect(Collectors.toMap(ProductCategory::getId, ProductCategory::getName, (a, b) -> a));

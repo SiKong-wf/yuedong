@@ -2,8 +2,8 @@
  * 赛季榜单归档服务。
  * 职责：赛季结束后把榜单前 N 名固化到 sport_board，并关闭该赛季。
  * 所属层：service（含定时任务）。
- * 被谁调用：Spring 调度器（每日 03:40 扫描已到期的赛季）、SeasonService#closeSeason（管理端手动关闭）。
- * 依赖：sport_points_record（聚合排名）、sport_board（写入归档）、sport_season（状态流转）、RedisLock。
+ * 被谁调用：Spring 调度器（每日 03:40 扫描已到期赛季）、SeasonService（手动关闭与归档刷新）。
+ * 依赖：user_season_points（取前 N 名）、sport_board（写入归档）、sport_season（状态流转）、RedisLock、StringRedisTemplate（清理旧榜）。
  */
 package com.yuedong.points.service;
 
@@ -33,24 +33,14 @@ import java.util.ArrayList;
 import java.util.List;
 
 /**
- * 赛季榜单归档：只固化前 {@value #ARCHIVE_TOP_N} 名。
- *
- * <p>为什么不全量归档：全量排名可由流水随时重算（{@code SUM(points) GROUP BY user_id}），
- * 归档的价值是「查得快 + 不怕 Redis 丢」，而用户真正会看的只有头部这一段；
- * 全量写库反而会把每个赛季的用户数×行数压到数据库上。
- *
- * <p>为什么要排序规则写死：同分时若依赖 Redis 的 ZSet 顺序（member 字典序），
- * 同一赛季两次归档可能选出不同的人；这里固定「积分倒序、同分按 userId 升序」，结果可复现。
- *
- * <p>为什么不直接从 ZSet 导出：ZSet 可能已丢失或与账本不一致；以流水聚合为准，
- * 归档结果天然与账本对得上。
+ * 只固化前 {@value #ARCHIVE_TOP_N} 名：全量可由汇总表/流水重算，归档用于覆盖高频浏览的头部区段并脱离 Redis 依赖；
+ * 数据源取同事务维护的 {@code user_season_points}（而非 ZSet），并固定「积分倒序、同分按 userId 升序」，保证结果可复现。
  */
 @Slf4j
 @Service
 @RequiredArgsConstructor
 public class BoardArchiveService extends ServiceImpl<SportBoardMapper, SportBoard> {
 
-    /** 归档名次上限：只存前 100 名。 */
     private static final int ARCHIVE_TOP_N = 100;
 
     private static final String ARCHIVE_LOCK_KEY = RedisKeys.PREFIX + "lock:board:archive";
@@ -98,13 +88,10 @@ public class BoardArchiveService extends ServiceImpl<SportBoardMapper, SportBoar
     }
 
     /**
-     * 归档一个赛季并把它置为已结束（同一事务）。
+     * 归档一个赛季并置为已结束（同一事务），提交后清理旧 Redis 榜单 key。
      *
-     * <p>用 {@link TransactionTemplate} 而不是 {@code @Transactional}：本方法会被同类内部的定时任务调用，
-     * 自调用不会经过 Spring 代理，注解不会生效。
-     *
-     * @param season 待归档赛季
-     * @return 实际归档的人数
+     * <p>使用 {@link TransactionTemplate} 而非 {@code @Transactional}：本方法会被同类定时任务自调用，
+     * 不经过 Spring 代理。
      */
     public int archiveAndClose(Season season) {
         Integer result = transactionTemplate.execute(status -> {
@@ -148,9 +135,7 @@ public class BoardArchiveService extends ServiceImpl<SportBoardMapper, SportBoar
     }
 
     /**
-     * 写入归档行：先删该赛季旧数据再批量插入，重复执行不会叠加。
-     *
-     * @return 写入行数
+     * 先删该赛季旧归档再批量插入，保证重复执行幂等。
      */
     private int archiveRows(Season season) {
         remove(new LambdaQueryWrapper<SportBoard>().eq(SportBoard::getSeasonId, season.getId()));

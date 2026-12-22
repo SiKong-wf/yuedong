@@ -14,10 +14,7 @@ import lombok.Data;
 import java.time.LocalDateTime;
 
 /**
- * 运动记录视图。
- * 字段：id、userId、userSportId、sportName（用户自建运动名称）、
- * duration 时长（秒）、submitTime 提交时间。
- * 注意：id 为雪花 ID，超出 JS Number 安全范围，序列化为字符串避免前端精度丢失。
+ * duration 单位为秒；id/userId 为雪花 ID，超出 JS 安全整数范围，序列化为字符串避免精度丢失。
  */
 @Data
 public class SportRecordVO {

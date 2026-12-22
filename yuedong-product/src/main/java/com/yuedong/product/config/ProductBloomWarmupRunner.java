@@ -14,9 +14,6 @@ import org.springframework.boot.ApplicationArguments;
 import org.springframework.boot.ApplicationRunner;
 import org.springframework.stereotype.Component;
 
-/**
- * 商品布隆过滤器启动预热器。
- */
 @Slf4j
 @Component
 @RequiredArgsConstructor

@@ -1,10 +1,10 @@
-/**
+/*
  * 文件说明：用户业务服务（service 层）。
  * 职责：登录校验与 JWT 签发、注册、个人资料维护、头像上传、管理端用户管理、内部批量查询。
  * 被谁调用：AuthController、UserController、AdminUserController、InternalUserController。
  * 依赖：UserMapper（经 ServiceImpl 复用通用 CRUD）、PasswordEncoder（BCrypt）、
- * JwtProperties/JwtUtils、OssStorageService；当前登录人身份由网关解析 JWT 后经请求头透传，
- * 本类通过 UserContext 读取。
+ * JwtProperties/JwtUtils、OssStorageService、StringRedisTemplate（JWT 吊销水位线）、
+ * LoginAttemptService（登录失败锁定）；当前登录人身份由网关经请求头透传至 UserContext。
  */
 package com.yuedong.user.service;
 
@@ -48,11 +48,6 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
 
-/**
- * 用户服务。
- * 表对应 yd_user，主键为雪花 id；本类继承 ServiceImpl 仅为复用单表 CRUD，
- * 对外暴露的业务方法都围绕“账号 + 登录态”展开。
- */
 @Slf4j
 @Service
 public class UserService extends ServiceImpl<UserMapper, User> {
@@ -142,9 +137,7 @@ public class UserService extends ServiceImpl<UserMapper, User> {
         }
         User user = new User();
         user.setUsername(dto.getUsername());
-        // 只保存 BCrypt 哈希，明文密码不落库
         user.setPassword(passwordEncoder.encode(dto.getPassword()));
-        // 昵称缺省回退为用户名
         user.setNickname(StringUtils.hasText(dto.getNickname()) ? dto.getNickname() : dto.getUsername());
         // 自助注册一律为普通用户，管理员角色只能由后台分配
         user.setRole("USER");
@@ -152,16 +145,11 @@ public class UserService extends ServiceImpl<UserMapper, User> {
         try {
             save(user);
         } catch (DuplicateKeyException e) {
-            // 并发注册同时通过上面的查重时，由唯一索引兜底，统一按“用户名已存在”返回
             throw new BizException(ErrorCode.CONFLICT, "用户名已存在");
         }
         return toVO(user);
     }
 
-    /**
-     * 查询当前登录用户信息。
-     * 用户 id 取自 UserContext（由网关解析 JWT 后写入的 X-User-Id 请求头）。
-     */
     public UserVO me() {
         Long userId = UserContext.getUserId();
         if (userId == null) {
@@ -174,10 +162,6 @@ public class UserService extends ServiceImpl<UserMapper, User> {
         return toVO(user);
     }
 
-    /**
-     * 修改当前登录用户的昵称。
-     * 昵称去掉首尾空白后必须非空，避免被改成空白名。
-     */
     @Transactional
     public UserVO updateProfile(UpdateProfileDTO dto) {
         Long userId = requireUserId();
@@ -211,9 +195,7 @@ public class UserService extends ServiceImpl<UserMapper, User> {
         return new AvatarVO(avatarUrl);
     }
 
-    /**
-     * 修改当前登录用户密码：校验旧密码后，新密码 BCrypt 加密落库，并在事务提交后吊销历史 JWT。
-     */
+    /** 校验旧密码并更新密码，事务提交后吊销历史 JWT。 */
     @Transactional
     public void changePassword(ChangePasswordDTO dto) {
         Long userId = requireUserId();
@@ -228,9 +210,6 @@ public class UserService extends ServiceImpl<UserMapper, User> {
         revokeTokensAfterCommit(userId, System.currentTimeMillis() + 1L);
     }
 
-    /**
-     * 管理端用户分页：支持用户名/昵称模糊搜索、角色与状态过滤，按注册时间倒序。
-     */
     public PageDTO<AdminUserVO> pageAdminUsers(AdminUserPageQuery query) {
         Page<User> page = new Page<>(query.pageNo(), query.pageSize());
         String keyword = query.getKeyword();
@@ -321,10 +300,7 @@ public class UserService extends ServiceImpl<UserMapper, User> {
         }
     }
 
-    /**
-     * 按 id 批量查询用户摘要，供其他微服务的内部接口使用。
-     * 入参为空时直接返回空列表，避免拼出非法的 IN 条件。
-     */
+    /** 入参为空时直接返回空列表，避免拼出非法的 IN 条件。 */
     public List<UserBriefDTO> listByIds(List<Long> ids) {
         if (ids == null || ids.isEmpty()) {
             return Collections.emptyList();
@@ -337,9 +313,6 @@ public class UserService extends ServiceImpl<UserMapper, User> {
                 .toList();
     }
 
-    /**
-     * 当前登录用户 id，未登录直接拒绝。
-     */
     private Long requireUserId() {
         Long userId = UserContext.getUserId();
         if (userId == null) {
@@ -348,9 +321,6 @@ public class UserService extends ServiceImpl<UserMapper, User> {
         return userId;
     }
 
-    /**
-     * 按 id 查询用户，不存在时返回 40401。
-     */
     private User requireUser(Long userId) {
         User user = getById(userId);
         if (user == null) {
@@ -359,9 +329,6 @@ public class UserService extends ServiceImpl<UserMapper, User> {
         return user;
     }
 
-    /**
-     * 实体转管理端视图对象，刻意不拷贝 password。
-     */
     private AdminUserVO toAdminVO(User user) {
         AdminUserVO vo = new AdminUserVO();
         vo.setId(user.getId());
@@ -374,9 +341,6 @@ public class UserService extends ServiceImpl<UserMapper, User> {
         return vo;
     }
 
-    /**
-     * 实体转视图对象，刻意不拷贝 password 等敏感字段。
-     */
     private UserVO toVO(User user) {
         UserVO vo = new UserVO();
         vo.setId(user.getId());

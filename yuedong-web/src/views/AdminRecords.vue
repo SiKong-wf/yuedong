@@ -91,7 +91,6 @@
 
 <script setup>
 import { ElButton, ElDatePicker, ElInput, ElPagination, ElTable, ElTableColumn } from 'element-plus'
-// 管理端运动记录页职责：只读展示全量记录，支持按用户 ID 与时间范围筛选。
 import { computed, onMounted, reactive, ref } from 'vue'
 import { getAdminRecords } from '../api'
 
@@ -105,12 +104,11 @@ const recordStats = computed(() => ({
   users: new Set(records.value.map((row) => row.userId)).size
 }))
 
-// 秒转分钟展示
+// 不足 1 分钟按 1 分钟展示
 function formatMinutes(seconds) {
   return Math.max(1, Math.round((seconds || 0) / 60))
 }
 
-// 分页加载记录
 async function load() {
   const data = await getAdminRecords({
     pageNo: page.pageNo,
@@ -123,7 +121,6 @@ async function load() {
   page.total = data?.total || 0
 }
 
-// 条件变化后回到第 1 页查询
 function search() {
   page.pageNo = 1
   load()

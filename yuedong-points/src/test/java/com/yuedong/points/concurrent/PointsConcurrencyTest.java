@@ -1,6 +1,6 @@
 /*
  * 积分链路的并发测试。
- * 职责：用真实 MySQL + Redis 验证「日上限、消息幂等、签到防重」三处并发保护是否真的成立。
+ * 职责：用真实 MySQL + Redis 验证日上限、消息幂等、宕机重投、签到防重与回滚原子性、赛季归属及同分排序。
  * 所属层：test。
  * 被谁调用：mvn test。
  * 依赖：本地 MySQL（yuedong_points）、Redis（0 号库）、RabbitMQ、Nacos。
@@ -44,15 +44,11 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * 并发场景回归测试。
- *
- * <p>为什么必须用真实中间件：这些保护分别依赖 MySQL 唯一索引 / 行锁、Redis 单线程执行 Lua 与 SETBIT，
+ * 为什么必须用真实中间件：这些保护分别依赖 MySQL 唯一索引 / 行锁、事务提交回调与 Redis 单线程 Lua，
  * H2 或内存版 Redis 的行为不同，测出来的结论不可信。
  *
  * <p>为什么不能给测试方法加 {@code @Transactional}：并发线程各自独立事务，测试事务回滚不到别的连接，
- * 数据会残留。这里改为每个用例前后按固定 userId 精确清理。
- *
- * <p>为什么用独立 userId 与 2099 年的日期：避免污染真实用户与真实日期的统计。
+ * 数据会残留。这里改为每个用例前后按固定 userId 精确清理；使用独立 userId 与 2099 年日期避免污染真实统计。
  */
 @SpringBootTest(properties = {
         // 让「日上限」断言可预测：20 条记录抢 10 分
@@ -62,21 +58,14 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 })
 class PointsConcurrencyTest {
 
-    /** 日上限用例的专用用户。 */
     private static final long CAP_USER = 9_000_001L;
-    /** 重复消息用例的专用用户。 */
     private static final long DUP_USER = 9_000_002L;
-    /** 签到用例的专用用户。 */
     private static final long SIGN_USER = 9_000_003L;
-    /** 宕机重投幂等用例的专用用户。 */
     private static final long CRASH_USER = 9_000_004L;
-    /** 远离真实业务的业务日期。 */
     private static final LocalDate CAP_DATE = LocalDate.of(2099, 1, 1);
     private static final LocalDate DUP_DATE = LocalDate.of(2099, 1, 2);
     private static final LocalDate CRASH_DATE = LocalDate.of(2099, 1, 3);
-    /** 日上限配置值，与 @SpringBootTest 的属性保持一致。 */
     private static final int DAILY_CAP = 10;
-    /** 并发线程数。 */
     private static final int THREADS = 20;
 
     @Autowired
@@ -283,9 +272,6 @@ class PointsConcurrencyTest {
         assertEquals(1, rows, "签到积分只能入账一次");
     }
 
-    /**
-     * 组装一条运动创建事件。
-     */
     private SportRecordCreatedEvent createdEvent(long userId, LocalDate bizDate, int durationSec, long recordId) {
         return SportRecordCreatedEvent.builder()
                 .eventId(UUID.randomUUID().toString())
@@ -299,9 +285,7 @@ class PointsConcurrencyTest {
     }
 
     /**
-     * 让 N 个线程在同一时刻起跑，全部结束后返回。
-     *
-     * <p>必须同时起跑：顺序调用两次测不出并发问题——唯一索引和 SETBIT 当然都能挡住。
+     * 用发令枪让 N 个线程同时起跑（顺序调用无法测出并发竞态），全部结束后返回。
      */
     private void runConcurrently(int threads, IntConsumer action) throws InterruptedException {
         ExecutorService pool = Executors.newFixedThreadPool(threads);

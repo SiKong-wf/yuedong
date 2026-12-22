@@ -10,13 +10,13 @@
 import axios from 'axios'
 import { ElMessage } from 'element-plus'
 
-// 创建 axios 实例：请求统一以 /api 为前缀（开发环境由 Vite 代理转发到网关），超时 10 秒
+// 开发环境由 Vite 代理将 /api 转发到网关
 const request = axios.create({
   baseURL: '/api',
   timeout: 10000
 })
 
-// 请求拦截器：为每个请求附加 Bearer Token，未登录时原样放行（由后端返回 401）
+// 未登录时原样放行，由后端按接口决定是否返回 401
 request.interceptors.request.use((config) => {
   const token = localStorage.getItem('yuedong_token')
   if (token) {
@@ -25,15 +25,12 @@ request.interceptors.request.use((config) => {
   return config
 })
 
-// 响应拦截器：成功分支负责解包统一响应体，失败分支负责按状态码提示并清理登录态
 request.interceptors.response.use(
   (response) => {
     const body = response.data
     if (body && body.code === 200) {
-      // 业务成功：直接把 data 交给调用方，页面拿到的就是业务数据本身
       return body.data
     }
-    // 业务失败：弹出后端 msg 并 reject，调用方只需处理异常而不用判断 code
     const message = body?.msg || '请求失败'
     ElMessage.error(message)
     return Promise.reject(new Error(message))
@@ -42,7 +39,7 @@ request.interceptors.response.use(
     const status = error.response?.status
     const body = error.response?.data
     if (status === 401) {
-      // 401 令牌失效：清空本地登录态并跳转登录页（已在登录页则不重复跳转，避免循环）
+      // 已在登录页时不重复跳转，避免循环重定向
       localStorage.removeItem('yuedong_token')
       localStorage.removeItem('yuedong_user')
       if (location.pathname !== '/login') {
@@ -50,15 +47,12 @@ request.interceptors.response.use(
       }
       ElMessage.error(body?.msg || '登录已失效')
     } else if (status === 403) {
-      // 403 登录有效但没有权限（例如普通用户访问管理端接口）
       ElMessage.error(body?.msg || '无权限')
     } else {
-      // 其他情况：优先后端 msg，其次 axios 错误信息，最后兜底为网络异常
       ElMessage.error(body?.msg || error.message || '网络异常')
     }
     return Promise.reject(error)
   }
 )
 
-// 导出单例，供 api.js 复用
 export default request

@@ -25,10 +25,7 @@ import org.springframework.web.bind.annotation.RestController;
 
 import java.util.List;
 
-/**
- * 用户自定义运动控制器。
- * 路径前缀 /sport/my-types；数据按当前用户隔离。
- */
+/** 数据按当前登录用户隔离。 */
 @RestController
 @RequestMapping("/sport/my-types")
 @RequiredArgsConstructor
@@ -36,47 +33,30 @@ public class UserSportController {
 
     private final UserSportService userSportService;
 
-    /**
-     * 查询当前用户的“我的运动”。
-     * HTTP：GET /sport/my-types?all=false；all=true 时包含已停用项，供管理弹窗使用。
-     */
+    /** all=true 时包含已停用项，供管理弹窗使用。 */
     @GetMapping
     public R<List<UserSportVO>> list(@RequestParam(value = "all", defaultValue = "false") boolean all) {
         return R.ok(userSportService.listMy(all));
     }
 
-    /**
-     * 新增自定义运动。
-     * HTTP：POST /sport/my-types；返回新运动 id。
-     */
     @PostMapping
     public R<Long> create(@Valid @RequestBody UserSportFormDTO dto) {
         return R.ok(userSportService.create(dto));
     }
 
-    /**
-     * 修改名称与图标；已有记录时名称不可修改。
-     * HTTP：PUT /sport/my-types/{id}。
-     */
+    /** 修改名称与图标；已有记录时名称不可修改。 */
     @PutMapping("/{id}")
     public R<Void> update(@PathVariable("id") Long id, @Valid @RequestBody UserSportFormDTO dto) {
         userSportService.update(id, dto);
         return R.ok();
     }
 
-    /**
-     * 删除自定义运动：无记录物理删除，有记录转为停用。
-     * HTTP：DELETE /sport/my-types/{id}；返回处理结果提示。
-     */
+    /** 无记录物理删除，有记录转为停用，返回处理结果提示。 */
     @DeleteMapping("/{id}")
     public R<String> delete(@PathVariable("id") Long id) {
         return R.ok(userSportService.delete(id));
     }
 
-    /**
-     * 重新启用已停用的自定义运动。
-     * HTTP：PUT /sport/my-types/{id}/enable。
-     */
     @PutMapping("/{id}/enable")
     public R<Void> enable(@PathVariable("id") Long id) {
         userSportService.enable(id);

@@ -35,12 +35,6 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
-/**
- * 分类缓存单元测试。
- *
- * <p>缓存 Key 固定为 yuedong:product:categories:enabled，TTL 为 30 分钟；
- * Redis 不可用或缓存内容损坏时，分类接口仍必须从 MySQL 返回数据。</p>
- */
 @ExtendWith(MockitoExtension.class)
 class ProductServiceCategoryCacheTest {
 

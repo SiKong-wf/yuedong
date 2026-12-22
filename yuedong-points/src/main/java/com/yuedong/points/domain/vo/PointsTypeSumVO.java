@@ -11,11 +11,6 @@ import lombok.AllArgsConstructor;
 import lombok.Data;
 import lombok.NoArgsConstructor;
 
-/**
- * 单种积分类型的当日合计。
- *
- * <p>字段说明：pointsType 类型码（1 运动、2 签到、4 调整）；total 该类型当日净积分。
- */
 @Data
 @NoArgsConstructor
 @AllArgsConstructor

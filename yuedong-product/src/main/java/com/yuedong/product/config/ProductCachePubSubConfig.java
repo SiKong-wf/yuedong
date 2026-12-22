@@ -16,9 +16,6 @@ import org.springframework.data.redis.listener.RedisMessageListenerContainer;
 
 import java.nio.charset.StandardCharsets;
 
-/**
- * 商品详情本地缓存跨节点失效 Pub/Sub 监听配置。
- */
 @Configuration
 public class ProductCachePubSubConfig {
 

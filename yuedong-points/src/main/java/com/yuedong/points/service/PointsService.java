@@ -1,9 +1,10 @@
 /*
  * 积分流水核心服务。
- * 职责：消费运动记录事件生成积分流水（加分/扣回）、维护 Redis 运动日积分上限、为签到发放积分、提供今日汇总与流水分页查询。
+ * 职责：消费运动记录事件生成积分流水（加分/扣回）、维护 Redis 运动日积分上限与赛季汇总表、为签到发放积分、
+ *       提供今日汇总、流水分页与按运动记录批量查分。
  * 所属层：service。
  * 被谁调用：PointsMqListener（运动事件）、SignService#sign（签到积分）、PointsController（查询接口）。
- * 依赖：sport_points_record 表、Redis（日计数 + Lua 原子扣减）、SeasonService（当前赛季）、BoardService（赛季榜增量）。
+ * 依赖：sport_points_record、user_season_points、Redis（日上限 Hash + Lua）、SeasonService、BoardService。
  */
 package com.yuedong.points.service;
 
@@ -61,13 +62,12 @@ import java.util.stream.Collectors;
 @RequiredArgsConstructor
 public class PointsService extends ServiceImpl<PointsRecordMapper, PointsRecord> {
 
-    /** 积分计算单位：每满 10 分钟计一次分。 */
     private static final int SECONDS_PER_UNIT = 600;
 
     /** Lua 约定：当日计数 key 不存在时返回该哨兵值，表示需要先用数据库回填再重试。 */
     private static final long DAILY_KEY_MISSING = -1L;
 
-    // Lua 脚本负责「读当前值 -> 按上限裁剪 -> 累加并续期」，在 Redis 单线程内原子执行，防止并发超额。
+    // Lua 脚本在 Redis 单线程内原子执行「检查 -> 按上限裁剪 -> 占位并续期」，防止并发超额。
     private static final RedisScript<Long> ADD_POINTS_SCRIPT =
             RedisScript.of(new ClassPathResource("lua/add_points.lua"), Long.class);
 
@@ -76,11 +76,9 @@ public class PointsService extends ServiceImpl<PointsRecordMapper, PointsRecord>
     private final BoardService boardService;
     private final UserSeasonPointsMapper userSeasonPointsMapper;
 
-    // 每满 10 分钟获得的运动积分，来自 yuedong.points.sport.points-per-10min，默认 1。
     @Value("${yuedong.points.sport.points-per-10min:1}")
     private int pointsPer10Min;
 
-    // 单用户每日运动积分上限，来自 yuedong.points.sport.daily-cap，默认 100。
     @Value("${yuedong.points.sport.daily-cap:100}")
     private int sportDailyCap;
 
@@ -265,12 +263,10 @@ public class PointsService extends ServiceImpl<PointsRecordMapper, PointsRecord>
     }
 
     /**
-     * 按运动记录 id 批量查询实际入账积分，供前端精确展示“哪一次运动得了多少分”。
+     * 按运动记录 id 批量查询实际入账积分（最多 200 条）。
      *
-     * <p>只取 {@code points_type = 1} 的运动加分流水；查不到代表该记录尚未入账（MQ 未消费）
+     * <p>只取 {@code points_type = 1} 的运动加分流水；查不到代表尚未入账（MQ 未消费）
      * 或结算为 0 分（时长不足 / 触达每日上限），由前端结合时长与当日额度推断。
-     *
-     * @param recordIds 当前页运动记录 id，最多处理 200 条
      */
     public List<SportRecordPointsVO> querySportPoints(Long userId, List<Long> recordIds) {
         if (recordIds == null || recordIds.isEmpty()) {
@@ -287,11 +283,6 @@ public class PointsService extends ServiceImpl<PointsRecordMapper, PointsRecord>
                 .toList();
     }
 
-    /**
-     * 分页查询当前用户的积分流水，按创建时间倒序。
-     *
-     * @param query 分页与类型过滤条件，{@code type} 为空表示不限类型
-     */
     public PageDTO<PointsRecordVO> queryPage(Long userId, PointsPageQuery query) {
         Page<PointsRecord> page = new Page<>(query.pageNo(), query.pageSize());
         lambdaQuery()
@@ -317,7 +308,7 @@ public class PointsService extends ServiceImpl<PointsRecordMapper, PointsRecord>
             ensureDailyCounter(key, userId, bizDate);
             actual = executeAddPoints(key, rawPoints, recordId);
             if (actual != null && actual == DAILY_KEY_MISSING) {
-                // 回填后仍缺失说明 key 被外部删除，按 0 分处理（宁可少发，不可多发）
+                // 回填后仍缺失说明 key 被外部删除，抛异常触发 MQ 重试（宁可延迟入账，不可突破上限）
                 throw new IllegalStateException("日积分计数回填失败，等待重试");
             }
         }
@@ -325,9 +316,6 @@ public class PointsService extends ServiceImpl<PointsRecordMapper, PointsRecord>
         return actual.intValue();
     }
 
-    /**
-     * 执行加积分脚本，原样返回脚本结果（含 -1 哨兵值）。
-     */
     private Long executeAddPoints(String key, int rawPoints, Long recordId) {
         return redisTemplate.execute(ADD_POINTS_SCRIPT,
                 List.of(key),
@@ -401,9 +389,6 @@ public class PointsService extends ServiceImpl<PointsRecordMapper, PointsRecord>
         }
     }
 
-    /**
-     * 流水实体转展示 VO，补全类型中文名，屏蔽内部字段（业务键、赛季、运动记录 id）。
-     */
     private PointsRecordVO toVO(PointsRecord record) {
         PointsRecordVO vo = new PointsRecordVO();
         vo.setId(record.getId());
@@ -417,9 +402,6 @@ public class PointsService extends ServiceImpl<PointsRecordMapper, PointsRecord>
         return vo;
     }
 
-    /**
-     * 积分类型码转中文名，未知类型统一显示「其他」。
-     */
     private String typeName(Integer type) {
         if (type == null) {
             return "";

@@ -10,10 +10,6 @@ import lombok.AllArgsConstructor;
 import lombok.Data;
 import lombok.NoArgsConstructor;
 
-/**
- * 头像上传结果。
- * 字段：avatar 完整可访问 URL。
- */
 @Data
 @NoArgsConstructor
 @AllArgsConstructor

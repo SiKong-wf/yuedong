@@ -1,5 +1,5 @@
 /*
- * 职责：验证商品新增、编辑、上下架在事务提交后失效分类列表、详情与库存缓存。
+ * 职责：验证商品新增、编辑、调库存与上下架的布隆同步及事务提交后缓存失效行为。
  * 所属层：test
  * 被谁调用：JUnit 5 测试执行器（mvn test）
  * 依赖：Mockito 模拟 Mapper 与缓存服务，真实 CacheEvictionSupport 验证 afterCommit 行为
@@ -32,9 +32,6 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
-/**
- * 商品写操作缓存失效测试。
- */
 @ExtendWith(MockitoExtension.class)
 class ProductServiceCacheInvalidationTest {
 

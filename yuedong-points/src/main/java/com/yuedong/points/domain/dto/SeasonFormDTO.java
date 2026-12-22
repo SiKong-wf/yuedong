@@ -14,12 +14,7 @@ import lombok.Data;
 
 import java.time.LocalDate;
 
-/**
- * 新建赛季入参。
- *
- * <p>字段说明：name 赛季名称（非空且全表唯一）、beginDate 开始日期、endDate 结束日期（均非空，格式 yyyy-MM-dd）；
- * 起止日期的先后顺序在 Service 层校验，不在注解中表达。
- */
+/** {@code name} 全表唯一；起止日期的先后顺序与区间重叠校验在 Service 层完成。 */
 @Data
 public class SeasonFormDTO {
     @NotBlank(message = "赛季名称不能为空")

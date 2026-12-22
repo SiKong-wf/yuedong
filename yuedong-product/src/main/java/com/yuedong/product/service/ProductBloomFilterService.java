@@ -1,7 +1,7 @@
 /*
  * 职责：商品 ID 分布式布隆过滤器，负责冷启动异步预热、每周定时双版本无感重建、新增增量写入与异常降级放行。
  * 所属层：service
- * 被谁调用：ProductCacheService（详情读路径前置防穿透）、ProductService（商品新增/重新上架同步）、ProductBloomWarmupRunner（启动预热）
+ * 被谁调用：ProductCacheService（详情读路径前置防穿透）、ProductService（商品新增/重新上架同步）、ProductBloomWarmupRunner（启动预热）、Spring 调度线程（每周重建）
  * 依赖：RedissonClient、StringRedisTemplate、ProductMapper、cacheRebuildExecutor
  */
 
@@ -31,11 +31,9 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 
 /**
- * 商品 ID 分布式布隆过滤器服务。
- *
- * <p>使用 Redisson RBloomFilter 存储上架商品 ID（默认容量 10 万、误判率 1%），
+ * 使用 Redisson RBloomFilter 存储上架商品 ID（默认容量 10 万、误判率 1%），
  * 通过“版本指针”实现每周一次的双版本无感重建（避免直接 RENAME 导致 Redisson config Key 失配）。
- * 预热未完成、总开关关闭或 Redis 异常时一律 fail-open 放行，绝不误杀合法商品。</p>
+ * 预热未完成、总开关关闭或 Redis 异常时一律 fail-open 放行，绝不误杀合法商品。
  */
 @Service
 @Slf4j

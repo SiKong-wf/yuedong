@@ -23,10 +23,6 @@ import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 
-/**
- * 管理端用户控制器。
- * 路径前缀 /admin/users，所有接口都要求管理员身份（由网关保证）。
- */
 @RestController
 @RequestMapping("/admin/users")
 @RequiredArgsConstructor
@@ -34,19 +30,13 @@ public class AdminUserController {
 
     private final UserService userService;
 
-    /**
-     * 用户分页查询。
-     * HTTP：GET /admin/users/page，支持 pageNo/pageSize/keyword/role/status，按注册时间倒序。
-     */
+    /** 按注册时间倒序分页查询。 */
     @GetMapping("/page")
     public R<PageDTO<AdminUserVO>> page(AdminUserPageQuery query) {
         return R.ok(userService.pageAdminUsers(query));
     }
 
-    /**
-     * 启用或禁用用户。
-     * HTTP：PUT /admin/users/{id}/status，请求体 {status:0|1}；禁止管理员禁用自己。
-     */
+    /** 启用或禁用用户；禁止管理员禁用自己。 */
     @PutMapping("/{id}/status")
     public R<Void> updateStatus(@PathVariable("id") Long id,
                                 @Valid @RequestBody UpdateStatusDTO dto) {
@@ -54,10 +44,7 @@ public class AdminUserController {
         return R.ok();
     }
 
-    /**
-     * 调整用户角色。
-     * HTTP：PUT /admin/users/{id}/role，请求体 {role:"USER"|"ADMIN"}；禁止管理员把自己降级。
-     */
+    /** 调整用户角色；禁止管理员把自己降级。 */
     @PutMapping("/{id}/role")
     public R<Void> updateRole(@PathVariable("id") Long id,
                               @Valid @RequestBody UpdateRoleDTO dto) {

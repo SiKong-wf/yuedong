@@ -10,9 +10,6 @@ import lombok.Builder;
 import lombok.Data;
 import lombok.NoArgsConstructor;
 
-/**
- * 秒杀异步下单事件消息。
- */
 @Data
 @Builder
 @NoArgsConstructor

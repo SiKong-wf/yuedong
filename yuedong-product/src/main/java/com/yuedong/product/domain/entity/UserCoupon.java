@@ -1,7 +1,7 @@
 /*
  * 职责：user_coupon 表实体，记录用户已领取的每一张券及其有效期与使用状态。
  * 所属层：entity（数据实体）
- * 被谁调用：UserCouponMapper、CouponService（领券落库、我的券分页）、OrderService（核销与退还）
+ * 被谁调用：UserCouponMapper、CouponService、CouponReceiveConsumer、OrderService
  * 依赖：user_coupon 表、coupon 表（逻辑外键 coupon_id）
  */
 
@@ -15,14 +15,9 @@ import lombok.Data;
 import java.time.LocalDateTime;
 
 /**
- * 用户优惠券实体（券实例）。
+ * status：1 未使用 / 2 已使用 / 3 已过期；状态流转为 1 → 2（下单核销）、2 → 1（取消订单退还）、1 → 3（到期自动过期）。
  *
- * <p>字段含义：id 雪花主键（兼作异步领券场景的主键幂等依据）；userId 持有人；couponId 关联的券模板；
- * termBeginTime/termEndTime 本张券的实际生效与失效时间；usedTime 使用时间；
- * status 状态（1 未使用 / 2 已使用 / 3 已过期）。</p>
- *
- * <p>关键约束：若未来切换为 MQ 异步领券，发消息前先生成雪花 id，消费者指定该 id 插入，
- * 重复消息会触发 PRIMARY KEY 冲突从而天然幂等；状态流转只允许 1 → 2（下单核销）与 2 → 1（取消订单退还）。</p>
+ * <p>关键约束：异步领券在发送 MQ 前预生成雪花 id，消费者指定该 id 插入，借主键唯一约束天然幂等。</p>
  */
 @Data
 @TableName("user_coupon")

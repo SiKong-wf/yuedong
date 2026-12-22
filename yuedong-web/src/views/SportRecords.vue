@@ -1,8 +1,8 @@
 <!--
   页面：运动记录（SportRecords）。
   路由：/sport（需要登录，见 router.js）。
-  依赖接口：getMySports（我的运动）、createSportRecord（提交记录）、
-  getSportRecordPoints（按记录查实际积分）、deleteSportRecord（物理删除并扣回积分）、
+  依赖接口：getMySports（我的运动）、getSportRecords（记录分页）、getTodayPoints（今日运动积分与上限）、
+  createSportRecord（提交记录）、getSportRecordPoints（按记录查实际积分）、deleteSportRecord（物理删除并扣回积分）、
   createMySport/updateMySport/deleteMySport/enableMySport（我的运动维护）。
 -->
 <template>
@@ -175,8 +175,6 @@ import {
   ElInputNumber, ElMessage, ElMessageBox, ElOption, ElPagination, ElSelect,
   ElTable, ElTableColumn, ElTag
 } from 'element-plus'
-// 运动记录页组件职责：分页展示本人运动记录，提供「选择我的运动 + 时长」的提交入口与删除；
-// 同时维护“我的运动”（新增、重命名、停用、启用）。
 import { computed, onMounted, reactive, ref } from 'vue'
 import {
   createMySport,
@@ -214,13 +212,12 @@ const iconChoices = ['🏃', '🚴', '🏋️', '🚶', '🧗', '🏊', '🤸', 
 const manageVisible = ref(false)
 const allMySports = ref([])
 
-// 新增表单：只提交我的运动 id 与时长（分钟）
 const form = reactive({
   userSportId: null,
   durationMinutes: 30
 })
 
-// 秒转分钟展示，不足 1 分钟按 1 分钟显示
+// 不足 1 分钟按 1 分钟展示
 function formatMinutes(seconds) {
   return Math.max(1, Math.round((seconds || 0) / 60))
 }
@@ -252,7 +249,6 @@ function rowPoints(row) {
   return { text: '0', tone: 'muted' }
 }
 
-// 打开新增弹窗：默认选中第一个“我的运动”
 function openCreate() {
   form.userSportId = mySports.value[0]?.id ?? null
   form.requestId = null
@@ -260,7 +256,6 @@ function openCreate() {
   dialogVisible.value = true
 }
 
-// 按当前分页参数拉取记录列表，并并行查询每条记录的实际积分与今日额度
 async function load() {
   const [data, today] = await Promise.all([
     getSportRecords({ pageNo: page.pageNo, pageSize: page.pageSize }),
@@ -274,7 +269,6 @@ async function load() {
   await loadRecordPoints()
 }
 
-// 按当前页记录 id 批量取实际入账积分，构建 recordId -> points 映射
 async function loadRecordPoints() {
   if (!records.value.length) {
     pointsMap.value = {}
@@ -318,7 +312,7 @@ async function waitForPoints(createdId) {
   const today = await getTodayPoints()
   const sportItem = (today?.items || []).find((item) => item.type === 1)
   sportToday.value = today?.sportNetPoints ?? sportItem?.points ?? 0
-  // 本页第一条即最新提交的记录，到账后给出明确反馈
+  // 按本次提交的 createdId 匹配记录，到账后给出明确反馈
   const latest = records.value.find(r => String(r.id) === String(createdId))
   const gained = latest ? pointsMap.value[latest.id] : undefined
   if (gained > 0) {
@@ -326,12 +320,11 @@ async function waitForPoints(createdId) {
   }
 }
 
-// 刷新启用中的我的运动
 async function refreshMySports() {
   mySports.value = await getMySports()
 }
 
-// 提交运动记录：只传 userSportId + duration（秒）
+// 相同（运动 + 时长）重试复用同一 requestId 保证幂等，改动表单后重新生成
 async function submit() {
   if (!form.userSportId) {
     ElMessage.warning('请选择我的运动')
@@ -369,7 +362,6 @@ async function submit() {
   waitForPoints(createdId).catch(() => {})
 }
 
-// 删除记录：物理删除并同步扣回积分
 async function remove(row) {
   await ElMessageBox.confirm('删除后该记录产生的积分会同步扣回，确定继续吗？', '提示', { type: 'warning' })
   await deleteSportRecord(row.id)
@@ -377,14 +369,12 @@ async function remove(row) {
   await load()
 }
 
-// 打开“新增我的运动”弹窗
 function openNewSport() {
   newSport.name = ''
   newSport.icon = '🧗'
   sportDialogVisible.value = true
 }
 
-// 创建我的运动：成功后刷新下拉并自动选中
 async function submitNewSport() {
   const name = newSport.name.trim()
   if (name.length < 2 || name.length > 20) {
@@ -404,7 +394,6 @@ async function submitNewSport() {
   }
 }
 
-// 打开“管理我的运动”，同时加载已停用项
 async function openManage() {
   allMySports.value = await getMySports({ all: true })
   manageVisible.value = true
@@ -421,7 +410,6 @@ async function renameSport(row) {
   await afterSportChanged(row.id)
 }
 
-// 删除：无记录物理删除，有记录转为停用
 async function removeSport(row) {
   await ElMessageBox.confirm(`确定删除“${row.name}”吗？已有记录时将转为停用。`, '提示', { type: 'warning' })
   const msg = await deleteMySport(row.id)
@@ -429,14 +417,13 @@ async function removeSport(row) {
   await afterSportChanged(row.id)
 }
 
-// 重新启用已停用的运动
 async function enableSport(row) {
   await enableMySport(row.id)
   ElMessage.success('已启用')
   await afterSportChanged(row.id)
 }
 
-// 我的运动变更后刷新下拉与管理列表；若当前选中项已不可用则清空
+// 变更后同步刷新列表；若当前选中项已停用/删除，回退到首个可用运动
 async function afterSportChanged(sportId) {
   await refreshMySports()
   if (form.userSportId === sportId && !mySports.value.some((s) => s.id === sportId)) {

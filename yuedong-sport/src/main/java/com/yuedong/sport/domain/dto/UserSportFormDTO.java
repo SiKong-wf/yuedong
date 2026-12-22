@@ -10,10 +10,7 @@ import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.Size;
 import lombok.Data;
 
-/**
- * 用户自定义运动表单。
- * 字段：name 运动名称（2~20 字，同一用户下唯一）；icon 图标（可空）。
- */
+/** name 同一用户下唯一；icon 可空。 */
 @Data
 public class UserSportFormDTO {
     @NotBlank(message = "运动名称不能为空")

@@ -73,9 +73,6 @@ public class LoginAttemptService {
         this.properties = properties == null ? new LoginLockProperties() : properties;
     }
 
-    /**
-     * 登录前检查该用户名是否处于临时锁定状态。
-     */
     public void checkLocked(String username) {
         if (!isActive(username)) {
             return;
@@ -125,9 +122,6 @@ public class LoginAttemptService {
         }
     }
 
-    /**
-     * 登录成功后清除历史失败计数。
-     */
     public void clearFailures(String username) {
         if (!isActive(username)) {
             return;
@@ -177,9 +171,6 @@ public class LoginAttemptService {
         return fallback;
     }
 
-    /**
-     * 登录失败记账结果。
-     */
     public record FailureResult(boolean tracked, int count, boolean locked, int remainingAttempts, long lockMinutes) {
         public static FailureResult untracked() {
             return new FailureResult(false, 0, false, 0, 0L);

@@ -11,10 +11,7 @@ import org.springframework.boot.context.properties.ConfigurationProperties;
 import org.springframework.stereotype.Component;
 
 /**
- * JWT 配置。
- *
- * <p>绑定 yuedong.jwt 前缀，secret 必须与 yuedong-user 签发 token 使用的密钥一致；
- * 生产环境通过环境变量 YUDONG_JWT_SECRET 注入，不要写死在配置文件中。</p>
+ * {@code secret} 须与 yuedong-user 签发密钥一致；生产环境通过环境变量 {@code YUDONG_JWT_SECRET} 注入。
  */
 @Data
 @Component

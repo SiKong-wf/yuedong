@@ -1,7 +1,7 @@
 /*
  * 文件说明：基于 Redis Lua 的令牌桶与并发槽位执行器 TokenBucketLimiter。
  * 所属层：yuedong-gateway 限流核心组件。
- * 被调用方：EdgeRateLimitFilter、RateLimitFilter。
+ * 被调用方：EdgeRateLimitFilter、RateLimitFilter、SeckillRateLimitFilter（429 响应输出）。
  * 依赖：ReactiveStringRedisTemplate。
  */
 package com.yuedong.gateway.util;
@@ -22,12 +22,12 @@ import java.nio.charset.StandardCharsets;
 import java.util.List;
 
 /**
- * Redis Lua 原子令牌桶与并发槽位限流器。
- *
- * <p>提供两类原子原语：
- * 1. {@link #tryConsume}：令牌桶算法，允许合理突发、平滑补充速率，消除固定窗口 2 倍边界突刺；
- * 2. {@link #tryAcquireConcurrency} / {@link #releaseConcurrency}：基于 ZSet 的自动过期并发槽位控制，
- *    用于限制单用户同时进行的 AI SSE 对话数，即使节点异常宕机也能自动清理残留槽位。</p>
+ * 提供两类 Redis Lua 原子原语：
+ * <ol>
+ *   <li>{@link #tryConsume}：令牌桶算法，允许合理突发、平滑补充速率，消除固定窗口 2 倍边界突刺；</li>
+ *   <li>{@link #tryAcquireConcurrency} / {@link #releaseConcurrency}：基于 ZSet 的自动过期并发槽位控制，
+ *       用于限制单用户同时进行的 AI SSE 对话数，节点异常宕机时也能自动清理残留槽位。</li>
+ * </ol>
  */
 @Slf4j
 @Component
@@ -164,9 +164,6 @@ public class TokenBucketLimiter {
                 .subscribe();
     }
 
-    /**
-     * 为放行或拦截的响应写入标准限流头。
-     */
     public static void applyRateLimitHeaders(ServerWebExchange exchange, Decision decision) {
         if (decision == null || decision.limit() <= 0) {
             return;
@@ -221,9 +218,6 @@ public class TokenBucketLimiter {
         return fallback;
     }
 
-    /**
-     * 令牌桶单次判定结果。
-     */
     public record Decision(boolean allowed, int limit, long remaining, long retryAfterMs) {
         public static Decision allowed(int limit, long remaining) {
             return new Decision(true, limit, remaining, 0L);

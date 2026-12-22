@@ -8,9 +8,6 @@ package com.yuedong.product.domain.dto;
 import jakarta.validation.constraints.Min;
 import lombok.Data;
 
-/**
- * 秒杀抢购入参。
- */
 @Data
 public class SeckillOrderDTO {
 

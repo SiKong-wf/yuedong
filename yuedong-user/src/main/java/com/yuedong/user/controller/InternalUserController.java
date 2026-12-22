@@ -21,9 +21,8 @@ import org.springframework.web.bind.annotation.RestController;
 import java.util.List;
 
 /**
- * 内部用户接口。
- * 路径前缀 /internal/users，不经过网关鉴权，因此用共享 token 做最简单的调用方校验；
- * 返回值直接是 List，不再包一层 R，便于 Feign 反序列化。
+ * 不经过网关鉴权，因此通过共享 X-Internal-Token 做调用方校验；
+ * 直接返回裸 List 而非 R&lt;T&gt;，便于 Feign 反序列化。
  */
 @RestController
 @RequestMapping("/internal/users")
@@ -36,19 +35,12 @@ public class InternalUserController {
     @Value("${yuedong.internal.token:}")
     private String internalToken;
 
-    /**
-     * 按 id 批量查询用户摘要。
-     * HTTP：GET /internal/users?ids=1,2，请求头 X-Internal-Token 必填。
-     * 异常：token 缺失或不匹配时返回 403。
-     */
     @GetMapping
     public List<UserBriefDTO> listByIds(@RequestParam("ids") List<Long> ids,
                                         @RequestHeader(value = "X-Internal-Token", required = false) String token) {
-        // 内部 Feign 接口只允许服务间调用，简单 token 防止直接访问端口
         if (internalToken == null || internalToken.isBlank() || !internalToken.equals(token)) {
             throw new BizException(ErrorCode.FORBIDDEN, "无权访问内部接口");
         }
-        // 内部接口直接返回裸数据，避免消费端再拆一层 R<T>
         return userService.listByIds(ids);
     }
 }

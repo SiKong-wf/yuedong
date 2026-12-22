@@ -11,13 +11,7 @@ import com.yuedong.common.domain.PageQuery;
 import lombok.Data;
 import lombok.EqualsAndHashCode;
 
-/**
- * 商品分页查询条件。
- *
- * <p>字段含义：categoryId 分类过滤；keyword 商品名称模糊匹配；status 状态过滤。</p>
- *
- * <p>关键约束：status 只在后台查询时生效，前台查询由 Service 强制限定为 1（上架）。</p>
- */
+/** status 仅后台查询生效，前台查询由 Service 强制限定为 1（上架）。 */
 @Data
 @EqualsAndHashCode(callSuper = true)
 public class ProductPageQuery extends PageQuery {

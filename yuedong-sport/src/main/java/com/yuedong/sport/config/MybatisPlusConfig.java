@@ -13,12 +13,10 @@ import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 
 /**
- * MyBatis-Plus 配置：开启物理分页，方言 MySQL。
  * 约束：单页最大 100 条，超出按 100 处理，防止前端传入超大 pageSize 拖垮数据库。
  */
 @Configuration
 public class MybatisPlusConfig {
-    /** 注册分页内部拦截器。 */
     @Bean
     public MybatisPlusInterceptor mybatisPlusInterceptor() {
         MybatisPlusInterceptor interceptor = new MybatisPlusInterceptor();

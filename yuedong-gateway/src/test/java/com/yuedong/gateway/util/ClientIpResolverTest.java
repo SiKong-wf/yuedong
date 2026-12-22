@@ -20,7 +20,6 @@ class ClientIpResolverTest {
                 .header("X-Real-IP", "5.6.7.8")
                 .build();
 
-        // 未配置可信代理时直接返回 TCP 对端 IP，杜绝伪造头绕过限流
         assertEquals("198.51.100.25", ClientIpResolver.resolve(request, List.of()));
         assertEquals("198.51.100.25", ClientIpResolver.resolve(request, List.of("10.0.0.0/8", "127.0.0.1")));
     }

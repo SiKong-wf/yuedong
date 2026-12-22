@@ -9,9 +9,6 @@ import lombok.AllArgsConstructor;
 import lombok.Data;
 import lombok.NoArgsConstructor;
 
-/**
- * 秒杀订单状态轮询结果。
- */
 @Data
 @NoArgsConstructor
 @AllArgsConstructor

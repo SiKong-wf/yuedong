@@ -1,8 +1,8 @@
 /*
  * 文件说明：JWT 认证过滤器 JwtAuthFilter。
  * 所属层：yuedong-gateway 全局过滤器（WebFlux）。
- * 被调用方：Spring Cloud Gateway 过滤链，所有路由请求都会经过。
- * 依赖：JwtProperties、JwtUtils（common）、application.yml 路由配置。
+ * 被调用方：Spring Cloud Gateway 过滤链，在 EdgeRateLimitFilter（-300）之后执行（order -200）。
+ * 依赖：JwtProperties、JwtUtils（common）、ReactiveStringRedisTemplate（令牌吊销校验）。
  */
 package com.yuedong.gateway.filter;
 
@@ -28,14 +28,14 @@ import java.nio.charset.StandardCharsets;
 import java.util.Date;
 
 /**
- * 全局 JWT 认证过滤器。
+ * Layer 2 全局 JWT 认证过滤器（order = -200）。
  *
  * <p>处理流程：
- * 1. 先无条件剥离客户端可能伪造的 X-User-Id / X-Username / X-User-Role 请求头；
- * 2. 无 Bearer token 时，公开路径按匿名请求放行，受保护路径返回 401；
- * 3. 有 Bearer token 时，校验签名、有效期及 Redis 账号吊销水位线（禁用/降级/改密）：
- *    若校验失败或已被吊销，公开路径降级为匿名放行（避免过期 token 阻断公开页面），受保护路径返回 401；
- * 4. 对 /api/admin/** 额外要求 ADMIN 角色，最后重新写入可信身份头透传给下游。</p>
+ * 1. 无条件剥离客户端可能伪造的 X-User-Id / X-Username / X-User-Role 请求头；
+ * 2. 无 Bearer token 时，公开路径按匿名放行，受保护路径返回 401；
+ * 3. 有 Bearer token 时，校验签名、有效期及 Redis 账号吊销水位线（禁用/降级/改密），
+ *    校验失败或已吊销时公开路径降级匿名放行（避免过期 token 阻断公开页），受保护路径返回 401；
+ * 4. /api/admin/** 额外校验 ADMIN 角色，通过后重新写入可信身份头透传下游。</p>
  */
 @Slf4j
 @Component
@@ -54,9 +54,6 @@ public class JwtAuthFilter implements GlobalFilter, Ordered {
         this.redisTemplate = redisTemplate;
     }
 
-    /**
-     * 校验 token 并向下游注入用户身份头。
-     */
     @Override
     public Mono<Void> filter(ServerWebExchange exchange, GatewayFilterChain chain) {
         ServerHttpRequest request = exchange.getRequest();
@@ -68,7 +65,6 @@ public class JwtAuthFilter implements GlobalFilter, Ordered {
         // 入口无条件剥离客户端自带身份头，杜绝公开路径或异常分支透传伪造的 X-User-Id
         ServerWebExchange anonymousExchange = stripIdentityHeaders(exchange);
 
-        // 公开路径不要求登录；受保护路径缺少 Bearer token 时直接返回 401
         if (auth == null || !auth.startsWith("Bearer ")) {
             if (publicPath) {
                 return chain.filter(anonymousExchange);
@@ -98,7 +94,6 @@ public class JwtAuthFilter implements GlobalFilter, Ordered {
                         return write(exchange, HttpStatus.UNAUTHORIZED, 401, "登录状态已失效");
                     }
                     String role = claims.get("role", String.class);
-                    // 管理端路径统一前缀 /api/admin/，非 ADMIN 角色直接拒绝
                     if (path.startsWith("/api/admin/") && !"ADMIN".equalsIgnoreCase(role)) {
                         return write(exchange, HttpStatus.FORBIDDEN, 403, "无管理员权限");
                     }
@@ -164,11 +159,6 @@ public class JwtAuthFilter implements GlobalFilter, Ordered {
                 });
     }
 
-    /**
-     * 判断是否为无需登录的公开路径。
-     *
-     * <p>登录、注册、健康检查，以及商品详情、榜单等只读 GET 接口对外公开。</p>
-     */
     private boolean isPublic(String path, String method) {
         if (path.equals("/api/auth/login") || path.equals("/api/auth/register")) {
             return true;

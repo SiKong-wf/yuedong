@@ -23,10 +23,7 @@ import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 
-/**
- * 运动记录用户端控制器。
- * 路径前缀 /sport；数据按当前用户隔离。
- */
+/** 数据按当前登录用户隔离。 */
 @RestController
 @RequestMapping("/sport")
 @RequiredArgsConstructor
@@ -34,37 +31,23 @@ public class SportController {
 
     private final SportService sportService;
 
-    /**
-     * 提交运动记录。
-     * HTTP：POST /sport/records，需登录；返回新记录 id。
-     */
     @PostMapping("/records")
     public R<String> createRecord(@Valid @RequestBody SportRecordFormDTO dto) {
         return R.ok(sportService.createRecord(dto).toString());
     }
 
-    /**
-     * 分页查询当前用户的运动记录。
-     * HTTP：GET /sport/records/page，需登录；按提交时间倒序。
-     */
     @GetMapping("/records/page")
     public R<PageDTO<SportRecordVO>> pageMyRecords(SportRecordPageQuery query) {
         return R.ok(sportService.pageMyRecords(query));
     }
 
-    /**
-     * 查询本人某条运动记录详情。
-     * HTTP：GET /sport/records/{id}，需登录；非本人记录按不存在处理。
-     */
+    /** 非本人记录按不存在处理。 */
     @GetMapping("/records/{id}")
     public R<SportRecordVO> detail(@PathVariable("id") Long id) {
         return R.ok(sportService.detail(id));
     }
 
-    /**
-     * 删除本人运动记录：物理删除并异步扣回积分。
-     * HTTP：DELETE /sport/records/{id}，需登录。
-     */
+    /** 物理删除并异步扣回积分。 */
     @DeleteMapping("/records/{id}")
     public R<Void> delete(@PathVariable("id") Long id) {
         sportService.deleteMyRecord(id);

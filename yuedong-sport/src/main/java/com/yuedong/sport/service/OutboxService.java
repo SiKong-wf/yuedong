@@ -15,13 +15,11 @@ import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
 
 /**
- * 发件箱写入。
+ * 关键约束：本类不开事务，由调用方（{@code SportService.createRecord} /
+ * {@code deleteMyRecord}）的 {@code @Transactional} 覆盖，保证业务数据与消息原子提交；
+ * 若自行开启事务，插入会提前提交，破坏同生共死语义。
  *
- * <p>关键约束：本类**不开事务**，由调用方（{@code SportService.createRecord} /
- * {@code deleteMyRecord}）的 {@code @Transactional} 覆盖，保证业务数据与消息同生共死。
- * 如果这里自己开事务，插入会先提交，失去「一起成功、一起失败」的意义。
- *
- * <p>写入只做落库，不做任何网络调用——发送由 {@code OutboxTask} 异步完成。
+ * <p>写入只做落库，不做网络调用；异步投递由 {@code OutboxTask} 负责。
  */
 @Service
 @RequiredArgsConstructor
@@ -31,12 +29,7 @@ public class OutboxService {
     private final ObjectMapper objectMapper;
 
     /**
-     * 追加一条待发消息。
-     *
-     * @param exchange   目标交换机
-     * @param routingKey 路由键
-     * @param eventId    事件唯一 id（同时作为 uk_event 的去重依据）
-     * @param event      事件对象，序列化为 JSON 存入 payload
+     * 追加一条待发消息；eventId 同时作为 uk_event 唯一索引的去重依据，event 序列化为 JSON 写入 payload。
      */
     public void append(String exchange, String routingKey, String eventId, Object event) {
         MqOutbox row = new MqOutbox();

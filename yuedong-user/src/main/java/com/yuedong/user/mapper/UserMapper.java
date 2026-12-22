@@ -9,9 +9,5 @@ package com.yuedong.user.mapper;
 import com.baomidou.mybatisplus.core.mapper.BaseMapper;
 import com.yuedong.user.domain.entity.User;
 
-/**
- * 用户 Mapper。
- * 约束：由启动类 @MapperScan("com.yuedong.user.mapper") 注册为 Bean。
- */
 public interface UserMapper extends BaseMapper<User> {
 }

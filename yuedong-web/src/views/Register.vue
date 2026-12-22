@@ -1,4 +1,8 @@
-<!-- 注册页：延续登录页运动手记视觉，注册、自动登录与头像上传逻辑保持不变。 -->
+<!--
+  页面：注册（Register）。
+  路由：/register（已登录访问时由路由守卫重定向至首页）。
+  依赖接口：register（创建账号）、auth.login（自动登录）、uploadAvatar（可选头像上传）、auth.refreshMe（同步用户信息）。
+-->
 <template>
   <div class="login-page is-register">
     <section class="auth-visual" aria-label="悦动品牌介绍">

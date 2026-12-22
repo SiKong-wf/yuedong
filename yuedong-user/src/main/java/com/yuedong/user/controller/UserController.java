@@ -23,10 +23,6 @@ import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.multipart.MultipartFile;
 
-/**
- * 用户信息控制器。
- * 路径前缀 /user，需要登录态（网关 JwtAuthFilter 校验 Bearer token）。
- */
 @RestController
 @RequestMapping("/user")
 @RequiredArgsConstructor
@@ -34,39 +30,21 @@ public class UserController {
 
     private final UserService userService;
 
-    /**
-     * 查询当前登录用户信息。
-     * HTTP：GET /user/me（对外 /api/user/me），需携带 Authorization: Bearer &lt;token&gt;。
-     * 返回 R&lt;UserVO&gt;，不含密码；未登录或用户被删除时抛业务异常。
-     */
     @GetMapping("/me")
     public R<UserVO> me() {
         return R.ok(userService.me());
     }
 
-    /**
-     * 修改当前登录用户昵称。
-     * HTTP：PATCH /user/me（对外 /api/user/me），请求体 {nickname}，昵称最长 30 字符。
-     */
     @PatchMapping("/me")
     public R<UserVO> updateProfile(@Valid @RequestBody UpdateProfileDTO dto) {
         return R.ok(userService.updateProfile(dto));
     }
 
-    /**
-     * 上传当前登录用户头像。
-     * HTTP：POST /user/me/avatar（对外 /api/user/me/avatar），multipart 字段名 file。
-     * 返回上传后的完整访问 URL。
-     */
     @PostMapping("/me/avatar")
     public R<AvatarVO> uploadAvatar(@RequestParam(value = "file", required = false) MultipartFile file) {
         return R.ok(userService.uploadAvatar(file));
     }
 
-    /**
-     * 修改当前登录用户密码。
-     * HTTP：POST /user/me/password（对外 /api/user/me/password），请求体 {oldPassword, newPassword}。
-     */
     @PostMapping("/me/password")
     public R<Void> changePassword(@Valid @RequestBody ChangePasswordDTO dto) {
         userService.changePassword(dto);

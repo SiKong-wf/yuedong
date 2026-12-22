@@ -11,12 +11,7 @@ import lombok.Data;
 
 import java.util.List;
 
-/**
- * 赛季榜单返回体。
- *
- * <p>字段说明：seasonId/seasonName 赛季信息；myRank 我的名次（0 表示未登录或未上榜）；
- * myPoints 我的赛季积分；total 上榜人数；pages 总页数；list 当前页榜单行（仅 /total 接口填充）。
- */
+/** {@code myRank} 为 0 表示未登录或未上榜；{@code list/total/pages} 仅 {@code /total} 分页接口填充。 */
 @Data
 public class BoardVO {
     private Integer seasonId;

@@ -25,9 +25,6 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
-/**
- * 商品详情缓存接入测试。
- */
 @ExtendWith(MockitoExtension.class)
 class ProductServiceDetailCacheTest {
 

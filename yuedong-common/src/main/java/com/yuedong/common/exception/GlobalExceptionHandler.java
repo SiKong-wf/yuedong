@@ -15,27 +15,17 @@ import org.springframework.web.bind.annotation.RestControllerAdvice;
 import org.springframework.web.multipart.MaxUploadSizeExceededException;
 
 /**
- * 全局异常处理。
- *
- * <p>通过 @RestControllerAdvice 拦截 Controller 抛出的异常并转换为统一返回体 R。
- * 注意：这里只设置响应体，HTTP 状态码仍为 200，前端需按 code 判断成败。
- * 未覆盖的异常统一转为 500，并记录完整堆栈。</p>
+ * 将 Controller 异常转为统一返回体 R；HTTP 状态码保持 200，前端须按 {@code code} 判断成败。
  */
 @Slf4j
 @RestControllerAdvice
 public class GlobalExceptionHandler {
 
-    /**
-     * 处理业务异常，保留原始错误码与提示。
-     */
     @ExceptionHandler(BizException.class)
     public R<Void> handleBiz(BizException e) {
         return R.error(e.getCode(), e.getMessage());
     }
 
-    /**
-     * 处理 @Valid 参数校验失败，取第一条字段错误信息返回 400。
-     */
     @ExceptionHandler(MethodArgumentNotValidException.class)
     public R<Void> handleValid(MethodArgumentNotValidException e) {
         FieldError fieldError = e.getBindingResult().getFieldError();
@@ -43,25 +33,18 @@ public class GlobalExceptionHandler {
         return R.error(ErrorCode.BAD_REQUEST, message);
     }
 
-    /**
-     * 处理非法参数异常，统一转为 400。
-     */
     @ExceptionHandler(IllegalArgumentException.class)
     public R<Void> handleIllegalArgument(IllegalArgumentException e) {
         return R.error(ErrorCode.BAD_REQUEST, e.getMessage());
     }
 
-    /**
-     * 处理上传文件超过容器限制，返回 400 而不是 500。
-     */
+    /** 上传超限按 400 处理，避免误报 500。 */
     @ExceptionHandler(MaxUploadSizeExceededException.class)
     public R<Void> handleMaxUploadSize(MaxUploadSizeExceededException e) {
         return R.error(ErrorCode.BAD_REQUEST, "上传文件过大");
     }
 
-    /**
-     * 兜底处理未知异常，记录日志并返回 500，避免堆栈信息泄露给前端。
-     */
+    /** 兜底未知异常：仅服务端记录堆栈，对外返回通用 500 提示。 */
     @ExceptionHandler(Exception.class)
     public R<Void> handleException(Exception e) {
         log.error("请求处理失败", e);

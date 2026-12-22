@@ -1,8 +1,8 @@
 /*
- * 职责：秒杀 Redis 缓存与 Lua 原子预扣/补偿组件，并维护活跃列表缓存、穿透空值占位、MQ 上下文、失败标记与本机售罄挡板。
- * 所属层：service（缓存与并发控制组件）
- * 被谁调用：SeckillService、SeckillOrderConsumer、OrderService、RabbitConfig
- * 依赖：StringRedisTemplate、ObjectMapper、InventorySnapshot（inventory_replace.lua）
+ * 职责：秒杀两级活动元信息缓存与 Redis 活跃索引/空值占位/库存快照管理，以及本机售罄挡板。
+ * 所属层：service（缓存组件）
+ * 被谁调用：SeckillService、OrderService（取消单清理本机售罄挡板）
+ * 依赖：StringRedisTemplate、ObjectMapper、InventorySnapshot（inventory_replace.lua）、PurchaseLedger
  */
 package com.yuedong.product.service;
 
@@ -30,9 +30,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
-/**
- * 秒杀缓存与原子库存服务。
- */
 @Slf4j
 @Service
 public class SeckillCacheService {
@@ -269,9 +266,6 @@ public class SeckillCacheService {
         return map;
     }
 
-    /**
-     * 批量读取实时库存缓存。
-     */
     public Map<Long, Integer> readStocksBatch(List<Long> ids) {
         Map<Long, Integer> map = new HashMap<>();
         if (ids == null || ids.isEmpty()) {
@@ -333,9 +327,6 @@ public class SeckillCacheService {
         }
     }
 
-    /**
-     * 读取某用户在本场秒杀中已占位/已购件数。
-     */
     public int readUserBought(Long seckillId, Long userId) {
         if (userId == null) {
             return 0;
@@ -452,9 +443,6 @@ public class SeckillCacheService {
 
 
 
-    /**
-     * 活动静态元信息缓存载体。
-     */
     @Data
     @NoArgsConstructor
     @AllArgsConstructor
@@ -471,8 +459,4 @@ public class SeckillCacheService {
         private LocalDateTime endTime;
         private Integer status;
     }
-
-    /**
-     * MQ 发送确认回滚上下文。
-     */
 }

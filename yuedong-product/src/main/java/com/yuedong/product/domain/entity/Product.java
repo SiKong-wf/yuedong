@@ -1,8 +1,8 @@
 /*
  * 职责：product 表实体，映射运动商品的标题、价格、库存、销量、上下架状态与详情。
  * 所属层：entity（数据实体）
- * 被谁调用：ProductMapper、ProductService（增改查）、OrderService（下单校验状态并读取价格）
- * 依赖：product 表；价格、库存均为整型，价格单位为分
+ * 被谁调用：ProductMapper、ProductService、ProductCacheService、ProductListCacheService、OrderService、SeckillService
+ * 依赖：product 表；价格单位为分
  */
 
 package com.yuedong.product.domain.entity;
@@ -15,14 +15,10 @@ import lombok.Data;
 import java.time.LocalDateTime;
 
 /**
- * 商品实体。
+ * price 单位为分；status：0 下架 / 1 上架（前台查询与下单均仅认 1）。
  *
- * <p>字段含义：id 雪花主键；categoryId 所属分类；name 商品名称；
- * price 单价（分）；stock 剩余库存；sold 已售数量；coverUrl 封面图；
- * detail 图文详情；status 上架状态（0 下架 / 1 上架），前台查询与下单都只认 1。</p>
- *
- * <p>关键约束：stock 与 sold 只能通过 ProductMapper#decrStock / #incrStock 的原子 SQL 变更，
- * 不要用 updateById 直接覆盖，否则会绕过超卖保护。</p>
+ * <p>关键约束：stock 与 sold 只能通过 ProductMapper#decrStock / #incrStock / #adjustStock 的原子 SQL 变更，
+ * 不可用 updateById 直接覆盖，否则会绕过超卖保护与丢失更新防护。</p>
  */
 @Data
 @TableName("product")

@@ -1,5 +1,5 @@
 /*
- * 职责：验证下单扣库存和取消回补库存在事务提交后失效分类列表与库存缓存。
+ * 职责：验证订单下单、支付、取消与超时关单的并发校验及事务提交后缓存失效行为。
  * 所属层：test
  * 被谁调用：JUnit 5 测试执行器（mvn test）
  * 依赖：Mockito 模拟订单 Mapper，真实 CacheEvictionSupport 验证 afterCommit
@@ -38,9 +38,6 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
-/**
- * 订单库存变更后的分类缓存失效测试。
- */
 @ExtendWith(MockitoExtension.class)
 class OrderServiceCacheInvalidationTest {
 

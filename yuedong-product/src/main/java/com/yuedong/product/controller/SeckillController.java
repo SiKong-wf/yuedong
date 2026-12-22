@@ -23,9 +23,6 @@ import org.springframework.web.bind.annotation.RestController;
 
 import java.util.List;
 
-/**
- * 秒杀接口。
- */
 @RestController
 @RequestMapping("/seckill")
 @RequiredArgsConstructor
@@ -51,7 +48,7 @@ public class SeckillController {
     }
 
     /**
-     * 轮询查询秒杀下单结果（QUEUING / CREATED）。
+     * 轮询查询秒杀下单结果（QUEUING / CREATED / FAILED）。
      */
     @GetMapping("/orders/{orderId}/result")
     public R<SeckillOrderResultVO> queryResult(@PathVariable("orderId") Long orderId) {

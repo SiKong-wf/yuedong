@@ -1,9 +1,9 @@
 /**
  * 前端路由表与全局路由守卫。
  * 职责：
- * 1. 声明登录页与主框架（layouts/MainLayout.vue）下的全部业务页面；
+ * 1. 声明登录/注册页与主框架（layouts/MainLayout.vue）下的全部业务页面；
  * 2. 通过 meta.auth 标记需要登录、meta.admin 标记仅管理员可访问；
- * 3. beforeEach 中做登录态与角色校验，并阻止已登录用户重复进入登录页。
+ * 3. beforeEach 中做登录态与角色校验，并阻止已登录用户重复进入登录/注册页。
  * 被谁引用：main.js 中 app.use(router) 注册；MainLayout.vue 的菜单跳转、
  * 各页面的 $router.push 以及 request.js 401 后的整页跳转都依赖这里的路径。
  */
@@ -28,8 +28,6 @@ const Assistant = () => import('./views/Assistant.vue')
 const Profile = () => import('./views/Profile.vue')
 const AdminUsers = () => import('./views/AdminUsers.vue')
 
-// 路由表：登录页独立成页；其余页面作为 MainLayout 的子路由渲染在内容区
-// meta.auth 需要登录，meta.admin 需要管理员角色（普通用户会被守卫重定向到首页）
 const routes = [
   { path: '/login', component: Login },
   { path: '/register', component: Register },
@@ -62,19 +60,16 @@ const router = createRouter({
   routes
 })
 
-// 全局前置守卫：按 meta 声明依次校验登录态与管理员权限
 router.beforeEach((to) => {
   const token = localStorage.getItem('yuedong_token')
   const user = JSON.parse(localStorage.getItem('yuedong_user') || 'null')
-  // 未登录访问受保护页面：跳到登录页
   if (to.meta.auth && !token) {
     return '/login'
   }
-  // 已登录但非管理员访问管理端页面：退回首页（后端仍会做 403 兜底）
+  // 前端守卫仅用于体验分流，后端接口仍做 403 兜底
   if (to.meta.admin && user?.role !== 'ADMIN') {
     return '/'
   }
-  // 已登录再访问登录页或注册页：直接进入首页
   if ((to.path === '/login' || to.path === '/register') && token) {
     return '/'
   }

@@ -7,10 +7,7 @@
 package com.yuedong.common.exception;
 
 /**
- * 错误码定义。
- *
- * <p>2xx/4xx/5xx 段直接复用 HTTP 语义；业务错误码采用 4xxxx 段，
- * 前三位与服务或资源对应（如 404xx 表示资源不存在），便于前端按码处理。</p>
+ * 2xx/4xx/5xx 段复用 HTTP 语义；4xxxx 为业务错误码（前三位对齐 HTTP 语义，如 404xx 资源不存在、42900 限流）。
  */
 public final class ErrorCode {
     public static final int SUCCESS = 200;
@@ -34,9 +31,6 @@ public final class ErrorCode {
 
     public static final int SERVER_BUSY = 42900;
 
-    /**
-     * 工具类禁止实例化。
-     */
     private ErrorCode() {
     }
 }

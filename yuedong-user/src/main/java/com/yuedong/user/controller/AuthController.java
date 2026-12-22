@@ -20,10 +20,6 @@ import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 
-/**
- * 认证控制器。
- * 路径前缀 /auth，返回体统一为 R&lt;T&gt;：code/msg/data，成功码 200。
- */
 @RestController
 @RequestMapping("/auth")
 @RequiredArgsConstructor
@@ -31,21 +27,11 @@ public class AuthController {
 
     private final UserService userService;
 
-    /**
-     * 用户登录。
-     * HTTP：POST /auth/login（对外 /api/auth/login），匿名可访问。
-     * 请求体为用户名、密码；返回 token 与用户信息。
-     */
     @PostMapping("/login")
     public R<LoginVO> login(@Valid @RequestBody LoginDTO dto) {
         return R.ok(userService.login(dto));
     }
 
-    /**
-     * 用户注册。
-     * HTTP：POST /auth/register（对外 /api/auth/register），匿名可访问。
-     * 返回注册成功的用户信息，不含密码。
-     */
     @PostMapping("/register")
     public R<UserVO> register(@Valid @RequestBody RegisterDTO dto) {
         return R.ok(userService.register(dto));

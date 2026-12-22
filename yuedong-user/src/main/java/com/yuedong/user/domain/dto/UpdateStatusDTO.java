@@ -11,10 +11,7 @@ import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotNull;
 import lombok.Data;
 
-/**
- * 用户状态请求参数。
- * 字段：status 0 禁用、1 启用。
- */
+/** status：0 禁用、1 启用。 */
 @Data
 public class UpdateStatusDTO {
     @NotNull(message = "状态不能为空")

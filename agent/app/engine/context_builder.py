@@ -94,7 +94,7 @@ def build_messages(
             "content": f"以下是本会话较早内容的压缩摘要（覆盖至第 {compact_until} 条消息）：\n{compact_summary}",
         })
 
-    # 读取未折叠的历史消息（不包含刚刚追加的本轮用户消息时由调用方传 exclude_last）
+    # 读取未折叠且属于当前模式（普通/无痕）之后的历史消息
     history_rows = list_messages(
         user_id,
         str(conv["id"]),

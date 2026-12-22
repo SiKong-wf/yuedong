@@ -1,9 +1,8 @@
 /*
- * 职责：注册 RabbitMQ Publisher Confirm / Return 回调，按关联前缀分别把秒杀下单（order:）与优惠券领取（coupon:）
- * 的发送失败/路由退回路由到对应缓存服务，触发 Redis 反向补偿。
+ * 职责：注册 RabbitMQ 全局 Publisher Confirm / Return 回调，按关联前缀将秒杀（order:）与领券（coupon:）的发送失败/路由退回交由 PurchaseLedger 标记失败并触发库存校准。
  * 所属层：mq（发送可靠性回调）
- * 被谁调用：Spring 容器启动后自动装配；SeckillService 与 CouponService 分别通过 CORRELATION_PREFIX 关联上下文
- * 依赖：RabbitTemplate、SeckillCacheService、CouponCacheService
+ * 被谁调用：Spring 容器启动后自动装配；SeckillService 与 CouponService 分别使用前缀常量构造 CorrelationData
+ * 依赖：RabbitTemplate、PurchaseLedger
  */
 package com.yuedong.product.mq;
 
@@ -17,7 +16,7 @@ import org.springframework.stereotype.Component;
 import org.springframework.util.StringUtils;
 
 /**
- * 统一 RabbitMQ 发送确认与退回补偿注册器（RabbitTemplate 仅支持单组全局回调）。
+ * RabbitTemplate 仅支持单组全局回调，故秒杀与领券共用此注册器按关联前缀解析受理 ID。
  */
 @Slf4j
 @Component

@@ -11,12 +11,6 @@ import lombok.AllArgsConstructor;
 import lombok.Data;
 import lombok.NoArgsConstructor;
 
-/**
- * 积分类型日统计。
- *
- * <p>字段说明：type 类型码；typeName 类型中文名；points 当日该类型积分；
- * maxPoints 日上限（仅运动类型有意义，0 表示无上限/不展示进度）。
- */
 @Data
 @NoArgsConstructor
 @AllArgsConstructor

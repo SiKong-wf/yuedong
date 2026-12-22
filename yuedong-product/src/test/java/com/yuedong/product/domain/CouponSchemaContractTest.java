@@ -2,7 +2,7 @@
  * 职责：约束优惠券实体与出入参模型只保留无门槛与折扣券所需字段。
  * 所属层：test
  * 被谁调用：JUnit 5 测试执行器（mvn test）
- * 依赖：Coupon、CouponFormDTO、CouponVO、UserCouponVO 的反射元数据
+ * 依赖：Coupon、UserCoupon、CouponFormDTO、CouponVO、UserCouponVO 的反射元数据
  */
 
 package com.yuedong.product.domain;
@@ -23,11 +23,9 @@ import java.util.stream.Collectors;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * 优惠券模型字段契约测试。
- *
- * <p>优惠券已精简为“无门槛 + 折扣”两种类型，实体、表单和响应模型都不应再暴露
+ * 优惠券已精简为“无门槛 + 折扣”两种类型，实体、表单和响应模型都不应再暴露
  * thresholdAmount / maxDiscountAmount 字段；user_coupon 改由雪花主键 id 承担幂等，
- * 不再保留 requestId 字段。</p>
+ * 不再保留 requestId 字段。
  */
 class CouponSchemaContractTest {
 

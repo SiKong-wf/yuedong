@@ -1,7 +1,7 @@
 /*
  * 文件说明：JWT 工具类 JwtUtils。
  * 所属层：yuedong-common 工具类。
- * 被调用方：yuedong-user 登录时签发 token；yuedong-gateway 的 JwtAuthFilter 校验 token。
+ * 被调用方：yuedong-user 签发与吊销 token；yuedong-gateway 的 JwtAuthFilter 校验 token。
  * 依赖：jjwt（HS256）、配置中的共享 secret。
  */
 package com.yuedong.common.util;
@@ -16,34 +16,20 @@ import java.nio.charset.StandardCharsets;
 import java.util.Date;
 
 /**
- * JWT 签发与解析工具。
- *
- * <p>使用 HS256 对称签名，secret 由配置提供，签发方（yuedong-user）与校验方（yuedong-gateway）必须一致。
- * subject 存放用户 ID，另含 username、role 两个自定义 claim。</p>
+ * 基于 HS256 对称签名，签发方（yuedong-user）与校验方（yuedong-gateway）须共享同一 secret；
+ * {@code sub} 存用户 ID，自定义 claim 包含 {@code username}、{@code role} 与毫秒级签发时间 {@code iatMs}。
  */
 public final class JwtUtils {
 
     private JwtUtils() {
     }
 
-    /**
-     * 由字符串 secret 生成 HMAC 密钥；secret 需满足 HS256 的最小长度要求。
-     */
+    /** HS256 要求密钥字节长度不少于 256 bit（32 字节）。 */
     private static SecretKey key(String secret) {
         return Keys.hmacShaKeyFor(secret.getBytes(StandardCharsets.UTF_8));
     }
 
-    /**
-     * 签发 token。
-     *
-     * @param secret        签名密钥
-     * @param expireMinutes 有效期（分钟）
-     * @param userId        用户 ID，写入 subject
-     * @param username      用户名
-     * @param role          角色，用于网关的管理员权限判断
-     * @return 紧凑格式的 JWT 字符串
-     */
-    /** Redis 令牌吊销水位线 Key 前缀：存储某用户最早允许通行的签发毫秒时间戳。 */
+    /** Redis 令牌吊销水位线 Key 前缀：值为该用户允许通行的最早签发毫秒时间戳。 */
     public static final String INVALID_AFTER_KEY_PREFIX = "yuedong:auth:invalidAfter:";
 
     public static String createToken(String secret, long expireMinutes,
@@ -61,12 +47,7 @@ public final class JwtUtils {
                 .compact();
     }
 
-    /**
-     * 解析并校验 token 的签名与有效期。
-     *
-     * @return token 中的 claims
-     * @throws RuntimeException 签名不合法、格式错误或 token 已过期时由 jjwt 抛出
-     */
+    /** 校验签名与有效期并返回 claims；签名错误、格式非法或已过期时由 jjwt 抛出异常。 */
     public static Claims parseToken(String secret, String token) {
         return Jwts.parserBuilder()
                 .setSigningKey(key(secret))

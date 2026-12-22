@@ -73,9 +73,6 @@
 
 <script setup>
 import { ElButton, ElForm, ElFormItem, ElInput, ElMessage, ElUpload } from 'element-plus'
-// 资料页组件职责：上传头像、保存昵称、修改密码。
-// 关键状态：uploading/savingNickname/savingPassword（各操作提交中）、
-// nicknameForm（昵称表单）、passwordForm（密码表单）。
 import { computed, reactive, ref } from 'vue'
 import { changePassword, updateMyProfile, uploadAvatar } from '../api'
 import { useAuthStore } from '../store'
@@ -90,7 +87,6 @@ const displayName = computed(() => auth.user?.nickname || auth.user?.username ||
 const nicknameForm = reactive({ nickname: auth.user?.nickname || '' })
 const passwordForm = reactive({ oldPassword: '', newPassword: '', confirmPassword: '' })
 
-// 上传头像：拿到原始文件后走统一上传接口，成功后刷新当前用户信息
 async function handleUpload(options) {
   uploading.value = true
   try {
@@ -103,7 +99,6 @@ async function handleUpload(options) {
   }
 }
 
-// 保存昵称：成功后刷新用户信息，顶栏昵称同步更新
 async function saveNickname() {
   const nickname = nicknameForm.nickname.trim()
   if (!nickname) {
@@ -120,7 +115,6 @@ async function saveNickname() {
   }
 }
 
-// 修改密码：校验原密码、新密码长度与两次输入一致性，成功后清空表单
 async function savePassword() {
   if (!passwordForm.oldPassword) {
     ElMessage.warning('请输入原密码')

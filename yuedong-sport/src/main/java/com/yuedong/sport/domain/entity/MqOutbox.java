@@ -15,14 +15,11 @@ import lombok.Data;
 import java.time.LocalDateTime;
 
 /**
- * 待投递消息。
+ * 状态机：0 待发、3 发送中、1 已发、2 失败；claimToken 标识认领实例；
+ * nextRetryAt 既表示下次可重试时间，也作为「发送中」的租约到期回收时间。
  *
- * <p>字段说明：eventId 事件唯一 id；exchange/routingKey 投递目标；payload 消息体 JSON；
- * status 状态机（0 待发、3 发送中、1 已发、2 失败）；retryCount 重试次数；
- * nextRetryAt 下次可发送时间，同时用于「发送中」的租约到期回收；sentAt Broker 确认落盘的时间。
- *
- * <p>为什么 payload 存字符串而不是序列化对象：发件箱只负责搬运，不关心消息结构；
- * 存 JSON 文本可以让不同事件类型共用一张表，也便于人工排查。
+ * <p>payload 存 JSON 文本而非序列化对象：发件箱只负责搬运，不关心消息结构，
+ * 便于不同事件共用一张表与人工排查。
  */
 @Data
 @TableName("mq_outbox")

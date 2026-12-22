@@ -11,10 +11,7 @@ import lombok.Data;
 import lombok.NoArgsConstructor;
 
 /**
- * 用户简要信息。
- *
- * <p>字段统一说明：id 用户 ID，username 登录名，nickname 昵称，avatar 头像地址。
- * 只暴露展示所需字段，不包含手机号、密码等敏感信息，可安全用于榜单等展示场景。</p>
+ * 仅暴露展示字段，不含手机号、密码等敏感信息，可安全用于榜单等公开场景。
  */
 @Data
 @NoArgsConstructor

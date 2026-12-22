@@ -1,8 +1,8 @@
 /*
- * 职责：验证商品详情与库存缓存的命中、回源、TTL、降级和并发重建行为。
+ * 职责：验证商品详情与库存两级缓存的命中、布隆/空值防穿透、Pub/Sub 广播失效、无锁库存回源、TTL 降级与并发重建。
  * 所属层：test
  * 被谁调用：JUnit 5 测试执行器（mvn test）
- * 依赖：Mockito 模拟 Redis、Redisson 与 Mapper，真实 ObjectMapper 负责 JSON 转换
+ * 依赖：Mockito 模拟 Redis、Redisson、Mapper 与 ProductBloomFilterService，真实 ObjectMapper 负责 JSON 转换
  */
 
 package com.yuedong.product.service;
@@ -44,9 +44,6 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
-/**
- * 商品详情与库存缓存单元测试。
- */
 @ExtendWith(MockitoExtension.class)
 class ProductCacheServiceTest {
 

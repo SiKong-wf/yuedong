@@ -11,11 +11,7 @@ import com.yuedong.common.domain.PageQuery;
 import lombok.Data;
 import lombok.EqualsAndHashCode;
 
-/**
- * 我的订单查询条件。
- *
- * <p>字段含义：status 订单状态（0 待支付 / 1 已支付 / 2 已取消 / 3 已完成 / 4 已退款），为空表示不筛选。</p>
- */
+/** status：0 待支付 / 1 已支付 / 2 已取消 / 3 已完成 / 4 已退款，为空表示不筛选。 */
 @Data
 @EqualsAndHashCode(callSuper = true)
 public class OrderQuery extends PageQuery {

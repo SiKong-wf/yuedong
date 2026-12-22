@@ -15,15 +15,11 @@ import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Component;
 
 /**
- * 运动事件的落库入口。
+ * 运动事件不直接调用 {@code rabbitTemplate.convertAndSend}，而是写入发件箱表并与业务数据共用调用方事务；
+ * 真正投递由 {@code OutboxTask} 异步重试，直到 Broker 确认落盘，避免「记录已保存但积分丢失」。
  *
- * <p>与旧实现的关键区别：**不再直接调用 {@code rabbitTemplate.convertAndSend}**。
- * 以前是在事务提交后发送，发送失败只记一行日志，导致「运动记录已保存、积分永远不到账」且无人知晓。
- * 现在只把消息写进发件箱表，与业务数据共用调用方事务；真正发送由 {@code OutboxTask} 负责，
- * 发不出去就留在表里重试，直到 Broker 确认落盘。
- *
- * <p>因此调用方必须是事务方法（{@code createRecord} / {@code deleteMyRecord} 均为
- * {@code @Transactional}），否则「业务与消息同生共死」的前提不成立。
+ * <p>调用方必须是 {@code @Transactional} 方法（{@code createRecord} / {@code deleteMyRecord}），
+ * 否则业务与消息的原子提交前提不成立。
  */
 @Component
 @RequiredArgsConstructor

@@ -2,8 +2,8 @@
  * 赛季管理服务。
  * 职责：维护 sport_season 赛季定义，提供「当前赛季」解析与懒创建、赛季查询、后台新建与关闭。
  * 所属层：service。
- * 被谁调用：PointsService / BoardService（取当前赛季）、BoardController（赛季列表）、AdminSeasonController（管理端）。
- * 依赖：sport_season 表（uk_name 唯一索引）。
+ * 被谁调用：PointsService（按业务日期匹配赛季）、BoardService（赛季查询与归档刷新）、AdminSeasonController（管理端）。
+ * 依赖：sport_season 表（uk_name）、season_calendar 串行锁、BoardArchiveService、Caffeine 本地缓存。
  */
 package com.yuedong.points.service;
 
@@ -99,9 +99,6 @@ public class SeasonService extends ServiceImpl<SeasonMapper, Season> {
         return effectiveStatus(season);
     }
 
-    /**
-     * 按赛季 id 走本地缓存读取，供高频刷榜等读路径使用。
-     */
     public Season getByIdCached(Integer seasonId) {
         if (seasonId == null) {
             return null;
@@ -118,9 +115,6 @@ public class SeasonService extends ServiceImpl<SeasonMapper, Season> {
         return null;
     }
 
-    /**
-     * 清空本地赛季缓存（新建/关闭/归档赛季后调用）。
-     */
     public void evictCache() {
         seasonByIdCache.invalidateAll();
         seasonByDateCache.invalidateAll();
@@ -189,18 +183,10 @@ public class SeasonService extends ServiceImpl<SeasonMapper, Season> {
         return lambdaQuery().eq(Season::getName, name).one();
     }
 
-    /**
-     * 无条件查询全部赛季（管理端使用，含已结束赛季）。
-     */
     public List<Season> listAll() {
         return listSeasons();
     }
 
-    /**
-     * 新建赛季，初始状态为进行中。
-     *
-     * @throws BizException 起止日期非法（BAD_REQUEST）或名称重复（CONFLICT）
-     */
     @Transactional
     public void createSeason(SeasonFormDTO dto) {
         if (dto.getEndDate().isBefore(dto.getBeginDate())) {
@@ -226,9 +212,7 @@ public class SeasonService extends ServiceImpl<SeasonMapper, Season> {
     }
 
     /**
-     * 关闭赛季（status 置为 2），不影响历史流水与榜单数据。
-     *
-     * @throws BizException 赛季不存在（SEASON_NOT_FOUND）
+     * 提前或按期关闭赛季：若尚未结束则将结束日截断为今日，归档前 N 名并将状态置为 2，提交后清理本地缓存。
      */
     @Transactional
     public void closeSeason(Integer id) {

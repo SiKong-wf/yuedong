@@ -63,9 +63,6 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
-/**
- * {@link BoardService} 与 {@link BoardArchiveService} 单元测试。
- */
 @ExtendWith(MockitoExtension.class)
 class BoardServiceFallbackTest {
 

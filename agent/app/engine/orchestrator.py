@@ -179,7 +179,6 @@ async def stream_coach_chat(
             content=message.strip(),
             client_message_id=client_message_id,
         )
-        # 刷新标题等元数据
         conv = get_conversation(user_id, conv_id) or conv
         trace = TraceCollector(
             user_id=user_id,
@@ -504,7 +503,6 @@ async def stream_coach_chat(
                         "content": exec_res.output_json,
                     })
 
-            # 达到最大步数兜底
             fallback = ("".join(accumulated_text).strip() or "本次问题步骤较多，已达到单轮工具上限，请拆小一点再试。")
             assistant_msg = await append_message(
                 user_id,

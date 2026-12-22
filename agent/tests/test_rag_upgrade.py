@@ -1,4 +1,4 @@
-"""RAG P0 回归测试：jieba 词元+单字、绝对置信度拒答、debug_search 与 68 题指标门槛。"""
+"""RAG 回归测试：分词、绝对置信度与医疗意图拒答、长小节分块、外部 Embedding/Rerank API 与引用忠实度核验。"""
 
 from __future__ import annotations
 
@@ -16,11 +16,9 @@ from evals.run_eval import evaluate_rag
 
 def test_tokenizer_keeps_jieba_words_and_single_char_supplement():
     toks = tokenize_lexical("怀孕期间能不能运动")
-    # jieba 整词保留
     assert "怀孕" in toks and "运动" in toks
     # 单字补充保留（纯 jieba 会丢掉，导致域内同义/长尾漏召回）
     assert "孕" in toks and "期" in toks
-    # legacy 2-gram 工具仍可用
     legacy = tokenize_bigram("运动积分")
     assert "运动" in legacy and "积" in legacy
 
@@ -72,7 +70,6 @@ def test_refusal_gate_uses_absolute_confidence_not_normalized_score():
     inn = retriever.search("训练前动态热身和训练后静态拉伸有什么区别", limit=3, mode="bm25")
     assert inn["shouldRefuse"] is False
     assert inn["confidence"] >= inn["threshold"]
-    # 空查询直接拒答
     empty = retriever.search("   ", limit=3, mode="bm25")
     assert empty["shouldRefuse"] is True and empty["refuseReason"] == "empty"
 

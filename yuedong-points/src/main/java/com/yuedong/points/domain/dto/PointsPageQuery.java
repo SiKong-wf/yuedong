@@ -11,12 +11,7 @@ import com.yuedong.common.domain.PageQuery;
 import lombok.Data;
 import lombok.EqualsAndHashCode;
 
-/**
- * 积分流水查询条件。
- *
- * <p>{@code type} 为积分类型（1 运动、2 签到、3 连续签到奖励、4 调整），为空表示不限；
- * 用户维度不在此传参，固定取当前登录用户。
- */
+/** {@code type} 为积分类型（1 运动、2 签到、3 连续签到奖励、4 调整），为空表示不限；用户维度固定取当前登录用户。 */
 @Data
 @EqualsAndHashCode(callSuper = true)
 public class PointsPageQuery extends PageQuery {

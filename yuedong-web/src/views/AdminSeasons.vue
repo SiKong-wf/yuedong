@@ -86,9 +86,6 @@ import {
   ElButton, ElDatePicker, ElDialog, ElEmpty, ElForm, ElFormItem,
   ElInput, ElMessage, ElTag
 } from 'element-plus'
-// 赛季管理组件职责：创建赛季并结束进行中的赛季（赛季决定总榜统计边界）。
-// 关键状态：seasons（赛季列表）、dialogVisible/saving（创建弹窗与提交状态）、
-// form（名称与起止日期）；列表状态由行内 status 决定（1 进行中、0 未开始、其他已结束）。
 import { computed, onMounted, reactive, ref } from 'vue'
 import { closeSeason, createSeason, getAdminSeasons } from '../api'
 
@@ -112,12 +109,10 @@ function seasonStatus(status) {
   return status === 1 ? '进行中' : status === 0 ? '未开始' : '已结束'
 }
 
-// 加载全部赛季（数量较少，未做分页）
 async function load() {
   seasons.value = await getAdminSeasons()
 }
 
-// 创建赛季：三项必填校验通过后提交，成功后清空表单并刷新列表
 async function submit() {
   if (!form.name || !form.beginDate || !form.endDate) {
     ElMessage.warning('请填写完整')
@@ -137,7 +132,7 @@ async function submit() {
   }
 }
 
-// 结束赛季：仅进行中的赛季可操作，结束后榜单不再累积该赛季积分
+// 结束后榜单不再累积该赛季积分
 async function close(row) {
   await closeSeason(row.id)
   ElMessage.success('赛季已结束')

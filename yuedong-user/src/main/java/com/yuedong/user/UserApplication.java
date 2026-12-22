@@ -15,8 +15,7 @@ import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
 import org.springframework.security.crypto.password.PasswordEncoder;
 
 /**
- * 用户服务启动类。
- * 包扫描同时覆盖 com.yuedong.common，以复用其中的全局异常处理与用户上下文过滤器；
+ * 包扫描同时覆盖 com.yuedong.common，以复用全局异常处理与用户上下文过滤器；
  * Mapper 仅扫描本服务 mapper 包，避免误加载其他服务的 Mapper。
  */
 @EnableDiscoveryClient
@@ -24,16 +23,11 @@ import org.springframework.security.crypto.password.PasswordEncoder;
 @MapperScan("com.yuedong.user.mapper")
 public class UserApplication {
 
-    /** 应用入口。 */
     public static void main(String[] args) {
         java.util.TimeZone.setDefault(java.util.TimeZone.getTimeZone("Asia/Shanghai"));
         SpringApplication.run(UserApplication.class, args);
     }
 
-    /**
-     * 注册全局密码编码器。
-     * 统一使用 BCrypt，保证注册时的加密与登录时的校验算法一致。
-     */
     @Bean
     public PasswordEncoder passwordEncoder() {
         return new BCryptPasswordEncoder();

@@ -13,11 +13,7 @@ import lombok.NoArgsConstructor;
 
 import java.util.List;
 
-/**
- * 今日积分汇总。
- *
- * <p>字段说明：totalPoints 当日积分合计（含负数调整）；items 分类型明细（运动/签到/调整，固定三条）。
- */
+/** {@code totalPoints} 含负数调整；{@code items} 固定按运动/签到/调整三类返回。 */
 @Data
 @NoArgsConstructor
 @AllArgsConstructor

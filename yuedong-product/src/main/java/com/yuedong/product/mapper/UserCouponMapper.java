@@ -16,9 +16,7 @@ import org.apache.ibatis.annotations.Select;
 import java.util.List;
 
 /**
- * 用户优惠券 Mapper。
- *
- * <p>领券落库以预生成雪花主键 id 唯一约束兜底幂等；状态流转由 Service 通过 LambdaUpdateWrapper 完成。</p>
+ * 领券落库以预生成雪花主键 id 唯一约束兜底幂等；状态流转由 Service 通过 LambdaUpdateWrapper 完成。
  */
 public interface UserCouponMapper extends BaseMapper<UserCoupon> {
 

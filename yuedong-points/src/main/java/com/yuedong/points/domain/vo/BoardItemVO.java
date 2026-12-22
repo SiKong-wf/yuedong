@@ -11,12 +11,7 @@ import com.fasterxml.jackson.databind.annotation.JsonSerialize;
 import com.fasterxml.jackson.databind.ser.std.ToStringSerializer;
 import lombok.Data;
 
-/**
- * 赛季总榜单行。
- *
- * <p>字段说明：rank 名次（1 起）；userId 用户 id；nickname 昵称（用户服务不可用时为「用户{id}」）；
- * avatar 头像地址（可能为 null）；points 赛季累计积分。
- */
+/** {@code rank} 从 1 起；用户服务不可用时 {@code nickname} 回退为「用户{id}」，{@code avatar} 可能为 null。 */
 @Data
 public class BoardItemVO {
     private Integer rank;

@@ -9,10 +9,7 @@ package com.yuedong.user.domain.dto;
 import jakarta.validation.constraints.NotBlank;
 import lombok.Data;
 
-/**
- * 用户角色请求参数。
- * 字段：role 仅允许 USER 或 ADMIN。
- */
+/** role 仅允许 USER 或 ADMIN。 */
 @Data
 public class UpdateRoleDTO {
     @NotBlank(message = "角色不能为空")

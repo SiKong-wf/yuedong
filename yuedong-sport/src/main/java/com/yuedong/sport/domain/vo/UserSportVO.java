@@ -11,10 +11,7 @@ import lombok.Data;
 
 import java.time.LocalDateTime;
 
-/**
- * 用户自定义运动视图。
- * 字段：id、name、icon、status（1 启用、0 停用）、createTime。
- */
+/** status：1 启用、0 停用。 */
 @Data
 public class UserSportVO {
     private Long id;

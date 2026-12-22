@@ -1,7 +1,7 @@
 <!--
   页面：秒杀管理（AdminSeckill）。
   路由：/admin/seckill（需要登录且角色为管理员，见 router.js）。
-  依赖接口：getAdminSeckillList、createSeckill、publishSeckill、offlineSeckill、getAdminProducts。
+  依赖接口：getAdminSeckillList、createSeckill、publishSeckill、reheatSeckill、offlineSeckill、getAdminProducts。
 -->
 <template>
   <div>

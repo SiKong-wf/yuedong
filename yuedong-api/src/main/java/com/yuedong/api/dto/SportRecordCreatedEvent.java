@@ -15,11 +15,7 @@ import java.time.LocalDate;
 import java.time.LocalDateTime;
 
 /**
- * 运动记录创建事件。
- *
- * <p>字段说明：eventId 事件唯一标识；recordId 运动记录 ID（消费端以 sport:recordId 作为幂等键）；
- * userId 用户 ID；userSportId 用户自建运动 ID；durationSec 运动时长（秒）；
- * bizDate 业务日期（提交当天）；occurredAt 事件产生时间。</p>
+ * 消费端以 {@code sport:{recordId}} 作为幂等键；{@code durationSec} 单位为秒，{@code bizDate} 为提交当日。
  */
 @Data
 @Builder

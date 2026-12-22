@@ -1,4 +1,4 @@
--- 条件标记 Redis 回执为 FAILED：仅当当前状态为 QUEUING（或不存在）时更新，绝不覆盖已 READY/CANCELLED 终态。
+-- 条件标记 Redis 回执为 FAILED：仅当回执存在且未进入 READY/CANCELLED 终态时更新。
 -- KEYS[1]: receiptKey
 -- ARGV[1]: reason
 -- ARGV[2]: receiptTtlMs

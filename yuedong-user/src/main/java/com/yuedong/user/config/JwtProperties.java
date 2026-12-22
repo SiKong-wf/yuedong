@@ -11,16 +11,13 @@ import org.springframework.boot.context.properties.ConfigurationProperties;
 import org.springframework.stereotype.Component;
 
 /**
- * JWT 配置项。
- * 关键约束：secret 必须与网关 JwtAuthFilter 使用的密钥完全一致，否则本服务签发的
- * token 无法通过网关校验；expireMinutes 默认 10080 分钟（7 天）。
+ * 约束：secret 必须与网关 JwtAuthFilter 使用的密钥完全一致，否则本服务签发的 token 无法通过网关校验。
  */
 @Data
 @Component
 @ConfigurationProperties(prefix = "yuedong.jwt")
 public class JwtProperties {
-    /** 签名密钥，需与网关保持一致。 */
     private String secret;
-    /** token 有效期，单位分钟，默认 7 天。 */
+    /** 有效期（分钟），默认 7 天。 */
     private long expireMinutes = 10080;
 }

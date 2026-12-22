@@ -11,9 +11,6 @@ import lombok.AllArgsConstructor;
 import lombok.Data;
 import lombok.NoArgsConstructor;
 
-/**
- * 秒杀提交结果。
- */
 @Data
 @NoArgsConstructor
 @AllArgsConstructor

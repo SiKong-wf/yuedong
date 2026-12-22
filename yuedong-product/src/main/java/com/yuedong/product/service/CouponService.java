@@ -1,8 +1,8 @@
 /*
- * 职责：优惠券域业务逻辑，涵盖独立预热、启停开关、零DB领券中心、Lua原子预扣与MQ异步发券、我的优惠券与优惠试算。
+ * 职责：优惠券域业务逻辑，涵盖独立预热、启停开关、零DB领券中心、纯Redis预扣与MQ异步发券、回执查询、我的优惠券与优惠试算。
  * 所属层：service（含过期券自动结束定时任务）
- * 被谁调用：UserCouponController、AdminCouponController、OrderService、CouponWarmupRunner、Spring 调度线程
- * 依赖：CouponMapper、UserCouponMapper、CouponCacheService、RabbitTemplate、UserContext
+ * 被谁调用：UserCouponController、AdminCouponController、OrderService、CouponWarmupRunner、PurchaseRecovery、Spring 调度线程
+ * 依赖：CouponMapper、UserCouponMapper、CouponCacheService、PurchaseLedger、CacheEvictionSupport、RabbitTemplate、UserContext
  */
 
 package com.yuedong.product.service;
@@ -46,10 +46,8 @@ import java.util.Map;
 import java.util.stream.Collectors;
 
 /**
- * 优惠券服务：独立预热、启停开关、零 DB 领券中心、高并发抢券、我的优惠券与优惠试算。
- *
- * <p>状态语义：1 待发放 / 2 已启用（是否可领完全由 issueBeginTime ~ issueEndTime 时间窗口决定）/ 3 暂停 / 4 已结束；
- * 预热（preheat）只把数据加载进 Redis，不修改数据库 status。</p>
+ * 状态语义：1 待发放 / 2 已启用（是否可领完全由 issueBeginTime ~ issueEndTime 时间窗口决定）/ 3 暂停 / 4 已结束；
+ * 预热（preheat）只把数据加载进 Redis，不修改数据库 status。
  */
 @Slf4j
 @Service
@@ -125,13 +123,13 @@ public class CouponService {
         }).toList();
     }
 
-    /**
-     * 高并发领取优惠券：校验开关与时间窗 → 本地挡板 → Lua 原子扣减 → 预生成雪花主键与固化有效期 → 发送 RabbitMQ。
-     */
     public CouponReceiveVO receive(Long couponId) {
         return receive(couponId, null);
     }
 
+    /**
+     * 高并发领取优惠券：本地挡板（含显式 requestId 幂等复查）→ 开关与时间窗校验 → PurchaseLedger 纯 Redis 预扣（缺失时 SingleFlight 重建重试）→ 发送 RabbitMQ。
+     */
     public CouponReceiveVO receive(Long couponId, String key) {
         Long userId = requireUser();
         boolean hasClientRequestId = key != null && !key.isBlank();
@@ -205,9 +203,6 @@ public class CouponService {
         return new CouponReceiveVO(userCouponId, couponId);
     }
 
-    /**
-     * 分页查询当前用户的优惠券，按领取时间倒序（强一致直查 MySQL，并实时校准过期状态）。
-     */
     public String receipt(Long id) {
         var row = ledger.receipt(PurchaseLedger.COUPON, requireUser(), id);
         if (row == null) throw new BizException(ErrorCode.NOT_FOUND, "领券申请不存在");
@@ -218,6 +213,9 @@ public class CouponService {
         };
     }
 
+    /**
+     * 分页查询当前用户的优惠券，按领取时间倒序（强一致直查 MySQL，并实时校准过期状态）。
+     */
     public PageDTO<UserCouponVO> myCoupons(UserCouponQuery query) {
         Long userId = requireUser();
         LocalDateTime now = LocalDateTime.now();
@@ -360,7 +358,7 @@ public class CouponService {
     }
 
     /**
-     * 校准预热：以数据库真实余量与用户领取聚合结果覆盖重建 Redis 缓存。
+     * 校准预热：以数据库真实余量与用户领取聚合为基准，保留并发在途预扣重建 Redis 缓存。
      */
     public void reheat(Long id) {
         Coupon coupon = couponMapper.selectById(id);

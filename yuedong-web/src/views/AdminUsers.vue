@@ -118,8 +118,6 @@ import {
   ElButton, ElInput, ElMessage, ElOption, ElPagination, ElSelect,
   ElTable, ElTableColumn, ElTag
 } from 'element-plus'
-// 用户管理组件职责：按关键字、角色、状态分页查询用户，并支持启用/禁用与角色切换。
-// 关键状态：users（当前页用户）、filters（关键字/角色/状态）、page（分页参数）。
 import { computed, onMounted, reactive, ref } from 'vue'
 import { getAdminUsers, updateUserRole, updateUserStatus } from '../api'
 import { useAuthStore } from '../store'
@@ -140,7 +138,6 @@ function isSelf(row) {
   return auth.user?.id != null && String(row.id) === String(auth.user.id)
 }
 
-// 分页加载用户；空关键字/角色/状态不传，由后端返回全部
 async function load() {
   const data = await getAdminUsers({
     pageNo: page.pageNo,
@@ -154,13 +151,11 @@ async function load() {
   page.total = data?.total || 0
 }
 
-// 查询：回到第 1 页重新加载
 function search() {
   page.pageNo = 1
   load()
 }
 
-// 重置筛选条件并重新加载
 function reset() {
   filters.keyword = ''
   filters.role = null
@@ -168,7 +163,6 @@ function reset() {
   search()
 }
 
-// 启用/禁用：禁止操作自己
 async function toggleStatus(row) {
   if (isSelf(row)) {
     ElMessage.warning('不能修改自己的账号状态')
@@ -179,7 +173,7 @@ async function toggleStatus(row) {
   await load()
 }
 
-// 切换角色：禁止操作自己，避免把当前管理员降级后失去管理权限
+// 禁止修改自身角色，避免管理员误降级导致失去后台权限
 async function toggleRole(row) {
   if (isSelf(row)) {
     ElMessage.warning('不能修改自己的角色')

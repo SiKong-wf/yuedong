@@ -72,9 +72,6 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
-/**
- * 优惠券服务与异步领券全链路单元测试。
- */
 @ExtendWith(MockitoExtension.class)
 class CouponServiceTest {
 

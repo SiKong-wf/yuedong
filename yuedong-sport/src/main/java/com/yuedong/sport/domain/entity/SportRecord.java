@@ -13,11 +13,7 @@ import lombok.Data;
 
 import java.time.LocalDateTime;
 
-/**
- * 运动记录实体。
- * 字段说明：id 雪花主键；userId 所属用户；userSportId 用户自建运动 id；
- * durationSec 时长（秒）；createTime 提交时间（由数据库默认值生成）。
- */
+/** durationSec 单位为秒；createTime 由数据库默认值生成。 */
 @Data
 @TableName("sport_record")
 public class SportRecord {

@@ -125,9 +125,6 @@ import {
   ElButton, ElMessage, ElOption, ElPagination, ElSelect, ElTable,
   ElTableColumn
 } from 'element-plus'
-// 积分与签到页组件职责：展示今日积分、连续签到与本月签到日历，并按类型分页查看积分流水。
-// 关键状态：today（今日积分）、signInfo（本月签到信息与连续天数）、records（积分流水）、
-// type（流水类型过滤：1 运动积分、2 签到、4 调整）、page（分页参数）、signing（签到中）。
 import { computed, onMounted, reactive, ref } from 'vue'
 import { getPointsRecords, getSignRecords, getTodayPoints, sign } from '../api'
 
@@ -141,14 +138,12 @@ const page = reactive({ pageNo: 1, pageSize: 10, total: 0 })
 // 星期表头，与 calendarCells 的 7 列对齐（0 = 周日）
 const weekLabels = ['日', '一', '二', '三', '四', '五', '六']
 
-// 生成当前月份字符串 YYYY-MM，用于查询本月签到记录
 function currentMonth() {
   const d = new Date()
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`
 }
 
-// 本月签到网格：按星期对齐铺满整月，标记已签到 / 未签到 / 今天，
-// 让用户一眼看出哪天打了卡、哪天漏了，而不是只看一串已签日期。
+// 按星期对齐生成整月网格（含月初空白格与当日/未来标记）
 const calendarCells = computed(() => {
   const [year, month] = (signInfo.value.month || currentMonth()).split('-').map(Number)
   // getDay() 返回 0（周日）到 6（周六），用于计算月初前的空白格数
@@ -191,7 +186,6 @@ const signedToday = computed(() => {
   return now.getFullYear() === year && now.getMonth() + 1 === month && (signInfo.value.signedDays || []).includes(now.getDate())
 })
 
-// 加载今日积分与本月签到概况：两个接口互不依赖，并行发出
 async function loadToday() {
   const [todayData, signData] = await Promise.all([
     getTodayPoints(),
@@ -201,7 +195,6 @@ async function loadToday() {
   signInfo.value = signData
 }
 
-// 分页加载积分流水；未选择类型时不传 type，由后端返回全部
 async function loadRecords() {
   const data = await getPointsRecords({
     pageNo: page.pageNo,
@@ -212,7 +205,6 @@ async function loadRecords() {
   page.total = data?.total || 0
 }
 
-// 每日签到：成功后回到第 1 页并同时刷新签到概况与积分流水
 async function doSign() {
   if (signedToday.value) return
   signing.value = true
@@ -228,7 +220,6 @@ async function doSign() {
 }
 
 onMounted(async () => {
-  // 首屏三块数据互不依赖，并行拉取：总耗时从「三者之和」降为「最慢的那一个」
   await Promise.all([loadToday(), loadRecords()])
 })
 </script>

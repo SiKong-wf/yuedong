@@ -1,8 +1,8 @@
 /*
- * 职责：优惠券 Redis 缓存与 Lua 原子预扣/补偿组件，管理活跃券索引、穿透空占位、元信息、剩余名额、个人已领计数、MQ 上下文与本机售罄挡板。
- * 所属层：service（缓存与并发控制组件）
- * 被谁调用：CouponService、CouponReceiveConsumer、SeckillMqCallbackRegistrar
- * 依赖：StringRedisTemplate、ObjectMapper、InventorySnapshot（inventory_replace.lua）
+ * 职责：优惠券两级元信息缓存与 Redis 活跃索引/空值占位/库存快照管理，以及本机售罄挡板与回源预热锁。
+ * 所属层：service（缓存组件）
+ * 被谁调用：CouponService
+ * 依赖：StringRedisTemplate、ObjectMapper、InventorySnapshot（inventory_replace.lua）、PurchaseLedger
  */
 package com.yuedong.product.service;
 
@@ -31,9 +31,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
-/**
- * 优惠券缓存与原子名额服务。
- */
 @Slf4j
 @Service
 public class CouponCacheService {
@@ -503,9 +500,6 @@ public class CouponCacheService {
         return REHEAT_LOCK_KEY_PREFIX + couponId;
     }
 
-    /**
-     * 券模板静态元信息缓存载体。
-     */
     @Data
     @NoArgsConstructor
     @AllArgsConstructor
@@ -523,8 +517,4 @@ public class CouponCacheService {
         private Integer status;
         private LocalDateTime createTime;
     }
-
-    /**
-     * MQ 发送确认回滚上下文。
-     */
 }

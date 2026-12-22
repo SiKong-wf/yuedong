@@ -11,10 +11,7 @@ import com.fasterxml.jackson.databind.ser.std.ToStringSerializer;
 import lombok.AllArgsConstructor;
 import lombok.Data;
 
-/**
- * 运动记录积分展示项。
- * 字段：recordId 运动记录 id（雪花 ID，序列化为字符串避免前端精度丢失）；points 该次实际入账积分（已含每日上限裁剪）。
- */
+/** {@code recordId} 为雪花 ID，序列化为字符串防前端精度丢失；{@code points} 为每日上限裁剪后的实际入账分。 */
 @Data
 @AllArgsConstructor
 public class SportRecordPointsVO {

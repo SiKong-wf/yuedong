@@ -14,10 +14,8 @@ import lombok.Data;
 import java.time.LocalDateTime;
 
 /**
- * 秒杀活动商品实体。
- *
- * <p>独立于普通商品库存池，避免秒杀大并发影响日常商城交易；
- * status：0 未上线 / 1 进行中 / 2 已结束。</p>
+ * 独立于普通商品库存池，避免秒杀大并发影响日常商城交易；
+ * seckillPrice 单位为分；status：0 未上线 / 1 进行中 / 2 已结束。
  */
 @Data
 @TableName("seckill_product")

@@ -10,11 +10,7 @@ import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.Size;
 import lombok.Data;
 
-/**
- * 注册请求参数。
- * 字段：username 用户名（3~30 字符）；password 明文密码（6~30 字符，落库前由服务端 BCrypt 加密）；
- * nickname 昵称（可空，最长 30，缺省时回退为用户名）。
- */
+/** nickname 可空，缺省时回退为用户名。 */
 @Data
 public class RegisterDTO {
     @NotBlank(message = "用户名不能为空")

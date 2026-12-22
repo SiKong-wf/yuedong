@@ -35,9 +35,6 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
-/**
- * 商品布隆过滤器单元测试。
- */
 @ExtendWith(MockitoExtension.class)
 class ProductBloomFilterServiceTest {
 

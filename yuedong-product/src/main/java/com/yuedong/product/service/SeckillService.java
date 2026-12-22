@@ -1,8 +1,8 @@
 /*
- * 职责：秒杀商品域核心业务服务，涵盖后台创建/发布预热/校准预热/下线、零DB前台列表、防穿透校验、Lua 预扣抢购、MQ 投递与下单结果轮询。
+ * 职责：秒杀商品域核心业务服务，涵盖后台创建/发布预热/校准预热/下线、零DB前台列表、防穿透校验、纯Redis预扣抢购、MQ 投递与下单结果轮询。
  * 所属层：service（含过期活动自动下线定时任务）
- * 被谁调用：SeckillController、AdminSeckillController、Spring 调度线程
- * 依赖：SeckillProductMapper、ProductMapper、SportOrderMapper、SportOrderItemMapper、SeckillCacheService、RabbitTemplate
+ * 被谁调用：SeckillController、AdminSeckillController、PurchaseRecovery、Spring 调度线程
+ * 依赖：SeckillProductMapper、ProductMapper、SportOrderMapper、SportOrderItemMapper、SeckillCacheService、PurchaseLedger、CacheEvictionSupport、RabbitTemplate
  */
 package com.yuedong.product.service;
 
@@ -50,9 +50,6 @@ import java.util.Map;
 import java.util.UUID;
 import java.util.stream.Collectors;
 
-/**
- * 秒杀商品服务。
- */
 @Slf4j
 @Service
 @RequiredArgsConstructor
@@ -180,7 +177,7 @@ public class SeckillService {
     }
 
     /**
-     * 校准预热：以数据库真实余量与有效订单限购统计为准，重建 Redis 活动元信息、库存与已购记录。
+     * 校准预热：以数据库真实余量与有效订单限购统计为基准，保留并发在途预扣重建 Redis 活动元信息、库存与已购记录。
      */
     public void reheat(Long seckillId) {
         SeckillProduct activity = seckillProductMapper.selectById(seckillId);

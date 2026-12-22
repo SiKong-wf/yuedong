@@ -13,12 +13,7 @@ import lombok.NoArgsConstructor;
 import java.util.List;
 
 /**
- * 分页结果包装。
- *
- * <p>字段统一在此说明：total 为总记录数，pages 为总页数，list 为当前页数据。
- * 空结果使用 {@link #empty()}，避免返回 null 导致前端判空。</p>
- *
- * @param <T> 列表元素类型
+ * 空结果请使用 {@link #empty()}，避免返回 {@code null} 增加前端判空负担。
  */
 @Data
 @NoArgsConstructor
@@ -28,20 +23,10 @@ public class PageDTO<T> {
     private Long pages;
     private List<T> list;
 
-    /**
-     * 构造分页结果。
-     *
-     * @param total 总记录数
-     * @param pages 总页数
-     * @param list  当前页数据
-     */
     public static <T> PageDTO<T> of(Long total, Long pages, List<T> list) {
         return new PageDTO<>(total, pages, list);
     }
 
-    /**
-     * 构造空分页结果（total=0、pages=0、list 为空集合）。
-     */
     public static <T> PageDTO<T> empty() {
         return new PageDTO<>(0L, 0L, List.of());
     }

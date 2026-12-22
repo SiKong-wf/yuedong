@@ -1,9 +1,10 @@
 /*
  * 每日签到服务。
- * 职责：基于 Redis BitMap 实现「一天一位」的签到标记与防重、计算连续签到天数与阶梯奖励、发放签到积分、按月回显签到日历。
+ * 职责：基于 sport_sign_record 唯一索引防重并与签到积分同事务提交，计算连续签到天数与阶梯奖励，
+ *       事务提交后更新 Redis BitMap 加速按月签到日历查询。
  * 所属层：service。
  * 被谁调用：SignController（POST/GET /sign-records）。
- * 依赖：Redis BitMap（yuedong:sign:{userId}:{yyyyMM}）、sport_sign_record 表（审计 + 位图回填）、PointsService（发积分）。
+ * 依赖：sport_sign_record 表（防重与回源）、Redis BitMap（yuedong:sign:{userId}:{yyyyMM}，读加速）、PointsService（发积分）。
  */
 package com.yuedong.points.service;
 
@@ -40,10 +41,7 @@ import java.util.List;
 @RequiredArgsConstructor
 public class SignService extends ServiceImpl<SignRecordMapper, SignRecord> {
 
-    // 月份后缀格式，与 RedisKeys.SIGN 拼成 yuedong:sign:{userId}:{yyyyMM}，按月分 key 便于控制生命周期。
     private static final DateTimeFormatter MONTH_FORMATTER = DateTimeFormatter.ofPattern("yyyyMM");
-
-    // 签到位图只服务当月签到与对账：保留 40 天（当月 + 跨月缓冲），不做长期归档。
     private static final Duration KEY_TTL = Duration.ofDays(RedisKeys.SIGN_TTL_DAYS);
 
     private final StringRedisTemplate redisTemplate;
@@ -138,11 +136,6 @@ public class SignService extends ServiceImpl<SignRecordMapper, SignRecord> {
         };
     }
 
-    /**
-     * 从网关透传的用户上下文取当前用户。
-     *
-     * @throws BizException 未登录（UNAUTHORIZED）
-     */
     private Long requireUser() {
         Long userId = UserContext.getUserId();
         if (userId == null) {

@@ -16,17 +16,12 @@ import org.springframework.web.filter.OncePerRequestFilter;
 import java.io.IOException;
 
 /**
- * 把网关注入的用户请求头写入 UserContext，并在请求结束后清理。
- *
- * <p>只信任网关清理并重新写入的 X-User-Id、X-Username、X-User-Role；
- * 业务服务端口不应直接对外暴露，否则客户端可以伪造这些请求头。</p>
+ * 读取网关注入的 {@code X-User-Id / X-Username / X-User-Role} 写入 {@link UserContext}，
+ * 并在请求结束后清理。业务服务端口不应直接对外暴露，防止客户端伪造这些请求头。
  */
 @Component
 public class UserContextFilter extends OncePerRequestFilter {
 
-    /**
-     * 读取用户请求头并绑定到当前线程，finally 中清理，防止线程复用导致上下文串号。
-     */
     @Override
     protected void doFilterInternal(HttpServletRequest request, HttpServletResponse response,
                                     FilterChain filterChain) throws ServletException, IOException {

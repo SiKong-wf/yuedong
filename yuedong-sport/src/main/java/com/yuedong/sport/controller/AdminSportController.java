@@ -17,10 +17,6 @@ import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 
-/**
- * 运动管理端控制器。
- * 路径前缀 /admin，所有接口都要求管理员身份（由网关保证）。
- */
 @RestController
 @RequestMapping("/admin")
 @RequiredArgsConstructor
@@ -28,10 +24,6 @@ public class AdminSportController {
 
     private final SportService sportService;
 
-    /**
-     * 分页查询全部用户的运动记录。
-     * HTTP：GET /admin/records/page，需管理员 token；支持按用户、我的运动、时间范围过滤。
-     */
     @GetMapping("/records/page")
     public R<PageDTO<SportRecordVO>> pageRecords(AdminRecordPageQuery query) {
         return R.ok(sportService.pageAdminRecords(query));

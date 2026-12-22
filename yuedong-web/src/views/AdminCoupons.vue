@@ -1,7 +1,8 @@
 <!--
   页面：优惠券管理（AdminCoupons）。
   路由：/admin/coupons（需要登录且角色为管理员，见 router.js）。
-  依赖接口：getAdminCoupons（券列表）、saveCoupon（创建）、issueCoupon（开始发放）、pauseCoupon（暂停发放）。
+  依赖接口：getAdminCoupons（券列表）、saveCoupon（创建）、preheatCoupon（独立预热）、
+  issueCoupon（启用发放）、reheatCoupon（校准预热）、pauseCoupon（暂停发放）。
 -->
 <template>
   <div>
@@ -120,9 +121,6 @@ import {
   ElInputNumber, ElMessage, ElOption, ElProgress, ElSelect, ElTable,
   ElTableColumn, ElTag
 } from 'element-plus'
-// 优惠券管理组件职责：创建优惠券并控制发放状态（开始发放 / 暂停）。
-// 关键状态：coupons（券列表）、form（创建表单：优惠类型、优惠值、总量、限领、有效天数、发放时段）、
-// dialogVisible/saving（弹窗与提交状态）。
 import { computed, onMounted, reactive, ref } from 'vue'
 import { getAdminCoupons, issueCoupon, pauseCoupon, preheatCoupon, reheatCoupon, saveCoupon } from '../api'
 
@@ -145,12 +143,11 @@ const form = reactive({
   issueEndTime: ''
 })
 
-// 金额格式化：分转元
 function yuan(fen) {
   return ((fen || 0) / 100).toFixed(2)
 }
 
-// 优惠券规则文案：discountType 1 无门槛、2 折扣
+// discountType: 1 无门槛，2 折扣
 function couponText(c) {
   if (c.discountType === 1) return `无门槛减 ¥${yuan(c.discountValue)}`
   if (c.discountType === 2) return `${c.discountValue / 10} 折`
@@ -166,17 +163,14 @@ function issuePercent(coupon) {
   return Math.min(100, Math.round(((coupon.issueNum || 0) / coupon.totalNum) * 100))
 }
 
-// 券状态文案映射：1 待发放、2 已启用、3 暂停、4 已结束
 function statusText(value) {
   return { 1: '待发放', 2: '已启用', 3: '暂停', 4: '已结束' }[value] || '-'
 }
 
-// 券状态标签颜色：已启用绿色、暂停红色、待发放橙色，其余灰色
 function statusType(value) {
   return { 2: 'success', 3: 'danger', 1: 'warning' }[value] || 'info'
 }
 
-// 重置创建表单为默认值
 function reset() {
   form.name = ''
   form.discountType = 1
@@ -188,19 +182,16 @@ function reset() {
   form.issueEndTime = ''
 }
 
-// 打开新增弹窗
 function openCreate() {
   reset()
   dialogVisible.value = true
 }
 
-// 加载全部优惠券（数量较少，未做分页）
 async function load() {
   coupons.value = await getAdminCoupons()
 }
 
-// 创建优惠券：折扣类型（discountType = 2）的 discountValue 原样提交（如 80 表示 8 折），
-// 无门槛券（discountType = 1）由元换算为分；创建后状态置为 2（已启用），时间留空提交 null
+// 折扣券（type=2）直接传折率（如 80=8 折），无门槛券（type=1）由元转分；默认以已启用（status=2）创建
 async function submit() {
   saving.value = true
   try {

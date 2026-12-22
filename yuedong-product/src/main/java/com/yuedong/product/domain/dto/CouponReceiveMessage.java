@@ -12,9 +12,6 @@ import lombok.NoArgsConstructor;
 
 import java.time.LocalDateTime;
 
-/**
- * 优惠券异步领取消息。
- */
 @Data
 @Builder
 @NoArgsConstructor

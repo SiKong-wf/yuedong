@@ -16,24 +16,17 @@ import org.springframework.web.bind.annotation.RequestParam;
 import java.util.List;
 
 /**
- * yuedong-user 服务的 Feign 客户端。
- *
- * <p>contextId 用于区分同一服务的多个 Feign 客户端，fallbackFactory 在用户服务不可用时降级。
- * 调用的是内部接口，返回裸 List 而非统一返回体 R，且必须传入内部 token 做服务间鉴权。</p>
+ * 内部接口直接返回裸 {@link List}（而非统一返回体 R），调用时须传入服务间令牌；
+ * 用户服务不可用时由 {@link UserClientFallbackFactory} 降级为空列表。
  */
 @FeignClient(name = "yuedong-user", contextId = "userClient",
         fallbackFactory = UserClientFallbackFactory.class)
 public interface UserClient {
 
     /**
-     * 按用户 ID 批量查询用户简要信息。
+     * 批量查询用户简要信息；缺失用户会被略过（返回条数可能少于入参），降级时返回空列表。
      *
-     * <p>HTTP：GET /internal/users?ids=...；请求头 X-Internal-Token 由调用方从配置读取后传入。
-     * 用户不存在时返回列表可能少于请求的 ID 数量。</p>
-     *
-     * @param ids           用户 ID 列表
-     * @param internalToken 服务间内部令牌，对应 yuedong.internal.token 配置
-     * @return 用户简要信息列表，降级时为空列表
+     * @param internalToken 服务间内部令牌（对应 {@code yuedong.internal.token} 配置）
      */
     @GetMapping("/internal/users")
     List<UserBriefDTO> listByIds(@RequestParam("ids") List<Long> ids,

@@ -13,10 +13,7 @@ import jakarta.validation.constraints.NotNull;
 import lombok.Data;
 
 /**
- * 商品表单入参。
- *
- * <p>字段含义：categoryId 分类；name 名称；price 单价（分）；stock 初始库存（仅新增生效，编辑走独立增量调库存接口）；
- * coverUrl 封面；detail 详情；status 上架状态，默认 1。</p>
+ * price 单位为分；stock 仅新增时生效（编辑需走独立增量调库存接口）；status：0 下架 / 1 上架，默认 1。
  */
 @Data
 public class ProductFormDTO {

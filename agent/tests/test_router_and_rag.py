@@ -14,7 +14,7 @@ from evals.run_eval import evaluate_rag, evaluate_routing
 
 
 def test_multiturn_shop_coreference_routing_and_topic_exit(user_identity: UserIdentity):
-    """复现评审文档第 5 页多轮省略指代场景，并验证切话题后自动退出商城挂载。"""
+    """验证多轮省略指代场景下的商城工具挂载与候选商品解析，以及切换话题后自动退出挂载。"""
     task_state = {
         "activeDomain": "shop",
         "updatedAtSeq": 2,

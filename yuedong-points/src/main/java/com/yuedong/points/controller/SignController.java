@@ -19,10 +19,8 @@ import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
 /**
- * 签到控制器，统一前缀 {@code /sign-records}（对外为 {@code /api/sign-records}）。
- *
- * <p>鉴权：两个接口都需登录，用户身份由网关注入的 {@code X-User-Id} 提供；
- * 重复签到不返回 5xx，而是由 SignService 抛 {@code SIGN_DUPLICATE} 业务异常，前端据此提示。
+ * 鉴权：两个接口均需登录（用户身份来自网关注入的 {@code X-User-Id}）；
+ * 重复签到由 SignService 抛 {@code SIGN_DUPLICATE} 业务异常，而非 5xx。
  */
 @RestController
 @RequestMapping("/sign-records")
@@ -31,21 +29,11 @@ public class SignController {
 
     private final SignService signService;
 
-    /**
-     * POST /sign-records：执行今日签到。
-     *
-     * @return {@code R<SignResultVO>}，含连续天数、基础分、奖励分与合计分
-     */
     @PostMapping
     public R<SignResultVO> sign() {
         return R.ok(signService.sign());
     }
 
-    /**
-     * GET /sign-records?month=yyyy-MM：查询指定月份签到日历，month 缺省为当前月。
-     *
-     * @return {@code R<SignRecordVO>}，含已签到日期列表与连续签到天数
-     */
     @GetMapping
     public R<SignRecordVO> query(@RequestParam(value = "month", required = false) String month) {
         return R.ok(signService.query(month));

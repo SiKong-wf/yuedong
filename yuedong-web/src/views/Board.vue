@@ -74,9 +74,6 @@
 
 <script setup>
 import { ElOption, ElPagination, ElSelect, ElTable, ElTableColumn } from 'element-plus'
-// 赛季总榜组件职责：按赛季分页展示总分榜，并在登录时显示我的排名与赛季积分。
-// 关键状态：seasons（赛季列表）、seasonId（当前选中赛季，空表示默认赛季）、
-// board（榜单数据，含 list/total 与 myRank/myPoints）、page（分页参数）。
 import { computed, onMounted, reactive, ref } from 'vue'
 import { getBoard, getMyRank, getSeasons } from '../api'
 import { useAuthStore } from '../store'
@@ -94,7 +91,7 @@ function initial(name) {
   return (name || '?').trim().charAt(0).toUpperCase()
 }
 
-// 给表格行加类名：当前登录用户所在行高亮（样式由全局 my-row 定义）
+// 当前登录用户行高亮，样式定义在全局 styles.css 的 .my-row
 function rowClass({ row }) {
   return row.userId === auth.user?.id ? 'my-row' : ''
 }
@@ -118,7 +115,7 @@ async function load() {
   }
 }
 
-// 初始化：加载赛季列表，优先选中进行中（status === 1）的赛季，否则取第一个，再加载榜单
+// seasonId 留空由后端决定默认赛季，load() 完成后再回填下拉框选中值
 onMounted(async () => {
   seasons.value = await getSeasons()
   seasonId.value = undefined

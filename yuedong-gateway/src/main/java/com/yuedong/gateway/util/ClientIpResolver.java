@@ -16,20 +16,15 @@ import java.util.ArrayList;
 import java.util.List;
 
 /**
- * 可信客户端 IP 解析器。
- *
- * <p>仅当 TCP 直连来源（RemoteAddress）命中受信任代理名单时，才解析反向代理透传的
+ * 仅当 TCP 直连来源（RemoteAddress）命中受信任代理名单时，才解析反向代理透传的
  * {@code X-Forwarded-For}（从右往左跳过可信代理，防止客户端在左侧伪造假 IP）或 {@code X-Real-IP}；
- * 否则直接返回直连地址，彻底杜绝通过伪造请求头绕过限流。</p>
+ * 否则直接返回直连地址，杜绝通过伪造请求头绕过限流。
  */
 public final class ClientIpResolver {
 
     private ClientIpResolver() {
     }
 
-    /**
-     * 解析真实客户端 IP。
-     */
     public static String resolve(ServerHttpRequest request, List<String> trustedProxies) {
         String remoteIp = extractRemoteIp(request);
         if (!matchesAny(remoteIp, trustedProxies)) {
@@ -65,9 +60,6 @@ public final class ClientIpResolver {
         return remoteIp;
     }
 
-    /**
-     * 提取直连对端 IP。
-     */
     public static String extractRemoteIp(ServerHttpRequest request) {
         InetSocketAddress address = request.getRemoteAddress();
         if (address == null) {

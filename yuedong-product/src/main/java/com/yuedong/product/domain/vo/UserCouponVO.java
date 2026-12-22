@@ -15,11 +15,8 @@ import lombok.Data;
 import java.time.LocalDateTime;
 
 /**
- * 我的优惠券展示对象。
- *
- * <p>字段含义：id 用户券 id（下单时传 userCouponId 就用这个值）；couponId 券模板 id；
- * name/discountType/discountValue 来自券模板；
- * termBeginTime/termEndTime 本张券的有效期；status 券状态（1 未使用 / 2 已使用 / 3 已过期）。</p>
+ * id 为用户券主键（下单时作为 userCouponId 传入）；discountType：1 无门槛 / 2 折扣；
+ * status：1 未使用 / 2 已使用 / 3 已过期。
  */
 @Data
 public class UserCouponVO {

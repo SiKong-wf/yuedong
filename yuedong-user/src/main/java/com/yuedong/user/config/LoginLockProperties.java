@@ -21,23 +21,14 @@ import org.springframework.stereotype.Component;
 @ConfigurationProperties(prefix = "yuedong.login-lock")
 public class LoginLockProperties {
 
-    /**
-     * 是否启用按用户名失败锁定。
-     */
     private boolean enabled = true;
 
-    /**
-     * 允许连续失败的最大次数，达到该次数立即锁定账号。
-     */
+    /** 允许连续失败的最大次数，达到后立即锁定账号。 */
     private int maxAttempts = 5;
 
-    /**
-     * 连续失败计数统计窗口（分钟）。
-     */
+    /** 连续失败计数统计窗口（分钟）。 */
     private long failWindowMinutes = 10L;
 
-    /**
-     * 触发锁定后的临时锁定时长（分钟）。
-     */
+    /** 触发锁定后的临时锁定时长（分钟）。 */
     private long lockMinutes = 10L;
 }

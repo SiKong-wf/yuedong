@@ -11,9 +11,7 @@ import lombok.Data;
 import lombok.EqualsAndHashCode;
 
 /**
- * 管理端用户分页查询参数。
- * 字段：keyword 同时模糊匹配用户名与昵称；role 角色（USER/ADMIN）；status 状态（0 禁用、1 启用）。
- * 所有过滤字段可空，为空时不参与过滤。
+ * keyword 同时模糊匹配用户名与昵称；role（USER/ADMIN）；status（0 禁用、1 启用）；均为空时不参与过滤。
  */
 @Data
 @EqualsAndHashCode(callSuper = true)

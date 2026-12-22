@@ -38,24 +38,20 @@ import java.util.UUID;
 import java.util.stream.Collectors;
 
 /**
- * 运动服务。
  * 记录只保存“谁、什么运动、多久、何时提交”，积分由积分服务消费事件后按时长计算。
  */
 @Service
 @RequiredArgsConstructor
 public class SportService extends ServiceImpl<SportRecordMapper, SportRecord> {
 
-    /** 单次运动时长上限：6 小时。 */
     private static final int MAX_DURATION_SEC = 6 * 3600;
 
     private final UserSportMapper userSportMapper;
     private final SportEventOutbox eventOutbox;
 
     /**
-     * 提交运动记录：校验时长与运动归属 -> 落库 -> 事务提交后发送计分事件。
-     * 事务边界：记录落库与事件注册在同一事务内，事件在 afterCommit 阶段才发送，避免回滚后误发。
-     *
-     * @return 新记录 id
+     * 提交运动记录：校验时长、对自定义运动加行锁并校验 requestId 幂等，
+     * 同事务写入记录、幂等台账与发件箱计分事件（由 OutboxTask 异步投递）。
      */
     @Transactional
     public Long createRecord(SportRecordFormDTO dto) {
@@ -104,9 +100,6 @@ public class SportService extends ServiceImpl<SportRecordMapper, SportRecord> {
         return record.getId();
     }
 
-    /**
-     * 分页查询当前用户的运动记录，按提交时间倒序；查询条件为空时不参与过滤。
-     */
     public PageDTO<SportRecordVO> pageMyRecords(SportRecordPageQuery query) {
         Long userId = requireUser();
         Page<SportRecord> page = new Page<>(query.pageNo(), query.pageSize());
@@ -121,10 +114,7 @@ public class SportService extends ServiceImpl<SportRecordMapper, SportRecord> {
         return toPageDTO(page);
     }
 
-    /**
-     * 查询本人记录详情。
-     * 查询条件同时带 id 与当前用户 id，非本人记录按“不存在”处理，避免越权读取。
-     */
+    /** 非本人记录按“不存在”处理，避免越权读取。 */
     public SportRecordVO detail(Long id) {
         Long userId = requireUser();
         SportRecord record = lambdaQuery()
@@ -138,7 +128,7 @@ public class SportService extends ServiceImpl<SportRecordMapper, SportRecord> {
     }
 
     /**
-     * 删除本人运动记录：物理删除，并在事务提交后通知积分服务扣回该记录产生的积分。
+     * 物理删除本人运动记录，并同事务写入失效事件到发件箱，异步通知积分服务扣回对应积分。
      */
     @Transactional
     public void deleteMyRecord(Long id) {
@@ -162,10 +152,7 @@ public class SportService extends ServiceImpl<SportRecordMapper, SportRecord> {
                 .build());
     }
 
-    /**
-     * 管理端分页查询全部用户的运动记录，按提交时间倒序。
-     * 注意：不加用户隔离，调用方必须是管理员（由网关 /api/admin/** 角色校验保证）。
-     */
+    /** 不加用户隔离，调用方必须是管理员（由网关 /api/admin/** 角色校验保证）。 */
     public PageDTO<SportRecordVO> pageAdminRecords(AdminRecordPageQuery query) {
         Page<SportRecord> page = new Page<>(query.pageNo(), query.pageSize());
         lambdaQuery()
@@ -179,10 +166,6 @@ public class SportService extends ServiceImpl<SportRecordMapper, SportRecord> {
         return toPageDTO(page);
     }
 
-    /**
-     * 取当前登录用户 id，未登录直接抛 401。
-     * 身份来源于网关解析 JWT 后写入的 X-User-Id 请求头。
-     */
     private Long requireUser() {
         Long userId = UserContext.getUserId();
         if (userId == null) {
@@ -191,9 +174,6 @@ public class SportService extends ServiceImpl<SportRecordMapper, SportRecord> {
         return userId;
     }
 
-    /**
-     * 分页结果转 PageDTO：一次性取自定义运动名映射，避免逐条查询。
-     */
     private PageDTO<SportRecordVO> toPageDTO(Page<SportRecord> page) {
         Map<Long, String> names = userSportNameMap(page.getRecords());
         List<SportRecordVO> list = page.getRecords().stream()
@@ -203,7 +183,7 @@ public class SportService extends ServiceImpl<SportRecordMapper, SportRecord> {
     }
 
     /**
-     * 构建自定义运动 id -> 名称的映射；已停用的也一并查出，保证历史记录仍显示原名。
+     * 批量构建自定义运动 id -> 名称映射；已停用的也一并查出，保证历史记录仍显示原名。
      */
     private Map<Long, String> userSportNameMap(List<SportRecord> records) {
         Set<Long> ids = records.stream()
@@ -217,9 +197,6 @@ public class SportService extends ServiceImpl<SportRecordMapper, SportRecord> {
                 .collect(Collectors.toMap(UserSport::getId, UserSport::getName, (a, b) -> a));
     }
 
-    /**
-     * 记录实体转视图对象：补齐运动名称，时长单位保持秒，提交时间直接取 createTime。
-     */
     private SportRecordVO toVO(SportRecord record, Map<Long, String> names) {
         SportRecordVO vo = new SportRecordVO();
         vo.setId(record.getId());

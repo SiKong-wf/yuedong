@@ -2,7 +2,7 @@
  * 职责：优惠券返回体，用于领券中心列表与后台券列表。
  * 所属层：vo（出参对象）
  * 被谁调用：UserCouponController（/user-coupons/available）、AdminCouponController（/admin/coupons/list）
- * 依赖：由 CouponService#toVO 从 Coupon 实体复制，领券中心额外填充 received 与 available
+ * 依赖：由 CouponService 组装，领券中心额外填充余量与当前用户领取资格字段
  */
 
 package com.yuedong.product.domain.vo;
@@ -15,12 +15,9 @@ import lombok.Data;
 import java.time.LocalDateTime;
 
 /**
- * 优惠券展示对象。
- *
- * <p>字段含义：name 券名；discountType 优惠类型（1 无门槛 / 2 折扣）；
- * discountValue 优惠值；termDays 有效天数；
- * issueBeginTime/issueEndTime 发放窗口；totalNum 总量；issueNum 已发放；userLimit 每人限领；
- * status 券状态；received 当前用户是否已领过（后台列表中为空）；available 是否还有余量可领。</p>
+ * discountType：1 无门槛 / 2 折扣；discountValue：无门槛为减免金额（分），折扣为折扣率；
+ * status：1 待发放 / 2 已启用 / 3 暂停 / 4 已结束；
+ * received、available、receivedCount、remainingLimit、canReceive、canUseNow 仅领券中心填充，后台列表中为空。
  */
 @Data
 public class CouponVO {

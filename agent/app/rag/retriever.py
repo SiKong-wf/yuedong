@@ -1,16 +1,19 @@
-"""混合知识检索引擎：Markdown 结构化分块 → BM25 + 语义向量双路召回 → RRF 融合 → 交叉特征精排。
+"""混合知识检索引擎：Markdown 结构化分块 → BM25 + 语义向量双路召回 → RRF 融合 → 交叉特征/精排。
 
-支持 5 种检索模式，便于线上运行与离线消融评测：
-- "legacy_bigram": 原版二级标题切分 + 相邻两字子串匹配（基线对照）
-- "bm25":          字段加权 Okapi BM25 稀疏检索（标题/小节/正文权重分离）
-- "vector":        语义概念投影 + IDF 加权余弦向量检索（零依赖本地可用）
-- "hybrid_rrf":    BM25 与语义向量并行召回，使用 RRF（k=60）融合排序
-- "hybrid_rerank": Hybrid RRF Top-K 召回 + 交叉特征精排过滤
+支持 7 种检索模式，便于线上运行与离线消融评测：
+- "legacy_bigram":     原版二级标题切分 + 相邻两字子串匹配（基线对照）
+- "bm25":              字段加权 Okapi BM25 稀疏检索（标题/小节/正文权重分离）
+- "vector":            本地 TF-IDF（可选概念投影）余弦向量检索（零依赖本地可用）
+- "hybrid_rrf":        BM25 与本地向量并行召回，使用 RRF（k=60）融合排序
+- "hybrid_rerank":     Hybrid RRF Top-K 召回 + 交叉特征精排过滤（默认模式）
+- "hybrid_bge_rerank": BM25 + 本地 BGE 稠密向量 + 条件触发本地 CrossEncoder 精排（缺库自动降级）
+- "hybrid_api_rerank": BM25 + 外部 Embedding API（磁盘缓存）+ 外部 Rerank API 精排（缺配置/超时自动降级）
 
-RAG P0 变更：
-- `tokenize_lexical` 改为「jieba 词元 + 单字补充」（纯 lcut 在 68 题上 R@1 反降，单字兜住域内长尾/同义错位）；
-- `search()` 追加绝对置信度拒答字段 `shouldRefuse / confidence / confidenceBasis / refuseReason / threshold`；
-- `debug_search()` 返回各阶段分数，供 `rag_debug` / 评测复现。
+核心设计要点：
+- `tokenize_lexical` 采用「jieba 词元 + 单字补充」（纯 lcut 在 68 题上 R@1 反降，单字兜住域内长尾/同义错位）；
+- `search()` 返回绝对置信度拒答字段 `shouldRefuse / confidence / confidenceBasis / refuseReason / threshold`，
+  并前置确定性医疗/处方药意图门控（`check_out_of_scope_intent`）；
+- 超长小节按子标题/段落带重叠切分（防截断丢尾）；`debug_search()` 返回各阶段分数供 `rag_debug` 复现。
 """
 
 from __future__ import annotations
@@ -38,7 +41,8 @@ CONFIDENCE_BM25_WEIGHT = 0.25
 # 原始 BM25 饱和常数：raw / (raw + K)，K 越大需要更高的原始匹配度才能拿满
 BM25_SATURATION_K = 8.0
 
-# 条件精排：两路 top1 不一致或 top1-top2 分差小于该值才触发；只对前 5 条打分
+# 本地条件精排（hybrid_bge_rerank）：两路 top1 不一致或 top1-top2 分差小于阈值时，对前 RERANK_POOL_SIZE 条打分；
+# 外部 API 模式（hybrid_api_rerank）直接对前 API_RERANK_POOL_SIZE 条调用远端 Rerank API
 RERANK_MARGIN_THRESHOLD = 0.05
 RERANK_POOL_SIZE = 5
 API_RERANK_POOL_SIZE = 6
@@ -88,7 +92,7 @@ _STOPWORDS = frozenset({
     "可以", "需要", "一般", "通常", "如果", "建议", "注意", "比较", "一下", "一些", "一个",
 })
 
-# 领域语义概念词典（用于同义改写/口语表达的语义空间对齐，显著改善零外部向量服务下的同义召回）
+# 可选领域概念词典（默认关闭 rag_use_concepts=False，扩库后易伤召回；保留用于离线消融对照）
 DOMAIN_CONCEPTS: dict[str, tuple[str, ...]] = {
     "concept:points_rule": ("积分", "计分", "算分", "攒分", "加分", "多少分", "几分", "10分钟", "十分钟", "满10"),
     "concept:points_cap": ("上限", "封顶", "最多", "100分", "一百分", "日上限", "不涨", "没涨", "不入账", "6小时"),

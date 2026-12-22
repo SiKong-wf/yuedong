@@ -1,10 +1,11 @@
 <!--
-  页面：悦动新一代 AI 运动教练（Assistant v2）。
+  页面：AI 运动教练（Assistant）。
+  路由：/assistant（需要登录，见 router.js；本页直接 fetch /agent/* 并手动附带 Bearer Token，不走 request.js）。
   核心能力：
-  - 零 Token 开场脉搏（GET /agent/pulse）：动态展示今日运动积分、连签进度、课表待办与智能快捷胶囊
-  - 端到端真流式对话（POST /agent/chat/stream）：逐字流式输出 + 轻写回执胶囊（notice）+ L2 确认卡（action_card）
-  - 四层会话隔离：单会话无痕提问开关（incognito）
-  - 三栏透明教练档案夹抽屉：健康红线（HEALTH.md + 待确认提案）、本周课表（PLAN.md + 打卡进度条）、教练手记（notes/ + retired/ 一键捞回）
+  - 开场脉搏（GET /agent/pulse）：展示今日运动积分、连签进度、课表待办与快捷胶囊
+  - 流式对话（POST /agent/chat/stream）：逐字 SSE 输出、工具调用轨迹、轻写回执胶囊（notice）、L2 确认卡（POST /agent/actions/:id/confirm）与回复反馈（/feedback）
+  - 会话控制：单会话无痕开关（PATCH /agent/conversations/:id）与手动上下文压缩（POST /agent/conversations/:id/compact）
+  - 三栏教练档案夹抽屉：健康红线（HEALTH.md + 待确认提案）、本周课表（PLAN.md + 打卡进度）、教练手记（notes/ + retired/ 恢复）
 -->
 <template>
   <div class="coach-page">
@@ -213,7 +214,6 @@
                 </div>
               </div>
 
-              <!-- 回复操作栏：复制 / 点赞 / 踩 -->
               <div v-if="msg.role === 'assistant' && msg.content && !isStreaming(msg, index)" class="ai-actions">
                 <button type="button" class="ai-action" title="复制" @click="copyMessage(msg)">
                   <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
@@ -484,6 +484,7 @@ const activeNotes = ref([])
 const retiredNotes = ref([])
 
 let controller = null
+// 递增版本号，用于丢弃切换会话或中断流后才到达的过期异步结果
 let viewVersion = 0
 const switchingMode = ref(false)
 const compacting = ref(false)
@@ -541,7 +542,7 @@ function cardStatusLabel(status) {
   }[status] || status
 }
 
-// 毫秒 -> 「5m47s」/「47s」，与 WorkBuddy 状态行同款写法
+// 毫秒格式化为「5m47s」/「47s」
 function formatDuration(ms) {
   const value = Number(ms)
   if (!Number.isFinite(value) || value <= 0) return ''
@@ -600,7 +601,7 @@ async function copyMessage(msg) {
   }
 }
 
-// 点赞 / 踩：再次点击同一按钮即取消，状态落库到会话反馈文件
+// 点赞 / 踩：再次点击取消；先乐观更新，请求失败再回滚
 async function sendFeedback(msg, rating) {
   if (!activeId.value || !msg.id) {
     ElMessage.warning('这条回复暂不支持反馈')
@@ -869,7 +870,7 @@ async function send() {
         const errBody = await response.json()
         detail = errBody.detail || detail
       } catch {
-        // ignore
+        // 非 JSON 错误响应时保留默认 HTTP 状态提示
       }
       throw new Error(detail)
     }
@@ -884,6 +885,7 @@ async function send() {
       if (done) break
       buffer += decoder.decode(value, { stream: true })
       const blocks = buffer.split('\n\n')
+      // 保留末尾未以空行结束的不完整帧，等下一个 chunk 拼全后再解析
       buffer = blocks.pop() || ''
 
       for (const block of blocks) {
@@ -1466,7 +1468,7 @@ onMounted(() => {
   line-height: 1.75;
 }
 
-/* AI 回复不再套气泡底色，直接落在纸面上；用户消息保留深绿气泡 */
+/* AI 回复直接落在纸面上，仅用户消息使用深绿气泡 */
 .message-row.user .bubble {
   padding: 11px 16px;
   background: var(--color-primary);
@@ -1532,10 +1534,7 @@ onMounted(() => {
   font-size: 11px;
 }
 
-/* --------------------------------------------------------------------------
-   L2 确认卡：整体收进悦动暖色纸面，只用「左侧色条 + 状态胶囊」表达状态，
-   不再出现绿边 + 橙标签 + 冷灰详情区的三色撞车。
-   -------------------------------------------------------------------------- */
+/* L2 确认卡：使用「左侧色条 + 状态胶囊」表达状态 */
 .action-cards {
   margin-top: 14px;
   display: flex;

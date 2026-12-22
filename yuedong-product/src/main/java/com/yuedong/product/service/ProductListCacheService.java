@@ -1,8 +1,8 @@
 /*
- * 职责：分类商品列表缓存，负责逻辑过期判断、旧值返回、冷启动回填与 Redisson 异步重建。
+ * 职责：分类商品列表两级缓存（Caffeine L1 + Redis 逻辑过期），负责旧值返回、冷启动 SingleFlight 回填与 Redisson 异步重建。
  * 所属层：service（缓存组件）
- * 被谁调用：ProductService 的前台分类商品分页查询、商品/订单写路径缓存失效
- * 依赖：StringRedisTemplate、ObjectMapper、RedissonClient、ProductMapper、ProductCategoryMapper、有界异步执行器
+ * 被谁调用：ProductService（前台分类分页查询、商品写路径失效）、OrderService（库存变更后失效）
+ * 依赖：StringRedisTemplate、ObjectMapper、RedissonClient、ProductMapper、ProductCategoryMapper、cacheRebuildExecutor
  */
 
 package com.yuedong.product.service;
@@ -36,10 +36,8 @@ import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 
 /**
- * 分类商品列表缓存。
- *
- * <p>每个分类缓存一份完整上架商品数组，Key 为 yuedong:product:category:{categoryId}。
- * 逻辑过期后立即返回旧值并异步重建；Redisson 分布式锁保证多 JVM 下只有一个线程回源 MySQL。</p>
+ * 每个分类缓存一份完整上架商品数组，Key 为 yuedong:product:category:{categoryId}。
+ * 逻辑过期后立即返回旧值并异步重建；Redisson 分布式锁保证多 JVM 下只有一个线程回源 MySQL。
  *
  * <p>关键约束：缓存只用于前台分类商品列表展示，不参与下单价格校验和库存扣减；
  * MySQL 始终是权威数据源。</p>
@@ -60,13 +58,11 @@ public class ProductListCacheService {
     private final ProductCategoryMapper categoryMapper;
     private final Executor cacheRebuildExecutor;
 
-    /**
-     * 本 JVM 内避免同一分类重复提交异步任务；跨 JVM 由 Redisson 锁保证只有一个重建任务执行。
-     */
     private static final int MAX_CACHED_PRODUCTS = 500;
     private final Cache<Long, Boolean> pagedCategories = Caffeine.newBuilder()
             .maximumSize(1_000).expireAfterWrite(Duration.ofMinutes(1)).build();
     private final SingleFlight<List<ProductVO>> coldLoads = new SingleFlight<>();
+    /** 本 JVM 内避免同一分类重复提交异步任务；跨 JVM 由 Redisson 锁保证只有一个重建任务执行。 */
     private final Set<Long> rebuildingCategories = ConcurrentHashMap.newKeySet();
     /** 分类商品列表本地缓存（TTL 5 秒，减少逻辑过期缓存的高频 JSON 反序列化开销）。 */
     private final Cache<Long, List<ProductVO>> localListCache = Caffeine.newBuilder()
@@ -90,12 +86,9 @@ public class ProductListCacheService {
     }
 
     /**
-     * 获取分类下全部上架商品。
-     *
-     * <p>新鲜缓存直接返回；逻辑过期时返回旧值并异步重建；缓存不存在时同步回源 MySQL 并回填，
-     * 避免冷启动时当前请求和异步任务重复查询数据库。</p>
+     * 获取分类下全部上架商品：新鲜缓存直接返回；逻辑过期时返回旧值并异步重建；
+     * 缓存缺失时通过 SingleFlight 同步回源并回填；商品数超过缓存上限返回 null，由调用方降级数据库分页（空列表仍表示空分类）。
      */
-    // 超过缓存上限返回 null，调用方走数据库分页，空列表仍表示空分类。
     public List<ProductVO> getCategoryProducts(Long categoryId) {
         if (pagedCategories.getIfPresent(categoryId) != null) return null;
         List<ProductVO> local = localListCache.getIfPresent(categoryId);
@@ -158,7 +151,7 @@ public class ProductListCacheService {
         }
 
         try {
-            // 双重检查，避免等待期间其他线程已经完成重建
+            // 锁内双重检查：若异步提交到获锁期间其他节点已完成刷新则直接跳过
             CategoryProductCache existing = readCache(categoryKey(categoryId));
             if (existing != null && existing.getExpireAt() > System.currentTimeMillis()) {
                 return;

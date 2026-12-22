@@ -15,10 +15,7 @@ import java.time.LocalDate;
 import java.time.LocalDateTime;
 
 /**
- * 运动记录失效事件。
- *
- * <p>字段统一说明：eventId 事件唯一标识；recordId 被作废的运动记录 ID（消费端据此找到原积分并幂等扣回）；
- * userId 用户 ID；bizDate 原业务日期；reason 作废原因；occurredAt 事件产生时间。</p>
+ * 消费端以 {@code sport:{recordId}} 关联原积分记录并幂等扣回，{@code bizDate} 为原运动记录业务日期。
  */
 @Data
 @Builder

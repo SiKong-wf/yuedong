@@ -11,17 +11,11 @@ import org.springframework.boot.autoconfigure.SpringBootApplication;
 import org.springframework.cloud.client.discovery.EnableDiscoveryClient;
 
 /**
- * 网关服务启动类。
- *
- * <p>@EnableDiscoveryClient 从 Nacos 拉取下游服务实例，配合 application.yml 中的 lb:// 路由转发；
- * scanBasePackages 限定为 com.yuedong.gateway，只加载本模块组件。</p>
+ * 限定 {@code scanBasePackages} 仅扫描网关模块，避免加载 {@code yuedong-common} 中的 Servlet 组件。
  */
 @EnableDiscoveryClient
 @SpringBootApplication(scanBasePackages = "com.yuedong.gateway")
 public class GatewayApplication {
-    /**
-     * 启动网关应用。
-     */
     public static void main(String[] args) {
         java.util.TimeZone.setDefault(java.util.TimeZone.getTimeZone("Asia/Shanghai"));
         SpringApplication.run(GatewayApplication.class, args);

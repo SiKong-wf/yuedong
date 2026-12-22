@@ -9,10 +9,7 @@ package com.yuedong.user.domain.dto;
 import jakarta.validation.constraints.Size;
 import lombok.Data;
 
-/**
- * 修改资料请求参数。
- * 字段：nickname 昵称，最长 30 个字符，且不能为空白。
- */
+/** nickname 不能为空白，由服务端去首尾空白后校验。 */
 @Data
 public class UpdateProfileDTO {
     @Size(max = 30, message = "昵称不能超过30个字符")

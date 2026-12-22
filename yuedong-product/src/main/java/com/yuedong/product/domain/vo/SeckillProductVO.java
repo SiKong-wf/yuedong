@@ -12,7 +12,7 @@ import lombok.Data;
 import java.time.LocalDateTime;
 
 /**
- * 秒杀活动视图对象。
+ * originalPrice、seckillPrice 单位均为分；status：0 未上线 / 1 进行中 / 2 已结束；myBought 仅已登录时填充。
  */
 @Data
 public class SeckillProductVO {

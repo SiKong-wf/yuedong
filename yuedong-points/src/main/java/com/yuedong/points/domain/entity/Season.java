@@ -15,15 +15,10 @@ import lombok.Data;
 import java.time.LocalDate;
 
 /**
- * 赛季。
+ * {@code status}：0 未开始、1 进行中、2 已结束；自动创建时 {@code name} 为「yyyy年MM月赛季」。
  *
- * <p>字段说明：id 主键；name 赛季名称（唯一，自动创建时为「yyyy年MM月赛季」）；
- * beginDate/endDate 起止日期；status 状态（0 未开始、1 进行中、2 已结束）。
- *
- * <p>约束：按业务日期匹配非重叠区间，提前关闭当日优先选择新赛季。
- *
- * <p>说明：表上不设 create_time / update_time——赛季周期由 beginDate/endDate 表达，
- * 起止日期本身就是「何时生效」的答案，再存一份创建时间没有额外信息。
+ * <p>按业务日期匹配非重叠区间，提前关闭当日优先选择新赛季。
+ * 表上不设 create_time / update_time：起止日期本身已表达生效周期。
  */
 @Data
 @TableName("sport_season")

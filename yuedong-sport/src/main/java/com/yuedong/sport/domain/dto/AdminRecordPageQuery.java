@@ -13,11 +13,7 @@ import org.springframework.format.annotation.DateTimeFormat;
 
 import java.time.LocalDateTime;
 
-/**
- * 管理端记录分页查询参数。
- * 字段：userId 指定用户；userSportId 指定我的运动；beginTime/endTime 按提交时间过滤。
- * 所有字段可空，为空时不参与过滤。
- */
+/** beginTime/endTime 按提交时间过滤，所有过滤字段可空。 */
 @Data
 @EqualsAndHashCode(callSuper = true)
 public class AdminRecordPageQuery extends PageQuery {

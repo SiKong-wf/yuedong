@@ -30,18 +30,12 @@ public class PointsMqListener {
 
     private final PointsService pointsService;
 
-    /**
-     * 消费「运动记录创建」事件，进入积分加分流程。
-     */
     @RabbitListener(queues = RabbitConfig.CREATED_QUEUE)
     public void onSportRecordCreated(SportRecordCreatedEvent event) {
         log.info("收到运动记录积分事件：{}", event);
         pointsService.handleCreated(event);
     }
 
-    /**
-     * 消费「运动记录失效」事件（删除/审核驳回等），进入积分扣回流程。
-     */
     @RabbitListener(queues = RabbitConfig.INVALIDATED_QUEUE)
     public void onSportRecordInvalidated(SportRecordInvalidatedEvent event) {
         log.info("收到运动记录失效事件：{}", event);
