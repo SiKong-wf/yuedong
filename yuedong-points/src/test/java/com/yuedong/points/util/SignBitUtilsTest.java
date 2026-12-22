@@ -9,9 +9,15 @@ package com.yuedong.points.util;
 
 import org.junit.jupiter.api.Test;
 
+import java.time.Instant;
+import java.time.YearMonth;
+import java.time.ZoneId;
+import java.time.ZonedDateTime;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
  * 覆盖 30 天字段下「1 号对应最高位、低位数连续签到」两条核心约定。
@@ -79,5 +85,40 @@ class SignBitUtilsTest {
     void missingDaysShouldBeEmptyWhenConsistent() {
         int bits = (1 << 3) - 1;
         assertEquals(List.of(), SignBitUtils.missingDays(bits, 3, List.of(1, 2, 3)));
+    }
+
+    @Test
+    void monthBitMapExpireAtShouldTargetNextMonthFirstAtSixWithJitter() {
+        ZoneId shanghai = ZoneId.of("Asia/Shanghai");
+        // 跨年大月（12 月 31 天 -> 次年 1 月 1 号 06:00 + 300s）
+        Instant decExpire = SignBitUtils.monthBitMapExpireAt(YearMonth.of(2026, 12), shanghai, 300);
+        assertEquals(ZonedDateTime.of(2027, 1, 1, 6, 5, 0, 0, shanghai).toInstant(), decExpire);
+
+        // 闰年 2 月（29 天 -> 3 月 1 号 06:00）
+        Instant leapFebExpire = SignBitUtils.monthBitMapExpireAt(YearMonth.of(2024, 2), shanghai, 0);
+        assertEquals(ZonedDateTime.of(2024, 3, 1, 6, 0, 0, 0, shanghai).toInstant(), leapFebExpire);
+
+        // 平年 2 月（28 天 -> 3 月 1 号 06:00）与小月（30 天）
+        Instant normalFebExpire = SignBitUtils.monthBitMapExpireAt(YearMonth.of(2026, 2), shanghai, 120);
+        assertEquals(ZonedDateTime.of(2026, 3, 1, 6, 2, 0, 0, shanghai).toInstant(), normalFebExpire);
+
+        // 抖动越界保护：负数归零，超过上限截断到 7199s（07:59:59）
+        Instant negJitter = SignBitUtils.monthBitMapExpireAt(YearMonth.of(2026, 4), shanghai, -10);
+        assertEquals(ZonedDateTime.of(2026, 5, 1, 6, 0, 0, 0, shanghai).toInstant(), negJitter);
+        Instant maxJitter = SignBitUtils.monthBitMapExpireAt(YearMonth.of(2026, 4), shanghai, 99999);
+        assertEquals(ZonedDateTime.of(2026, 5, 1, 7, 59, 59, 0, shanghai).toInstant(), maxJitter);
+    }
+
+    @Test
+    void monthBitMapExpireAtRandomShouldFallInsideTwoHourWindow() {
+        YearMonth month = YearMonth.of(2026, 12);
+        ZoneId zone = ZoneId.systemDefault();
+        Instant windowStart = ZonedDateTime.of(2027, 1, 1, 6, 0, 0, 0, zone).toInstant();
+        Instant windowEnd = ZonedDateTime.of(2027, 1, 1, 8, 0, 0, 0, zone).toInstant();
+        for (int i = 0; i < 50; i++) {
+            Instant expireAt = SignBitUtils.monthBitMapExpireAt(month);
+            assertFalse(expireAt.isBefore(windowStart), "过期时间不应早于次月 1 号 06:00");
+            assertTrue(expireAt.isBefore(windowEnd), "过期时间应早于次月 1 号 08:00");
+        }
     }
 }

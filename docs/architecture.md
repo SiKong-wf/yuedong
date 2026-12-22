@@ -84,7 +84,7 @@
 | `yuedong-points` | `BoardService#rebuildCurrentSeason` | 每日 `03:00` | `RedisLock (5m)` | 账本全量核对并原子 `RENAME` 重建当前赛季榜 |
 | `yuedong-points` | `SignReconcileService#reconcileDaily` | 每日 `03:20` | `RedisLock (10m)` | 游标扫描当月签到审计表，单向修补残缺 BitMap |
 | `yuedong-points` | `BoardArchiveService#archiveEndedSeasons` | 每日 `03:40` | `RedisLock (10m)` | 固化已结束赛季 Top 100 至 `sport_board`，关闭赛季并删旧 ZSet |
-| `yuedong-points` | `SignRecordCleanupService` | 每月 1 日凌晨 | 分批条件删除 | 清理历史月 `sport_sign_record`，控制表体积 |
+| `yuedong-points` | `SignRecordCleanupService#cleanupDaily` | 每日 `04:20` | `RedisLock (10m)` + 主键分批删 | 幂等清理早于本月 1 号的 `sport_sign_record`，控制热表在单月体量以内 |
 | `yuedong-product` | `PurchaseRecovery#recover` | 每 `1s` | 活动行锁（仅隔离消费/取消，不阻塞热路径） | 扫描超时在途 `pending`（>2m）与 `purchase_request.dirty=1`，经 `inventory_replace.lua` 按数据库绝对值并发安全校准秒杀/优惠券库存 |
 | `yuedong-product` | `SeckillService#closeExpiredActivities` | 每 `60s` | CAS (`1→2`) | 自动下线已过 `end_time` 秒杀活动并清缓存 |
 | `yuedong-product` | `CouponService#closeExpiredCoupons` | 每 `60s` | CAS (`2→4`) | 下线过期券模板并批量推进过期用户券为 `status=3` |

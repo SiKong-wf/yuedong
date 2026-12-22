@@ -25,7 +25,8 @@ public interface RedisKeys {
     // 日计数 key 由 Lua 脚本 add_points.lua 原子读改写，TTL 在脚本内统一设为 2 天。
     String DAILY_TOTAL = PREFIX + "points:daily:total:";
     String SIGN = PREFIX + "sign:";
-    // 签到位图保留天数：位图按月分 key，只需覆盖当月；留 40 天缓冲以跨过月末与次月初的查询。
-    // 与签到表的按月清理策略对齐——表只保留当月，位图也不再长期驻留。
-    long SIGN_TTL_DAYS = 40L;
+    // 签到位图按自然月精准过期：次月 1 号 06:00 起叠加 [0, 7200) 秒随机抖动（06:00~08:00 离散释放），
+    // 既保证 28~31 天全月及跨月凌晨对账/清理窗口不过期，又避免零点集中淘汰抖动与跨月冗余驻留。
+    int SIGN_EXPIRE_NEXT_MONTH_HOUR = 6;
+    long SIGN_EXPIRE_JITTER_SECONDS = 7200L;
 }

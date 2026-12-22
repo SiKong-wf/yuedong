@@ -3,13 +3,19 @@
  * 职责：把 Redis BITFIELD 读出的整月位图整数，解析为「已签到日期列表」或「连续签到天数」。
  * 所属层：util（无状态工具类）。
  * 被谁调用：SignService#query、SignReconcileService#repairBatch，以及单元测试 SignBitUtilsTest。
- * 依赖：无。
+ * 依赖：RedisKeys（自然月位图过期时刻常量）。
  */
 package com.yuedong.points.util;
 
+import com.yuedong.points.constants.RedisKeys;
+
+import java.time.Instant;
+import java.time.YearMonth;
+import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
+import java.util.concurrent.ThreadLocalRandom;
 
 /**
  * 签到 BitMap 的位序换算工具，纯函数、线程安全。
@@ -71,5 +77,28 @@ public final class SignBitUtils {
                 // 与 signedDays 保持同一套位序：day=1 位于字段最高位
                 .filter(day -> ((bits >>> (days - day)) & 1) == 0)
                 .toList();
+    }
+
+    /**
+     * 计算指定自然月签到位图的精准过期时刻：次月 1 号 06:00 + [0, 7200) 秒随机抖动（06:00~08:00 离散过期）。
+     *
+     * <p>相比固定 40 天 TTL，可避免月末写入导致旧月 key 冗余驻留到下下个月，同时通过随机抖动错开零点抢签与集中淘汰。
+     */
+    public static Instant monthBitMapExpireAt(YearMonth month) {
+        long jitter = ThreadLocalRandom.current().nextLong(RedisKeys.SIGN_EXPIRE_JITTER_SECONDS);
+        return monthBitMapExpireAt(month, ZoneId.systemDefault(), jitter);
+    }
+
+    /**
+     * 确定性重载：便于单元测试覆盖大小月、闰年、跨年与抖动边界。
+     */
+    public static Instant monthBitMapExpireAt(YearMonth month, ZoneId zone, long jitterSeconds) {
+        long boundedJitter = Math.max(0L, Math.min(jitterSeconds, RedisKeys.SIGN_EXPIRE_JITTER_SECONDS - 1));
+        return month.plusMonths(1)
+                .atDay(1)
+                .atTime(RedisKeys.SIGN_EXPIRE_NEXT_MONTH_HOUR, 0)
+                .atZone(zone)
+                .toInstant()
+                .plusSeconds(boundedJitter);
     }
 }

@@ -29,7 +29,6 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.util.StringUtils;
 
-import java.time.Duration;
 import java.time.LocalDate;
 import java.time.YearMonth;
 import java.time.format.DateTimeFormatter;
@@ -42,7 +41,6 @@ import java.util.List;
 public class SignService extends ServiceImpl<SignRecordMapper, SignRecord> {
 
     private static final DateTimeFormatter MONTH_FORMATTER = DateTimeFormatter.ofPattern("yyyyMM");
-    private static final Duration KEY_TTL = Duration.ofDays(RedisKeys.SIGN_TTL_DAYS);
 
     private final StringRedisTemplate redisTemplate;
     private final PointsService pointsService;
@@ -69,7 +67,7 @@ public class SignService extends ServiceImpl<SignRecordMapper, SignRecord> {
         String key = RedisKeys.SIGN + userId + ":" + month.format(MONTH_FORMATTER);
         TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
             @Override public void afterCommit() {
-                cacheDays(key, days);
+                cacheDays(key, month, days);
             }
         });
         return new SignResultVO(streak, 1, bonus, added);
@@ -82,11 +80,11 @@ public class SignService extends ServiceImpl<SignRecordMapper, SignRecord> {
                 .map(row -> row.getSignDate().getDayOfMonth()).toList();
     }
 
-    private void cacheDays(String key, List<Integer> days) {
+    private void cacheDays(String key, YearMonth month, List<Integer> days) {
         if (days.isEmpty()) return;
         try {
             for (int day : days) redisTemplate.opsForValue().setBit(key, day - 1L, true);
-            redisTemplate.expire(key, KEY_TTL);
+            redisTemplate.expireAt(key, SignBitUtils.monthBitMapExpireAt(month));
         } catch (RuntimeException e) {
             log.warn("签到位图更新失败，将由对账修复，key={}", key, e);
         }
@@ -107,7 +105,7 @@ public class SignService extends ServiceImpl<SignRecordMapper, SignRecord> {
         // 位图可能只写了一部分。今天尚未置位时，核对持久记录。
         if (bits == 0 || (ym.equals(YearMonth.from(today)) && (bits & (1 << (len - today.getDayOfMonth()))) == 0)) {
             List<Integer> days = persistedDays(userId, ym);
-            cacheDays(key, days);
+            cacheDays(key, ym, days);
             bits = 0;
             for (int day : days) bits |= 1 << (len - day);
         }

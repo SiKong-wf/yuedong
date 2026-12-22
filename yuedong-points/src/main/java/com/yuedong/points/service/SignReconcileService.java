@@ -39,7 +39,7 @@ import java.util.Map;
  * <ul>
  *   <li>只做单向修复（表 → 位图）：签到以 {@code sport_sign_record} 为持久化事实，位图仅作读加速，因此只补位图缺失位；</li>
  *   <li>按主键游标分批扫描，避免一次将当月全部记录装载进内存；</li>
- *   <li>补位后重设 TTL，防止对账产生永久键。</li>
+ *   <li>补位后重设自然月精准过期时刻（次月 1 号 06:00~08:00），防止对账产生永久键。</li>
  * </ul>
  */
 @Slf4j
@@ -48,7 +48,6 @@ import java.util.Map;
 public class SignReconcileService {
 
     private static final DateTimeFormatter MONTH_FORMATTER = DateTimeFormatter.ofPattern("yyyyMM");
-    private static final Duration KEY_TTL = Duration.ofDays(RedisKeys.SIGN_TTL_DAYS);
     private static final int BATCH_SIZE = 1000;
     private static final String RECONCILE_LOCK_KEY = RedisKeys.PREFIX + "lock:sign:reconcile";
     private static final Duration RECONCILE_LOCK_TTL = Duration.ofMinutes(10);
@@ -71,7 +70,7 @@ public class SignReconcileService {
     /**
      * 扫描当月签到记录并补齐位图缺失位（幂等）。
      *
-     * <p>窗口限定当月：签到表本身只保留当月（由 SignRecordCleanupService 每月清理），
+     * <p>窗口限定当月：签到表本身只保留当月（由 SignRecordCleanupService 每日 04:20 清理历史月），
      * 扫描量不随历史数据增长。
      */
     public void reconcile() {
@@ -131,7 +130,7 @@ public class SignReconcileService {
                 for (Integer day : missing) {
                     redisTemplate.opsForValue().setBit(key, day - 1L, true);
                 }
-                redisTemplate.expire(key, KEY_TTL);
+                redisTemplate.expireAt(key, SignBitUtils.monthBitMapExpireAt(month));
                 log.debug("签到位图与记录不一致，已补位：userId={}, month={}, missing={}",
                         userEntry.getKey(), month, missing);
                 keys++;

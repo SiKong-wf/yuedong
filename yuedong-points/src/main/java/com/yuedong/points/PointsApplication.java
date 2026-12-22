@@ -21,7 +21,7 @@ import org.springframework.scheduling.annotation.EnableScheduling;
  *       赛季榜每日 03:00 重建（BoardService#rebuildCurrentSeason）、
  *       签到表与位图每日 03:20 对账（SignReconcileService#reconcileDaily）、
  *       已结束赛季每日 03:40 归档（BoardArchiveService#archiveEndedSeasons）、
- *       签到记录每月 1 号 04:00 清理（SignRecordCleanupService#cleanupMonthly）、
+ *       签到记录每日 04:20 清理历史月（SignRecordCleanupService#cleanupDaily）、
  *       死信队列每 10 分钟巡检（DlqHealthCheck#check）；</li>
  *   <li>{@code @EnableFeignClients} 只扫描公共 api 包，用于调用 yuedong-user 的内部用户接口补全榜单昵称；</li>
  *   <li>{@code scanBasePackages} 必须包含 common/api，否则统一返回体、用户上下文、事件 DTO 无法注入。</li>
