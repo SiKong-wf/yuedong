@@ -18,6 +18,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.ArgumentCaptor;
+import org.mockito.InOrder;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.redisson.api.RLock;
@@ -36,7 +37,10 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.inOrder;
+import static org.mockito.Mockito.lenient;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -50,7 +54,6 @@ class ProductCacheServiceTest {
     private static final String DETAIL_KEY = "yuedong:product:detail:1001";
     private static final String STOCK_KEY = "yuedong:product:stock:1001";
     private static final String DETAIL_LOCK_KEY = "yuedong:lock:product:detail:1001";
-    private static final String STOCK_LOCK_KEY = "yuedong:lock:product:stock:1001";
 
     @Mock
     private StringRedisTemplate redisTemplate;
@@ -70,14 +73,19 @@ class ProductCacheServiceTest {
     @Mock
     private ProductCategoryMapper categoryMapper;
 
+    @Mock
+    private ProductBloomFilterService productBloomFilterService;
+
     private final ObjectMapper objectMapper = new ObjectMapper();
 
     private ProductCacheService cacheService;
 
     @BeforeEach
     void setUp() {
+        lenient().when(productBloomFilterService.mightContain(any())).thenReturn(true);
         cacheService = new ProductCacheService(
-                redisTemplate, objectMapper, redissonClient, productMapper, categoryMapper);
+                redisTemplate, objectMapper, redissonClient, productMapper, categoryMapper,
+                productBloomFilterService);
     }
 
     @Test
@@ -128,7 +136,7 @@ class ProductCacheServiceTest {
     }
 
     @Test
-    void missingOrDownProductShouldNotBeCached() throws Exception {
+    void missingOrDownProductShouldCacheNullSentinelForSixtySeconds() throws Exception {
         when(redisTemplate.opsForValue()).thenReturn(valueOperations);
         when(valueOperations.get(DETAIL_KEY)).thenReturn(null);
         when(productMapper.selectById(PRODUCT_ID)).thenReturn(null);
@@ -136,7 +144,45 @@ class ProductCacheServiceTest {
 
         assertThrows(BizException.class, () -> cacheService.getDetail(PRODUCT_ID));
 
-        verify(valueOperations, never()).set(anyString(), anyString(), any(Duration.class));
+        verify(valueOperations).set(
+                eq(DETAIL_KEY),
+                eq(ProductCacheService.DETAIL_NULL_SENTINEL),
+                eq(ProductCacheService.DETAIL_NULL_TTL));
+    }
+
+    @Test
+    void bloomFilterRejectShouldThrowWithoutTouchingRedisOrDatabase() {
+        when(productBloomFilterService.mightContain(PRODUCT_ID)).thenReturn(false);
+
+        assertThrows(BizException.class, () -> cacheService.getDetail(PRODUCT_ID));
+
+        verify(redisTemplate, never()).opsForValue();
+        verify(redissonClient, never()).getLock(anyString());
+        verify(productMapper, never()).selectById(any());
+    }
+
+    @Test
+    void nullSentinelHitShouldThrowWithoutLockOrDatabase() {
+        when(redisTemplate.opsForValue()).thenReturn(valueOperations);
+        when(valueOperations.get(DETAIL_KEY)).thenReturn(ProductCacheService.DETAIL_NULL_SENTINEL);
+
+        assertThrows(BizException.class, () -> cacheService.getDetail(PRODUCT_ID));
+
+        verify(redissonClient, never()).getLock(anyString());
+        verify(productMapper, never()).selectById(any());
+    }
+
+    @Test
+    void l1DetailHitShouldSkipBloomFilter() {
+        when(redisTemplate.opsForValue()).thenReturn(valueOperations);
+        when(valueOperations.get(DETAIL_KEY)).thenReturn(detailJson());
+        when(valueOperations.get(STOCK_KEY)).thenReturn(stockJson());
+
+        cacheService.getDetail(PRODUCT_ID);
+        ProductDetailVO second = cacheService.getDetail(PRODUCT_ID);
+
+        assertEquals("轻量跑鞋", second.getName());
+        verify(productBloomFilterService, times(1)).mightContain(PRODUCT_ID);
     }
 
     @Test
@@ -168,24 +214,80 @@ class ProductCacheServiceTest {
     void evictAllShouldDeleteDetailAndStockKeys() {
         cacheService.evictAll(PRODUCT_ID);
 
+        InOrder order = inOrder(redisTemplate);
+        order.verify(redisTemplate).delete(DETAIL_KEY);
+        order.verify(redisTemplate).convertAndSend(
+                ProductCacheService.DETAIL_EVICT_CHANNEL,
+                cacheService.currentNodeId() + ":" + PRODUCT_ID);
+        order.verify(redisTemplate).delete(STOCK_KEY);
+    }
+
+    @Test
+    void pubSubFailureShouldNotBreakEvictAll() {
+        doThrow(new IllegalStateException("Redis pubsub unavailable"))
+                .when(redisTemplate).convertAndSend(anyString(), anyString());
+
+        assertDoesNotThrow(() -> cacheService.evictAll(PRODUCT_ID));
+
         verify(redisTemplate).delete(DETAIL_KEY);
         verify(redisTemplate).delete(STOCK_KEY);
     }
 
     @Test
-    void stockRebuildShouldSkipDatabaseWhenCacheAppearsAfterLockAcquisition() throws Exception {
+    void remoteEvictMessageShouldInvalidateLocalDetailCacheImmediately() {
+        when(redisTemplate.opsForValue()).thenReturn(valueOperations);
+        when(valueOperations.get(DETAIL_KEY)).thenReturn(detailJson());
+        when(valueOperations.get(STOCK_KEY)).thenReturn(stockJson());
+
+        cacheService.getDetail(PRODUCT_ID);
+        cacheService.handleDetailEvictMessage("otherNode:" + PRODUCT_ID);
+        cacheService.getDetail(PRODUCT_ID);
+
+        verify(valueOperations, times(2)).get(DETAIL_KEY);
+        verify(productBloomFilterService, times(2)).mightContain(PRODUCT_ID);
+    }
+
+    @Test
+    void selfOriginEvictMessageShouldBeIgnored() {
+        when(redisTemplate.opsForValue()).thenReturn(valueOperations);
+        when(valueOperations.get(DETAIL_KEY)).thenReturn(detailJson());
+        when(valueOperations.get(STOCK_KEY)).thenReturn(stockJson());
+
+        cacheService.getDetail(PRODUCT_ID);
+        cacheService.handleDetailEvictMessage(cacheService.currentNodeId() + ":" + PRODUCT_ID);
+        cacheService.getDetail(PRODUCT_ID);
+
+        verify(valueOperations, times(1)).get(DETAIL_KEY);
+        verify(productBloomFilterService, times(1)).mightContain(PRODUCT_ID);
+    }
+
+    @Test
+    void plainProductIdAndInvalidBroadcastShouldBeHandledSafely() {
+        when(redisTemplate.opsForValue()).thenReturn(valueOperations);
+        when(valueOperations.get(DETAIL_KEY)).thenReturn(detailJson());
+        when(valueOperations.get(STOCK_KEY)).thenReturn(stockJson());
+
+        cacheService.getDetail(PRODUCT_ID);
+        assertDoesNotThrow(() -> cacheService.handleDetailEvictMessage(""));
+        assertDoesNotThrow(() -> cacheService.handleDetailEvictMessage("otherNode:not-a-number"));
+        cacheService.handleDetailEvictMessage(String.valueOf(PRODUCT_ID));
+        cacheService.getDetail(PRODUCT_ID);
+
+        verify(valueOperations, times(2)).get(DETAIL_KEY);
+    }
+
+    @Test
+    void stockRebuildShouldSkipDatabaseWhenCacheAppearsInsideSingleFlight() {
         when(redisTemplate.opsForValue()).thenReturn(valueOperations);
         when(valueOperations.get(DETAIL_KEY)).thenReturn(detailJson());
         when(valueOperations.get(STOCK_KEY)).thenReturn(null, stockJson());
-        when(redissonClient.getLock(STOCK_LOCK_KEY)).thenReturn(lock);
-        when(lock.tryLock(50, TimeUnit.MILLISECONDS)).thenReturn(true);
-        when(lock.isHeldByCurrentThread()).thenReturn(true);
 
         ProductDetailVO result = cacheService.getDetail(PRODUCT_ID);
 
         assertEquals(12, result.getStock());
+        verify(redissonClient, never()).getLock(anyString());
+        verify(productMapper, never()).selectStockSnapshotById(PRODUCT_ID);
         verify(productMapper, never()).selectById(PRODUCT_ID);
-        verify(lock).unlock();
     }
 
     @Test
@@ -205,21 +307,49 @@ class ProductCacheServiceTest {
     }
 
     @Test
-    void stockMissShouldLoadOnlyStockAndPopulateFiveSecondCache() throws Exception {
+    void stockMissShouldLoadOnlyLightweightStockWithoutDistributedLock() {
         when(redisTemplate.opsForValue()).thenReturn(valueOperations);
         when(valueOperations.get(DETAIL_KEY)).thenReturn(detailJson());
         when(valueOperations.get(STOCK_KEY)).thenReturn(null);
-        when(productMapper.selectById(PRODUCT_ID)).thenReturn(product());
-        when(redissonClient.getLock(STOCK_LOCK_KEY)).thenReturn(lock);
-        when(lock.tryLock(50, TimeUnit.MILLISECONDS)).thenReturn(true);
-        when(lock.isHeldByCurrentThread()).thenReturn(true);
+        when(productMapper.selectStockSnapshotById(PRODUCT_ID)).thenReturn(product());
 
         ProductDetailVO result = cacheService.getDetail(PRODUCT_ID);
 
         assertEquals(12, result.getStock());
         assertEquals(8, result.getSold());
+        verify(redissonClient, never()).getLock(anyString());
+        verify(productMapper).selectStockSnapshotById(PRODUCT_ID);
+        verify(productMapper, never()).selectById(PRODUCT_ID);
         verify(valueOperations).set(eq(STOCK_KEY), anyString(), eq(Duration.ofSeconds(5)));
         verify(categoryMapper, never()).selectById(1L);
+    }
+
+    @Test
+    void concurrentStockMissShouldShareOneLightweightDatabaseQuery() throws Exception {
+        when(redisTemplate.opsForValue()).thenReturn(valueOperations);
+        when(valueOperations.get(DETAIL_KEY)).thenReturn(detailJson());
+        int callers = 12;
+        var readers = new java.util.concurrent.CountDownLatch(callers + 1);
+        when(valueOperations.get(STOCK_KEY)).thenAnswer(inv -> {
+            readers.countDown();
+            return null;
+        });
+        when(productMapper.selectStockSnapshotById(PRODUCT_ID)).thenAnswer(inv -> {
+            assertTrue(readers.await(5, TimeUnit.SECONDS));
+            return product();
+        });
+        var pool = java.util.concurrent.Executors.newFixedThreadPool(callers);
+        try {
+            var results = java.util.stream.IntStream.range(0, callers)
+                    .mapToObj(i -> pool.submit(() -> cacheService.getDetail(PRODUCT_ID))).toList();
+            for (var result : results) {
+                assertEquals(12, result.get(10, TimeUnit.SECONDS).getStock());
+            }
+            verify(productMapper, times(1)).selectStockSnapshotById(PRODUCT_ID);
+            verify(redissonClient, never()).getLock(anyString());
+        } finally {
+            pool.shutdownNow();
+        }
     }
 
     @Test

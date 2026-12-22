@@ -59,6 +59,7 @@ public class ProductService extends ServiceImpl<ProductMapper, Product> {
     private final ObjectMapper objectMapper;
     private final ProductListCacheService productListCacheService;
     private final ProductCacheService productCacheService;
+    private final ProductBloomFilterService productBloomFilterService;
     private final CacheEvictionSupport cacheEvictionSupport;
     /** 启用商品分类本地缓存（TTL 30 秒，减少高频查 Redis 与 JSON 反序列化）。 */
     private final Cache<String, List<ProductCategory>> categoryLocalCache = Caffeine.newBuilder()
@@ -202,7 +203,15 @@ public class ProductService extends ServiceImpl<ProductMapper, Product> {
         }
         product.setSold(0);
         save(product);
-        cacheEvictionSupport.afterCommit(() -> productListCacheService.evictCategory(dto.getCategoryId()));
+        if (product.getId() != null && Integer.valueOf(1).equals(product.getStatus())) {
+            productBloomFilterService.add(product.getId());
+        }
+        cacheEvictionSupport.afterCommit(() -> {
+            if (product.getId() != null) {
+                productCacheService.evictDetail(product.getId());
+            }
+            productListCacheService.evictCategory(dto.getCategoryId());
+        });
     }
 
     /**
@@ -265,6 +274,9 @@ public class ProductService extends ServiceImpl<ProductMapper, Product> {
             throw new BizException(ErrorCode.PRODUCT_NOT_FOUND, "商品不存在");
         }
         lambdaUpdate().set(Product::getStatus, status).eq(Product::getId, id).update();
+        if (Integer.valueOf(1).equals(status)) {
+            productBloomFilterService.add(id);
+        }
         cacheEvictionSupport.afterCommit(() -> {
             productCacheService.evictAll(id);
             productListCacheService.evictCategory(product.getCategoryId());

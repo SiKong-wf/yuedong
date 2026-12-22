@@ -10,7 +10,10 @@ package com.yuedong.product.mapper;
 import com.baomidou.mybatisplus.core.mapper.BaseMapper;
 import com.yuedong.product.domain.entity.Product;
 import org.apache.ibatis.annotations.Param;
+import org.apache.ibatis.annotations.Select;
 import org.apache.ibatis.annotations.Update;
+
+import java.util.List;
 
 /**
  * 商品 Mapper。
@@ -49,4 +52,16 @@ public interface ProductMapper extends BaseMapper<Product> {
      */
     @Update("UPDATE product SET stock = stock + #{delta} WHERE id = #{id} AND stock + #{delta} >= 0")
     int adjustStock(@Param("id") Long id, @Param("delta") int delta);
+
+    /**
+     * 轻量查询商品上下架状态、库存与销量，供库存缓存回源使用，避免拉取大文本 detail 字段。
+     */
+    @Select("SELECT id, status, stock, sold FROM product WHERE id = #{id}")
+    Product selectStockSnapshotById(@Param("id") Long id);
+
+    /**
+     * 游标分页查询上架商品 ID，供布隆过滤器冷启动预热与每周重建使用。
+     */
+    @Select("SELECT id FROM product WHERE status = 1 AND id > #{lastId} ORDER BY id ASC LIMIT #{limit}")
+    List<Long> selectOnSaleIdsAfter(@Param("lastId") Long lastId, @Param("limit") int limit);
 }

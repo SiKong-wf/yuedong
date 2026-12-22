@@ -61,6 +61,15 @@ management:
       exposure:
         include: health,info
 
+# 商品 ID 分布式布隆过滤器：默认容量 10 万、1% 误判率，每周日凌晨 3 点双版本重建一次
+yuedong:
+  cache:
+    bloom:
+      enabled: true
+      expected-insertions: 100000
+      false-probability: 0.01
+      rebuild-cron: "0 0 3 ? * SUN"
+
 logging:
   level:
     com.yuedong: info

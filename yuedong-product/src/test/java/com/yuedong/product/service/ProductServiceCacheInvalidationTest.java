@@ -53,13 +53,16 @@ class ProductServiceCacheInvalidationTest {
     @Mock
     private ProductCacheService productCacheService;
 
+    @Mock
+    private ProductBloomFilterService productBloomFilterService;
+
     private ProductService productService;
 
     @BeforeEach
     void setUp() {
         productService = new ProductService(
                 categoryMapper, redisTemplate, new ObjectMapper(), productListCacheService,
-                productCacheService, new CacheEvictionSupport());
+                productCacheService, productBloomFilterService, new CacheEvictionSupport());
         ReflectionTestUtils.setField(productService, "baseMapper", productMapper);
         TableInfoHelper.initTableInfo(new MapperBuilderAssistant(new MybatisConfiguration(), ""), Product.class);
         TransactionSynchronizationManager.initSynchronization();
@@ -72,13 +75,20 @@ class ProductServiceCacheInvalidationTest {
 
     @Test
     void saveShouldEvictCategoryOnlyAfterCommit() {
-        when(productMapper.insert(any(Product.class))).thenReturn(1);
+        when(productMapper.insert(any(Product.class))).thenAnswer(inv -> {
+            Product entity = inv.getArgument(0);
+            entity.setId(1002L);
+            return 1;
+        });
         ProductFormDTO dto = form(1L, "轻量缓震跑鞋");
 
         productService.saveProduct(dto);
 
+        verify(productBloomFilterService).add(1002L);
         verify(productListCacheService, never()).evictCategory(any());
+        verify(productCacheService, never()).evictDetail(any());
         commit();
+        verify(productCacheService).evictDetail(1002L);
         verify(productListCacheService).evictCategory(1L);
     }
 
@@ -126,6 +136,21 @@ class ProductServiceCacheInvalidationTest {
         productService.changeStatus(1001L, 0);
 
         verify(productListCacheService, never()).evictCategory(any());
+        verify(productCacheService, never()).evictAll(any());
+        verify(productBloomFilterService, never()).add(any());
+        commit();
+        verify(productCacheService).evictAll(1001L);
+        verify(productListCacheService).evictCategory(1L);
+    }
+
+    @Test
+    void relistProductShouldAddBackToBloomFilterAndEvictAfterCommit() {
+        when(productMapper.selectById(1001L)).thenReturn(product(1001L, 1L));
+        when(productMapper.update(isNull(), any())).thenReturn(1);
+
+        productService.changeStatus(1001L, 1);
+
+        verify(productBloomFilterService).add(1001L);
         verify(productCacheService, never()).evictAll(any());
         commit();
         verify(productCacheService).evictAll(1001L);

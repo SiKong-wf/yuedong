@@ -1,8 +1,8 @@
 /*
- * 职责：商品详情与库存缓存，负责长详情、短库存的 Cache-Aside 读取和缓存失效。
+ * 职责：商品详情与库存缓存，负责长详情、短库存的 Cache-Aside 读取、防穿透拦截和缓存失效。
  * 所属层：service
  * 被谁调用：ProductService 详情查询、商品与订单写路径
- * 依赖：StringRedisTemplate、ObjectMapper、RedissonClient、ProductMapper、ProductCategoryMapper
+ * 依赖：StringRedisTemplate、ObjectMapper、RedissonClient、ProductMapper、ProductCategoryMapper、ProductBloomFilterService
  */
 
 package com.yuedong.product.service;
@@ -26,33 +26,40 @@ import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.stereotype.Service;
 
 import java.time.Duration;
+import java.util.UUID;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 
 /**
  * 商品详情与库存缓存。
  *
- * <p>详情缓存排除 stock/sold，TTL 为 30±5 分钟；库存单独缓存 5 秒。
- * 两者均使用 Cache-Aside 同步重建，并通过 JVM 去重、Redisson 锁和锁内双重检查避免热点回源。
+ * <p>详情缓存排除 stock/sold，TTL 为 30±5 分钟；L1 未命中时先经布隆过滤器与 60 秒空值哨兵防穿透，
+ * 回源使用 JVM SingleFlight、Redisson 锁和锁内双重检查。
+ * 库存单独缓存 5 秒，回源仅使用单机 SingleFlight + 轻量列查询，不加分布式锁以减少常规请求开销。
  * MySQL 始终是交易权威数据源。</p>
  */
 @Service
 @Slf4j
 public class ProductCacheService {
 
+    public static final String DETAIL_EVICT_CHANNEL = "yuedong:product:detail:evict";
+    static final String DETAIL_NULL_SENTINEL = "__NULL__";
+    static final Duration DETAIL_NULL_TTL = Duration.ofSeconds(60);
+
     private static final String DETAIL_KEY_PREFIX = "yuedong:product:detail:";
     private static final String STOCK_KEY_PREFIX = "yuedong:product:stock:";
     private static final String DETAIL_LOCK_PREFIX = "yuedong:lock:product:detail:";
-    private static final String STOCK_LOCK_PREFIX = "yuedong:lock:product:stock:";
     private static final Duration DETAIL_TTL = Duration.ofMinutes(30);
     private static final Duration STOCK_TTL = Duration.ofSeconds(5);
     private static final long LOCK_WAIT_MILLIS = 50;
 
+    private final String nodeId = UUID.randomUUID().toString().substring(0, 8);
     private final StringRedisTemplate redisTemplate;
     private final ObjectMapper objectMapper;
     private final RedissonClient redissonClient;
     private final ProductMapper productMapper;
     private final ProductCategoryMapper categoryMapper;
+    private final ProductBloomFilterService productBloomFilterService;
     private final SingleFlight<ProductSnapshot> details = new SingleFlight<>();
     private final SingleFlight<ProductStockCache> stocks = new SingleFlight<>();
     /** 商品基础详情本地缓存（TTL 5 秒，不含实时 stock/sold，库存仍直查 Redis）。 */
@@ -66,20 +73,32 @@ public class ProductCacheService {
             ObjectMapper objectMapper,
             RedissonClient redissonClient,
             ProductMapper productMapper,
-            ProductCategoryMapper categoryMapper) {
+            ProductCategoryMapper categoryMapper,
+            ProductBloomFilterService productBloomFilterService) {
         this.redisTemplate = redisTemplate;
         this.objectMapper = objectMapper;
         this.redissonClient = redissonClient;
         this.productMapper = productMapper;
         this.categoryMapper = categoryMapper;
+        this.productBloomFilterService = productBloomFilterService;
     }
 
     /**
      * 查询上架商品详情，并合并独立库存缓存。
      */
     public ProductDetailVO getDetail(Long productId) {
-        ProductDetailCache detail = readDetail(productId);
+        ProductDetailCache detail = localDetailCache.getIfPresent(productId);
         ProductStockCache stock = null;
+        if (detail == null) {
+            if (!productBloomFilterService.mightContain(productId)) {
+                throw notFound();
+            }
+            DetailReadResult redisResult = readDetailFromRedis(productId);
+            if (redisResult.nullMarker()) {
+                throw notFound();
+            }
+            detail = redisResult.detail();
+        }
         if (detail == null) {
             ProductSnapshot snapshot = details.load(productId, () -> loadDetailWithLock(productId));
             if (snapshot == null) {
@@ -92,7 +111,7 @@ public class ProductCacheService {
             stock = readStock(productId);
         }
         if (stock == null) {
-            stock = stocks.load(productId, () -> loadStockWithLock(productId));
+            stock = stocks.load(productId, () -> loadStockWithoutLock(productId));
         }
         if (stock == null) {
             evictDetail(productId);
@@ -102,11 +121,49 @@ public class ProductCacheService {
     }
 
     /**
-     * 删除商品详情缓存。
+     * 删除商品详情缓存，并通过 Redis Pub/Sub 广播集群其他节点立即失效本地 Caffeine L1。
+     *
+     * <p>顺序严格为：先清本机 L1 → 再删 Redis L2 → 最后发 Pub/Sub 广播，
+     * 避免其他节点收到广播后立刻回源读到尚未删除的旧 Redis 数据。</p>
      */
     public void evictDetail(Long productId) {
-        localDetailCache.invalidate(productId);
+        evictLocalDetail(productId);
         deleteQuietly(detailKey(productId));
+        publishDetailEvictQuietly(productId);
+    }
+
+    /**
+     * 仅清理当前节点的本地 Caffeine L1 详情缓存。
+     */
+    public void evictLocalDetail(Long productId) {
+        if (productId != null) {
+            localDetailCache.invalidate(productId);
+        }
+    }
+
+    /**
+     * 处理来自 Redis Pub/Sub 的详情失效广播，支持 "<senderNodeId>:<productId>" 以及运维手工发布的 "<productId>"。
+     */
+    public void handleDetailEvictMessage(String payload) {
+        if (payload == null || payload.isBlank()) {
+            return;
+        }
+        String trimmed = payload.trim();
+        String idPart = trimmed;
+        int separatorIndex = trimmed.indexOf(':');
+        if (separatorIndex >= 0) {
+            String senderNodeId = trimmed.substring(0, separatorIndex);
+            if (nodeId.equals(senderNodeId)) {
+                return;
+            }
+            idPart = trimmed.substring(separatorIndex + 1);
+        }
+        try {
+            Long productId = Long.valueOf(idPart);
+            evictLocalDetail(productId);
+        } catch (NumberFormatException e) {
+            log.warn("忽略非法商品详情失效广播消息，payload={}", payload);
+        }
     }
 
     /**
@@ -124,24 +181,23 @@ public class ProductCacheService {
         evictStock(productId);
     }
 
-    private ProductDetailCache readDetail(Long productId) {
-        ProductDetailCache local = localDetailCache.getIfPresent(productId);
-        if (local != null) {
-            return local;
-        }
+    private DetailReadResult readDetailFromRedis(Long productId) {
         String key = detailKey(productId);
         String json = read(key);
         if (json == null) {
-            return null;
+            return DetailReadResult.miss();
+        }
+        if (DETAIL_NULL_SENTINEL.equals(json)) {
+            return DetailReadResult.nullHit();
         }
         try {
             ProductDetailCache detail = objectMapper.readValue(json, ProductDetailCache.class);
             localDetailCache.put(productId, detail);
-            return detail;
+            return DetailReadResult.hit(detail);
         } catch (Exception e) {
             log.warn("商品详情缓存内容损坏，删除后回源 MySQL，key={}", key, e);
             deleteQuietly(key);
-            return null;
+            return DetailReadResult.miss();
         }
     }
 
@@ -173,18 +229,24 @@ public class ProductCacheService {
         }
         if (locked) {
             try {
-                ProductDetailCache existing = readDetail(productId);
-                if (existing != null) {
-                    return new ProductSnapshot(existing, readStock(productId));
+                DetailReadResult existing = readDetailFromRedis(productId);
+                if (existing.nullMarker()) {
+                    return null;
+                }
+                if (existing.detail() != null) {
+                    return new ProductSnapshot(existing.detail(), readStock(productId));
                 }
                 return loadDetailFromDatabase(productId, true);
             } finally {
                 unlockQuietly(lock, "详情", productId);
             }
         }
-        ProductDetailCache existing = readDetail(productId);
-        if (existing != null) {
-            return new ProductSnapshot(existing, readStock(productId));
+        DetailReadResult existing = readDetailFromRedis(productId);
+        if (existing.nullMarker()) {
+            return null;
+        }
+        if (existing.detail() != null) {
+            return new ProductSnapshot(existing.detail(), readStock(productId));
         }
         return loadDetailFromDatabase(productId, false);
     }
@@ -192,6 +254,9 @@ public class ProductCacheService {
     private ProductSnapshot loadDetailFromDatabase(Long productId, boolean populateCache) {
         Product product = productMapper.selectById(productId);
         if (!isOnSale(product)) {
+            if (populateCache) {
+                writeNullDetailMarker(productId);
+            }
             return null;
         }
         ProductCategory category = categoryMapper.selectById(product.getCategoryId());
@@ -205,44 +270,17 @@ public class ProductCacheService {
         return new ProductSnapshot(detail, stock);
     }
 
-    private ProductStockCache loadStockWithLock(Long productId) {
-        RLock lock = redissonClient.getLock(stockLockKey(productId));
-        boolean locked = false;
-        try {
-            locked = lock.tryLock(LOCK_WAIT_MILLIS, TimeUnit.MILLISECONDS);
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            log.warn("商品库存缓存重建加锁被中断，productId={}", productId, e);
-        } catch (Exception e) {
-            log.warn("商品库存缓存重建加锁失败，productId={}", productId, e);
-        }
-        if (locked) {
-            try {
-                ProductStockCache existing = readStock(productId);
-                if (existing != null) {
-                    return existing;
-                }
-                return loadStockFromDatabase(productId, true);
-            } finally {
-                unlockQuietly(lock, "库存", productId);
-            }
-        }
+    private ProductStockCache loadStockWithoutLock(Long productId) {
         ProductStockCache existing = readStock(productId);
         if (existing != null) {
             return existing;
         }
-        return loadStockFromDatabase(productId, false);
-    }
-
-    private ProductStockCache loadStockFromDatabase(Long productId, boolean populateCache) {
-        Product product = productMapper.selectById(productId);
+        Product product = productMapper.selectStockSnapshotById(productId);
         if (!isOnSale(product)) {
             return null;
         }
         ProductStockCache stock = toStockCache(product);
-        if (populateCache) {
-            writeCache(stockKey(productId), stock, STOCK_TTL);
-        }
+        writeCache(stockKey(productId), stock, STOCK_TTL);
         return stock;
     }
 
@@ -275,6 +313,15 @@ public class ProductCacheService {
             redisTemplate.opsForValue().set(key, objectMapper.writeValueAsString(value), ttl);
         } catch (Exception e) {
             log.warn("写入商品缓存失败，key={}", key, e);
+        }
+    }
+
+    private void writeNullDetailMarker(Long productId) {
+        String key = detailKey(productId);
+        try {
+            redisTemplate.opsForValue().set(key, DETAIL_NULL_SENTINEL, DETAIL_NULL_TTL);
+        } catch (Exception e) {
+            log.warn("写入商品详情空值哨兵失败，key={}", key, e);
         }
     }
 
@@ -317,6 +364,21 @@ public class ProductCacheService {
         }
     }
 
+    private void publishDetailEvictQuietly(Long productId) {
+        if (productId == null) {
+            return;
+        }
+        try {
+            redisTemplate.convertAndSend(DETAIL_EVICT_CHANNEL, nodeId + ":" + productId);
+        } catch (Exception e) {
+            log.warn("广播商品详情本地缓存失效失败，由 5 秒 L1 TTL 兜底，productId={}", productId, e);
+        }
+    }
+
+    String currentNodeId() {
+        return nodeId;
+    }
+
     private String detailKey(Long productId) {
         return DETAIL_KEY_PREFIX + productId;
     }
@@ -325,15 +387,25 @@ public class ProductCacheService {
         return DETAIL_LOCK_PREFIX + productId;
     }
 
-    private String stockLockKey(Long productId) {
-        return STOCK_LOCK_PREFIX + productId;
-    }
-
     private String stockKey(Long productId) {
         return STOCK_KEY_PREFIX + productId;
     }
 
     private record ProductSnapshot(ProductDetailCache detail, ProductStockCache stock) {
+    }
+
+    private record DetailReadResult(ProductDetailCache detail, boolean nullMarker) {
+        private static DetailReadResult miss() {
+            return new DetailReadResult(null, false);
+        }
+
+        private static DetailReadResult nullHit() {
+            return new DetailReadResult(null, true);
+        }
+
+        private static DetailReadResult hit(ProductDetailCache detail) {
+            return new DetailReadResult(detail, false);
+        }
     }
 
     /**
