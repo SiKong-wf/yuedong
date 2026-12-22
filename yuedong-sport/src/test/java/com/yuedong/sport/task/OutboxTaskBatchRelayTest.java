@@ -1,12 +1,13 @@
 package com.yuedong.sport.task;
 
-import static org.mockito.ArgumentMatchers.eq;
 import com.baomidou.mybatisplus.core.MybatisConfiguration;
 import com.baomidou.mybatisplus.core.metadata.TableInfoHelper;
 import com.yuedong.sport.domain.entity.MqOutbox;
 import com.yuedong.sport.mapper.MqOutboxMapper;
 import org.apache.ibatis.builder.MapperBuilderAssistant;
 import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.Mock;
@@ -14,13 +15,20 @@ import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.amqp.core.Message;
 import org.springframework.amqp.rabbit.connection.CorrelationData;
 import org.springframework.amqp.rabbit.core.RabbitTemplate;
+import org.springframework.transaction.support.SimpleTransactionStatus;
+import org.springframework.transaction.support.TransactionCallback;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.util.List;
 
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -33,21 +41,26 @@ class OutboxTaskBatchRelayTest {
     @Mock
     private RabbitTemplate rabbitTemplate;
 
+    private OutboxTask task;
+
     @BeforeAll
     static void initMeta() {
         TableInfoHelper.initTableInfo(new MapperBuilderAssistant(new MybatisConfiguration(), ""), MqOutbox.class);
     }
 
+    @BeforeEach
+    void setUp() {
+        task = new OutboxTask(outboxMapper, rabbitTemplate, passthroughTx());
+    }
+
     @Test
-    void relayShouldPipelineSendAndBatchMarkSentInSingleUpdate() {
+    @DisplayName("批量认领并流水线发送后，单次批量更新确认成功的消息")
+    void relayShouldBatchClaimWithSkipLockedAndPipelineSendInSingleBatchUpdates() {
         MqOutbox m1 = row(1L);
         MqOutbox m2 = row(2L);
-        MqOutbox m3 = row(3L);
         when(outboxMapper.recoverStuck()).thenReturn(0);
-        when(outboxMapper.selectPending(100)).thenReturn(List.of(m1, m2, m3));
-        when(outboxMapper.claim(eq(1L), eq(60), anyString())).thenReturn(1);
-        when(outboxMapper.claim(eq(2L), eq(60), anyString())).thenReturn(1);
-        when(outboxMapper.claim(eq(3L), eq(60), anyString())).thenReturn(0); // 被其他实例抢先
+        when(outboxMapper.selectPendingForUpdateSkipLocked(100)).thenReturn(List.of(m1, m2));
+        when(outboxMapper.claimBatch(eq(List.of(1L, 2L)), eq(60), anyString())).thenReturn(2);
 
         doAnswer(inv -> {
             CorrelationData cd = inv.getArgument(3);
@@ -55,12 +68,34 @@ class OutboxTaskBatchRelayTest {
             return null;
         }).when(rabbitTemplate).send(anyString(), anyString(), any(Message.class), any(CorrelationData.class));
 
-        OutboxTask task = new OutboxTask(outboxMapper, rabbitTemplate);
         task.relay();
 
+        verify(outboxMapper, times(1)).claimBatch(eq(List.of(1L, 2L)), eq(60), anyString());
+        verify(outboxMapper, never()).claim(any(), anyInt(), anyString());
         verify(rabbitTemplate, times(2)).send(anyString(), anyString(), any(Message.class), any(CorrelationData.class));
-        // 两条确认成功的消息合并为 1 次批量 UPDATE，而非逐条写库
         verify(outboxMapper, times(1)).update(isNull(), any());
+    }
+
+    @Test
+    @DisplayName("无待发消息时跳过批量认领、发送与状态回写")
+    void relayShouldSkipBatchUpdateAndSendWhenNoPendingRows() {
+        when(outboxMapper.recoverStuck()).thenReturn(0);
+        when(outboxMapper.selectPendingForUpdateSkipLocked(100)).thenReturn(List.of());
+
+        task.relay();
+
+        verify(outboxMapper, never()).claimBatch(anyList(), anyInt(), anyString());
+        verify(rabbitTemplate, never()).send(anyString(), anyString(), any(Message.class), any(CorrelationData.class));
+        verify(outboxMapper, never()).update(isNull(), any());
+    }
+
+    private static TransactionTemplate passthroughTx() {
+        return new TransactionTemplate() {
+            @Override
+            public <T> T execute(TransactionCallback<T> action) {
+                return action.doInTransaction(new SimpleTransactionStatus());
+            }
+        };
     }
 
     private MqOutbox row(Long id) {
