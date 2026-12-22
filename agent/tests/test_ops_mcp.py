@@ -54,8 +54,9 @@ def _write_traces(rows: list[dict]) -> None:
 
 
 def test_ops_mcp_server_registers_all_14_tools():
-    assert mcp is not None
     from ops_mcp import server as server_mod
+
+    assert mcp is not None, f"mcp 未初始化（需安装可选依赖 uv sync --extra ops）：{server_mod._MCP_IMPORT_ERROR}"
 
     assert hasattr(server_mod, "main")
     assert len(server_mod.ALL_TOOL_NAMES) == 14

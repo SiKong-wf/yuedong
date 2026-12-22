@@ -11,16 +11,16 @@ if [ -x ".venv/Scripts/python.exe" ]; then
   PYTHON=".venv/Scripts/python.exe"
   echo "使用 $PYTHON"
   "$PYTHON" -m pytest -q
-  "$PYTHON" -m compileall -q app evals tests
+  "$PYTHON" -m compileall -q app evals ops_mcp tests
 elif [ -x ".venv/bin/python" ]; then
   PYTHON=".venv/bin/python"
   echo "使用 $PYTHON"
   "$PYTHON" -m pytest -q
-  "$PYTHON" -m compileall -q app evals tests
+  "$PYTHON" -m compileall -q app evals ops_mcp tests
 elif command -v uv >/dev/null 2>&1; then
   echo "使用 uv run"
-  uv run pytest -q
-  uv run python -m compileall -q app evals tests
+  uv run --extra ops pytest -q
+  uv run --extra ops python -m compileall -q app evals ops_mcp tests
 else
   echo "未找到 agent/.venv 或 uv，请先执行 uv sync" >&2
   exit 1
