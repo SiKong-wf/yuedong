@@ -511,34 +511,71 @@ async def consolidate_user_stage2(
     return applied
 
 
-async def run_lifecycle_pass() -> dict[str, int]:
-    """扫描所有用户目录，执行一次闲置提取 + 增量整合 + 过期淡出。"""
+async def _run_user_lifecycle_pass(
+    user_id: int,
+    now: datetime,
+    *,
+    llm_caller=_call_json_llm,
+) -> tuple[int, int, int]:
+    """单用户串行执行：闲置会话 Stage 1 提取 → 用户级 Stage 2 增量整合 → 过期/冷门淡出。"""
+    extracted = 0
+    convs = list_conversations(user_id, limit=50)
+    for conv in convs:
+        if _is_conversation_eligible(user_id, conv, now):
+            res = await extract_session_stage1(user_id, conv["id"], llm_caller=llm_caller)
+            if res is not None:
+                extracted += 1
+    consolidated = await consolidate_user_stage2(user_id, llm_caller=llm_caller)
+    retired = len(await retire_stale_notes(user_id))
+    return extracted, consolidated, retired
+
+
+async def run_lifecycle_pass(
+    *,
+    max_concurrency: int | None = None,
+    user_timeout: float | None = None,
+    llm_caller=_call_json_llm,
+) -> dict[str, int]:
+    """扫描所有用户目录，以有界并发池 + 单用户超时熔断执行闲置提取、增量整合与过期淡出。"""
     users_dir = settings.data_path / "users"
     if not users_dir.exists():
         return {"extracted": 0, "consolidated": 0, "retired": 0}
 
+    user_ids = [
+        int(entry.name)
+        for entry in sorted(users_dir.iterdir())
+        if entry.is_dir() and entry.name.isdigit()
+    ]
+    if not user_ids:
+        return {"extracted": 0, "consolidated": 0, "retired": 0}
+
     now = utcnow()
-    extracted = 0
-    consolidated = 0
-    retired = 0
+    concurrency = max(1, int(max_concurrency or settings.memory_worker_max_concurrency))
+    timeout_sec = max(0.01, float(user_timeout if user_timeout is not None else settings.memory_user_pass_timeout_seconds))
+    sem = asyncio.Semaphore(concurrency)
 
-    for entry in sorted(users_dir.iterdir()):
-        if not entry.is_dir() or not entry.name.isdigit():
-            continue
-        user_id = int(entry.name)
-        try:
-            convs = list_conversations(user_id, limit=50)
-            for conv in convs:
-                if _is_conversation_eligible(user_id, conv, now):
-                    res = await extract_session_stage1(user_id, conv["id"])
-                    if res is not None:
-                        extracted += 1
-            consolidated += await consolidate_user_stage2(user_id)
-            retired += len(await retire_stale_notes(user_id))
-        except Exception:
-            logger.exception("后台记忆生命周期巡检异常 user=%s", user_id)
+    async def _guarded_user_pass(uid: int) -> tuple[int, int, int]:
+        async with sem:
+            try:
+                return await asyncio.wait_for(
+                    _run_user_lifecycle_pass(uid, now, llm_caller=llm_caller),
+                    timeout=timeout_sec,
+                )
+            except asyncio.TimeoutError:
+                logger.warning("后台记忆巡检单用户超时熔断 user=%s timeout=%ss", uid, timeout_sec)
+                return (0, 0, 0)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("后台记忆生命周期巡检异常 user=%s", uid)
+                return (0, 0, 0)
 
-    return {"extracted": extracted, "consolidated": consolidated, "retired": retired}
+    results = await asyncio.gather(*(_guarded_user_pass(uid) for uid in user_ids))
+    return {
+        "extracted": sum(r[0] for r in results),
+        "consolidated": sum(r[1] for r in results),
+        "retired": sum(r[2] for r in results),
+    }
 
 
 async def lifecycle_worker_loop() -> None:

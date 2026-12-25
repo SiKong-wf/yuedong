@@ -509,3 +509,64 @@ async def test_health_proposals_merge_same_part_and_equipment_without_duplicates
     eq_prop = next(p for p in pending if not p["payload"].get("part"))
     assert eq_prop["payload"]["equipment"] == ["壶铃", "弹力带", "跳绳"]
     assert eq_prop["payload"]["remove_equipment"] == []
+
+
+async def test_run_lifecycle_pass_bounded_concurrency_and_timeout_isolation():
+    """P2：后台巡检跨用户使用 Semaphore 有界并发，且单用户异常/超时熔断不阻塞其他用户。"""
+    import asyncio
+    from app.workspace.lifecycle import run_lifecycle_pass
+    from app.workspace.sandbox import atomic_write_json, read_json, safe_join
+
+    user_ids = [101, 102, 103, 104, 105, 106]
+    old_ts = (utcnow() - timedelta(minutes=30)).isoformat().replace("+00:00", "Z")
+
+    for uid in user_ids:
+        conv = await create_conversation(uid, title=f"用户{uid}会话")
+        await append_message(uid, conv["id"], role="user", content=f"我是用户{uid}，喜欢晚上训练")
+        await append_message(uid, conv["id"], role="assistant", content="收到")
+        await append_message(uid, conv["id"], role="user", content="周末通常练游泳")
+        await append_message(uid, conv["id"], role="assistant", content="好的")
+        # 回拨 lastMessageAt 使其满足闲置 ≥20 分钟门槛
+        idx_path = safe_join(uid, "conversations", "index.json")
+        rows = read_json(idx_path, [])
+        for row in rows:
+            row["lastMessageAt"] = old_ts
+        atomic_write_json(idx_path, rows)
+
+    in_flight = 0
+    peak_in_flight = 0
+
+    async def fake_llm(system_prompt: str, user_prompt: str, max_tokens: int):
+        nonlocal in_flight, peak_in_flight
+        in_flight += 1
+        peak_in_flight = max(peak_in_flight, in_flight)
+        try:
+            # 102 模拟挂死触发单用户超时熔断
+            if "用户102" in user_prompt:
+                await asyncio.sleep(3.0)
+            # 103 模拟单用户异常
+            if "用户103" in user_prompt:
+                raise RuntimeError("boom for 103")
+            await asyncio.sleep(0.05)
+            if "Stage 1" in system_prompt:
+                return {
+                    "candidates": [{"type": "profile", "title": "夜练偏好", "body": "喜欢晚上训练与周末游泳"}],
+                    "health_signals": [],
+                    "session_summary": "讨论训练时间偏好",
+                }
+            return {
+                "ops": [{"op": "add", "type": "profile", "title": "夜练偏好", "body": "喜欢晚上训练与周末游泳"}]
+            }
+        finally:
+            in_flight -= 1
+
+    stats = await run_lifecycle_pass(max_concurrency=2, user_timeout=1.2, llm_caller=fake_llm)
+    assert peak_in_flight == 2
+    # 6 个用户中 102 超时、103 报错，其余 4 个正常完成 Stage 1 + Stage 2
+    assert stats["extracted"] == 4
+    assert stats["consolidated"] == 4
+    for ok_uid in (101, 104, 105, 106):
+        assert "夜练偏好" in read_index(ok_uid)
+    # 失败用户不污染自身数据也不影响他人
+    assert list_notes(102) == []
+    assert list_notes(103) == []

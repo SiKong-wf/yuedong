@@ -64,6 +64,8 @@ class Settings(BaseSettings):
     memory_retire_unused_days: int = 45
     memory_worker_enabled: bool = True
     memory_scan_interval_seconds: int = 300
+    memory_worker_max_concurrency: int = 4
+    memory_user_pass_timeout_seconds: float = 60.0
     memory_daily_max_extractions_per_user: int = 10
     action_ticket_ttl_seconds: int = 900
 
