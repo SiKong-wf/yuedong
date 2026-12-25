@@ -502,7 +502,12 @@ async def api_patch_note(
 ) -> dict[str, Any]:
     try:
         if request.action == "retire":
-            ok = await retire_note(identity.user_id, slug)
+            ok = await retire_note(
+                identity.user_id,
+                slug,
+                record_rejection=True,
+                reason="user_undo_or_retire",
+            )
             if not ok:
                 raise HTTPException(status_code=404, detail="活跃手记不存在")
             return {"ok": True, "status": "retired"}

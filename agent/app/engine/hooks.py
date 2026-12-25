@@ -45,9 +45,9 @@ def expand_forbidden_actions(forbidden_actions: list[str]) -> list[tuple[str, st
                         seen.add(tk)
     return expanded
 
-# 排除清单：后端数据库能查的动态账本与敏感凭据绝不进入长期手记
+# 排除清单：后端数据库能查的动态账本与敏感凭据/联系方式绝不进入长期手记
 EXCLUSION_PATTERN = re.compile(
-    r"(今日积分|当前积分|总积分|赛季排名|第\d+名|连续签到\d+天|订单号|YD\d{8,}|Bearer\s+|eyJ[A-Za-z0-9_-]{10,}|密码|身份证|银行卡号)",
+    r"(今日积分|当前积分|总积分|赛季排名|第\d+名|连续签到\d+天|订单号|YD\d{8,}|Bearer\s+|eyJ[A-Za-z0-9_-]{10,}|密码|身份证|银行卡号|(?<!\d)1[3-9]\d{9}(?!\d)|[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,})",
     re.IGNORECASE,
 )
 
@@ -76,7 +76,7 @@ def validate_note_content(
     if INJECTION_PATTERN.search(combined):
         return "安全拦截：笔记内容疑似包含指令注入或绕过安全规则的话术，已拒绝写入"
     if EXCLUSION_PATTERN.search(combined):
-        return "排除清单拦截：积分、排名、签到天数、订单号或敏感凭据属于实时业务数据/隐私，禁止写入长期记忆"
+        return "排除清单拦截：积分、排名、签到天数、订单号、手机号/邮箱或敏感凭据属于实时业务数据/隐私，禁止写入长期记忆"
 
     if clean_type == "feedback" and (not (why or "").strip() or not (how_to_apply or "").strip()):
         return "feedback 类型笔记必须同时填写 why（用户原话/原因）和 how_to_apply（适用边界），避免后续误套用"

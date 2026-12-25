@@ -197,53 +197,85 @@ async def tool_propose_health_update(
     safe_alternatives: list[str] | None = None,
     basic_info: str = "",
     equipment: list[str] | None = None,
+    remove_equipment: list[str] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any] | None]:
-    """L2 敏感写：AI 绝不能直接修改 HEALTH.md，只能签发健康变更确认卡由用户确认。"""
+    """L2 敏感写：AI 绝不能直接修改 HEALTH.md，只能签发变更确认卡由用户确认。"""
     clean_kind = (kind or "add").strip().lower()
     if clean_kind not in ("add", "update", "resolve"):
         clean_kind = "add"
 
-    title_map = {
-        "add": "确认新增健康/伤病红线",
-        "update": "确认更新健康档案",
-        "resolve": "确认解除伤病限制",
-    }
-    warning = (
-        "解除伤病限制后，教练将不再自动拦截对应禁用动作，请务必确认身体已完全恢复。"
-        if clean_kind == "resolve"
-        else "确认后将写入你的健康档案（HEALTH.md），后续排课将严格遵守这些限制。"
-    )
+    clean_part = (part or "").strip()
+    clean_desc = (description or "").strip()
+    clean_basic = (basic_info or "").strip()
+    clean_forb = [str(x).strip() for x in (forbidden_actions or []) if str(x or "").strip()]
+    clean_alt = [str(x).strip() for x in (safe_alternatives or []) if str(x or "").strip()]
+    clean_eq = [str(x).strip() for x in (equipment or []) if str(x or "").strip()]
+    clean_rem_eq = [str(x).strip() for x in (remove_equipment or []) if str(x or "").strip()]
+
+    is_condition_change = bool(clean_part or clean_desc or clean_forb or clean_alt or clean_kind == "resolve")
+
+    if is_condition_change:
+        title_map = {
+            "add": "确认新增健康/伤病红线",
+            "update": "确认更新健康档案",
+            "resolve": "确认解除伤病限制",
+        }
+        title = title_map[clean_kind]
+        warning = (
+            "解除伤病限制后，教练将不再自动拦截对应禁用动作，请务必确认身体已完全恢复。"
+            if clean_kind == "resolve"
+            else "确认后将写入你的健康档案（HEALTH.md），后续排课将严格遵守这些限制。"
+        )
+    else:
+        title = "确认更新运动条件与器械"
+        warning = "确认后将同步到你的个人档案（HEALTH.md），后续排课与装备推荐将自动参考。"
 
     details: list[dict[str, str]] = []
-    if basic_info:
-        details.append({"label": "基础画像", "value": basic_info})
-    if equipment:
-        details.append({"label": "可用器械", "value": "、".join(equipment)})
-    if part:
-        details.append({"label": "身体部位", "value": part})
-    if description:
-        details.append({"label": "情况描述", "value": description})
-    if forbidden_actions:
-        details.append({"label": "禁止动作", "value": "、".join(forbidden_actions)})
-    if safe_alternatives:
-        details.append({"label": "推荐替代", "value": "、".join(safe_alternatives)})
+    if clean_basic:
+        details.append({"label": "基础画像", "value": clean_basic})
+    if clean_eq:
+        details.append({"label": "新增器械" if clean_rem_eq else "可用器械", "value": "、".join(clean_eq)})
+    if clean_rem_eq:
+        details.append({"label": "移除器械", "value": "、".join(clean_rem_eq)})
+    if clean_part:
+        details.append({"label": "身体部位", "value": clean_part})
+    if clean_desc:
+        details.append({"label": "情况描述", "value": clean_desc})
+    if clean_forb:
+        details.append({"label": "禁止动作", "value": "、".join(clean_forb)})
+    if clean_alt:
+        details.append({"label": "推荐替代", "value": "、".join(clean_alt)})
 
-    summary = f"{part}：{description}" if part and description else (description or basic_info or "更新个人健康档案")
+    if clean_part and clean_desc:
+        summary = f"{clean_part}：{clean_desc}"
+    elif clean_desc:
+        summary = clean_desc
+    else:
+        summary_parts: list[str] = []
+        if clean_basic:
+            summary_parts.append(clean_basic)
+        if clean_eq:
+            summary_parts.append(f"新增器械：{'、'.join(clean_eq)}")
+        if clean_rem_eq:
+            summary_parts.append(f"移除器械：{'、'.join(clean_rem_eq)}")
+        summary = "；".join(summary_parts) or "更新个人健康与运动条件档案"
+
     card = await create_ticket(
         identity.user_id,
         action_type="health_update",
-        title=title_map[clean_kind],
+        title=title,
         summary=summary,
         warning=warning,
         details=details,
         payload={
             "kind": clean_kind,
-            "part": part,
-            "description": description,
-            "forbiddenActions": forbidden_actions or [],
-            "safeAlternatives": safe_alternatives or [],
-            "basicInfo": basic_info,
-            "equipment": equipment or [],
+            "part": clean_part,
+            "description": clean_desc,
+            "forbiddenActions": clean_forb,
+            "safeAlternatives": clean_alt,
+            "basicInfo": clean_basic,
+            "equipment": clean_eq,
+            "removeEquipment": clean_rem_eq,
         },
     )
     return {"ticketCreated": True, "card": card}, card

@@ -276,14 +276,20 @@
     <!-- 三栏透明教练档案夹抽屉 -->
     <el-drawer v-model="workspaceDrawer" title="教练档案夹（本地 Markdown 真相）" size="460px">
       <el-tabs v-model="workspaceTab" @tab-change="onWorkspaceTabChange">
-        <!-- Tab 1: 健康红线 HEALTH.md -->
-        <el-tab-pane name="health" label="健康红线">
+        <!-- Tab 1: 健康与条件 HEALTH.md -->
+        <el-tab-pane name="health" label="健康与条件">
           <div v-loading="loadingHealth" class="ws-section">
             <div v-if="healthProposals.length" class="proposal-box">
-              <div class="ws-subtitle">待你确认的健康变更（{{ healthProposals.length }}）</div>
+              <div class="ws-subtitle">待你确认的档案变更（{{ healthProposals.length }}）</div>
               <div v-for="p in healthProposals" :key="p.id" class="proposal-card">
                 <div class="proposal-text">
-                  <b>{{ p.payload?.part || '健康档案' }}</b>：{{ p.payload?.description || p.payload?.basicInfo }}
+                  <b>{{ proposalTitle(p.payload) }}</b><template v-if="proposalSummary(p.payload)">：{{ proposalSummary(p.payload) }}</template>
+                  <div v-if="(p.payload?.equipment || []).length" class="proposal-sub">
+                    可用器械：+{{ p.payload.equipment.join('、') }}
+                  </div>
+                  <div v-if="(p.payload?.remove_equipment || p.payload?.removeEquipment || []).length" class="proposal-sub">
+                    移除器械：{{ (p.payload.remove_equipment || p.payload.removeEquipment).join('、') }}
+                  </div>
                   <div v-if="p.payload?.forbidden_actions?.length || p.payload?.forbiddenActions?.length" class="proposal-sub">
                     禁用动作：{{ (p.payload.forbidden_actions || p.payload.forbiddenActions).join('、') }}
                   </div>
@@ -296,7 +302,7 @@
             </div>
 
             <div class="ws-hint">
-              这里的伤病与禁用动作每轮 100% 注入教练上下文，并由安全 Hook 在代码层硬拦截。
+              这里的身体条件、可用器械与伤病红线每轮 100% 注入教练上下文，伤病禁用动作由安全 Hook 在代码层硬拦截。
             </div>
             <el-form label-position="top" size="small">
               <el-form-item label="基础画像（身高/体重/体能基础）">
@@ -1038,6 +1044,21 @@ async function loadHealth() {
   } finally {
     loadingHealth.value = false
   }
+}
+
+function proposalTitle(payload) {
+  if (!payload) return '档案变更'
+  if (payload.part) return payload.part
+  const hasEquipOrBasic =
+    Boolean(payload.basic_info || payload.basicInfo) ||
+    Boolean((payload.equipment || []).length) ||
+    Boolean((payload.remove_equipment || payload.removeEquipment || []).length)
+  return hasEquipOrBasic ? '运动条件与器械' : '健康档案'
+}
+
+function proposalSummary(payload) {
+  if (!payload) return ''
+  return payload.description || payload.basic_info || payload.basicInfo || ''
 }
 
 function addHealthCondition() {

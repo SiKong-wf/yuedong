@@ -173,10 +173,16 @@ async def apply_health_patch(user_id: int, patch: dict[str, Any]) -> HealthProfi
     now_date = utcnow_iso()[:10]
 
     basic_info = str(patch.get("basicInfo") or patch.get("basic_info") or "").strip() or current.basic_info
-    equipment = list(current.equipment)
+    remove_set = {
+        item.lower()
+        for item in _clean_str_list(patch.get("removeEquipment") or patch.get("remove_equipment") or [])
+    }
+    equipment = [eq for eq in current.equipment if eq.lower() not in remove_set]
+    existing_eq_lower = {eq.lower() for eq in equipment}
     for eq in _clean_str_list(patch.get("equipment") or []):
-        if eq not in equipment:
+        if eq.lower() not in existing_eq_lower:
             equipment.append(eq)
+            existing_eq_lower.add(eq.lower())
 
     conditions = [c.to_dict() for c in current.conditions]
     part = str(patch.get("part") or "").strip()
@@ -237,16 +243,100 @@ def list_proposals(user_id: int, only_pending: bool = True) -> list[dict[str, An
     return [r for r in rows if isinstance(r, dict)]
 
 
+def _merge_unique_ci(existing: list[str], incoming: list[str]) -> list[str]:
+    merged: list[str] = []
+    seen: set[str] = set()
+    for item in existing + incoming:
+        clean = str(item or "").strip()
+        if clean and clean.lower() not in seen:
+            merged.append(clean)
+            seen.add(clean.lower())
+    return merged
+
+
+def _merge_proposal_payload(old_payload: dict[str, Any], new_payload: dict[str, Any]) -> dict[str, Any]:
+    merged = dict(old_payload)
+    old_desc = str(old_payload.get("description") or "").strip()
+    new_desc = str(new_payload.get("description") or "").strip()
+    if new_desc:
+        if not old_desc or old_desc.lower() in new_desc.lower():
+            merged["description"] = new_desc
+        elif new_desc.lower() not in old_desc.lower():
+            merged["description"] = f"{old_desc}；{new_desc}"[:300]
+
+    for snake, camel in (
+        ("forbidden_actions", "forbiddenActions"),
+        ("safe_alternatives", "safeAlternatives"),
+    ):
+        old_vals = _clean_str_list(old_payload.get(snake) or old_payload.get(camel))
+        new_vals = _clean_str_list(new_payload.get(snake) or new_payload.get(camel))
+        if old_vals or new_vals:
+            merged[snake] = _merge_unique_ci(old_vals, new_vals)
+            merged.pop(camel, None)
+
+    new_basic = str(new_payload.get("basic_info") or new_payload.get("basicInfo") or "").strip()
+    if new_basic:
+        merged["basic_info"] = new_basic
+        merged.pop("basicInfo", None)
+
+    old_add_eq = _clean_str_list(old_payload.get("equipment"))
+    new_add_eq = _clean_str_list(new_payload.get("equipment"))
+    old_rem_eq = _clean_str_list(old_payload.get("remove_equipment") or old_payload.get("removeEquipment"))
+    new_rem_eq = _clean_str_list(new_payload.get("remove_equipment") or new_payload.get("removeEquipment"))
+
+    new_add_lower = {x.lower() for x in new_add_eq}
+    new_rem_lower = {x.lower() for x in new_rem_eq}
+    combined_add = [x for x in _merge_unique_ci(old_add_eq, new_add_eq) if x.lower() not in new_rem_lower]
+    combined_rem = [x for x in _merge_unique_ci(old_rem_eq, new_rem_eq) if x.lower() not in new_add_lower]
+    if combined_add or "equipment" in old_payload or "equipment" in new_payload:
+        merged["equipment"] = combined_add
+    if combined_rem or "remove_equipment" in old_payload or "remove_equipment" in new_payload or "removeEquipment" in old_payload or "removeEquipment" in new_payload:
+        merged["remove_equipment"] = combined_rem
+        merged.pop("removeEquipment", None)
+    return merged
+
+
+def _is_same_pending_proposal(old_payload: dict[str, Any], new_payload: dict[str, Any]) -> bool:
+    old_kind = str(old_payload.get("kind") or "add").strip().lower()
+    new_kind = str(new_payload.get("kind") or "add").strip().lower()
+    if (old_kind == "resolve") != (new_kind == "resolve"):
+        return False
+
+    old_part = str(old_payload.get("part") or "").strip().lower()
+    new_part = str(new_payload.get("part") or "").strip().lower()
+    if old_part or new_part:
+        return bool(old_part) and old_part == new_part
+
+    old_desc = str(old_payload.get("description") or "").strip().lower()
+    new_desc = str(new_payload.get("description") or "").strip().lower()
+    if not old_desc and not new_desc:
+        return True
+    return bool(old_desc) and old_desc == new_desc
+
+
 async def add_proposal(user_id: int, payload: dict[str, Any], source: str = "background") -> dict[str, Any]:
-    """后台或工具检测到健康信号时，仅写入待确认提案列表，绝不擅改 HEALTH.md。"""
+    """后台或工具检测到健康信号时，仅写入待确认提案列表（同部位/同条件自动合并去重），绝不擅改 HEALTH.md。"""
     async with user_lock(user_id):
         rows = list_proposals(user_id, only_pending=False)
+        now = utcnow_iso()
+        for row in reversed(rows):
+            if row.get("status") != "pending":
+                continue
+            old_payload = row.get("payload")
+            if isinstance(old_payload, dict) and _is_same_pending_proposal(old_payload, payload):
+                row["payload"] = _merge_proposal_payload(old_payload, payload)
+                row["source"] = source
+                row["updatedAt"] = now
+                row["mergeCount"] = int(row.get("mergeCount") or 1) + 1
+                atomic_write_json(_proposals_path(user_id), rows[-30:])
+                return dict(row)
+
         proposal = {
             "id": uuid.uuid4().hex[:12],
             "status": "pending",
             "source": source,
-            "payload": payload,
-            "createdAt": utcnow_iso(),
+            "payload": dict(payload),
+            "createdAt": now,
         }
         rows.append(proposal)
         # 只保留最近 30 条提案记录

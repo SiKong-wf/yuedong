@@ -63,11 +63,78 @@ def _load_meta(user_id: int) -> dict[str, Any]:
     data.setdefault("usage", {})
     data.setdefault("watermarks", {})
     data.setdefault("latestSessionSummaries", [])
+    data.setdefault("rejectedNotes", [])
+    data.setdefault("notesRevision", 0)
     return data
 
 
 def _save_meta(user_id: int, meta: dict[str, Any]) -> None:
     atomic_write_json(_meta_path(user_id), meta)
+
+
+def _bump_revision(meta: dict[str, Any]) -> int:
+    new_rev = int(meta.get("notesRevision") or 0) + 1
+    meta["notesRevision"] = new_rev
+    return new_rev
+
+
+def _prune_rejected_rows(rows: Any, *, days: int = 30, limit: int = 20) -> list[dict[str, Any]]:
+    if not isinstance(rows, list):
+        return []
+    cutoff = utcnow() - timedelta(days=max(1, int(days)))
+    valid: list[dict[str, Any]] = []
+    for item in rows:
+        if not isinstance(item, dict):
+            continue
+        ts = _parse_dt(item.get("rejectedAt"))
+        if ts is not None and ts < cutoff:
+            continue
+        if not str(item.get("slug") or "").strip() and not str(item.get("title") or "").strip():
+            continue
+        valid.append(item)
+    return valid[-max(1, int(limit)) :]
+
+
+def _record_rejected_in_meta(
+    meta: dict[str, Any],
+    *,
+    slug: str,
+    title: str,
+    hook: str = "",
+    reason: str = "user_undo",
+) -> None:
+    rows = _prune_rejected_rows(meta.get("rejectedNotes"))
+    clean_slug = (slug or "").strip().lower()
+    rows = [r for r in rows if str(r.get("slug") or "").strip().lower() != clean_slug]
+    rows.append({
+        "slug": clean_slug,
+        "title": (title or clean_slug).strip()[:40],
+        "hook": (hook or "").strip()[:50],
+        "reason": reason,
+        "rejectedAt": utcnow_iso(),
+    })
+    meta["rejectedNotes"] = rows[-20:]
+
+
+def _clear_rejected_in_meta(meta: dict[str, Any], slug: str) -> None:
+    rows = meta.get("rejectedNotes")
+    if not isinstance(rows, list):
+        return
+    clean_slug = (slug or "").strip().lower()
+    meta["rejectedNotes"] = [
+        r for r in rows if isinstance(r, dict) and str(r.get("slug") or "").strip().lower() != clean_slug
+    ]
+
+
+def get_notes_revision(user_id: int) -> int:
+    """读取用户笔记仓乐观版本号，用于后台整合落盘前检测并发手改。"""
+    return int(_load_meta(user_id).get("notesRevision") or 0)
+
+
+def get_recent_rejected_notes(user_id: int, *, days: int = 30, limit: int = 20) -> list[dict[str, Any]]:
+    """返回用户近期主动撤销/淡出/删除的记忆清单，防止后台慢通道复活已拒绝记忆。"""
+    meta = _load_meta(user_id)
+    return _prune_rejected_rows(meta.get("rejectedNotes"), days=days, limit=limit)
 
 
 def _parse_dt(text: str | None) -> datetime | None:
@@ -263,6 +330,7 @@ async def save_note(
     slug: str | None = None,
     expires: str | None = None,
     pinned: bool = False,
+    clear_rejection: bool = True,
 ) -> NoteEntry:
     """新增或更新一条手记并原子重建 MEMORY.md。"""
     clean_type = (note_type or "").strip().lower()
@@ -312,6 +380,11 @@ async def save_note(
             status="active",
         )
         atomic_write_text(target, _render_note_file(entry))
+        fresh_meta = _load_meta(user_id)
+        if clear_rejection:
+            _clear_rejected_in_meta(fresh_meta, resolved_slug)
+        _bump_revision(fresh_meta)
+        _save_meta(user_id, fresh_meta)
         _rebuild_index_unlocked(user_id)
         return entry
 
@@ -451,16 +524,39 @@ def search_notes(user_id: int, query: str, *, include_retired: bool = True, limi
     ]
 
 
-async def retire_note(user_id: int, slug: str) -> bool:
-    """将单条活跃手记移入 retired/ 并重建目录。"""
+async def retire_note(
+    user_id: int,
+    slug: str,
+    *,
+    record_rejection: bool = False,
+    reason: str = "user_retire",
+) -> bool:
+    """将单条活跃手记移入 retired/ 并重建目录；用户主动撤销/淡出时记入近期拒绝清单。"""
     clean_slug = validate_slug(slug)
     async with user_lock(user_id):
         src = safe_join(user_id, "notes", f"{clean_slug}.md")
         if not src.exists():
             return False
+        note_meta: dict[str, Any] = {}
+        if record_rejection:
+            try:
+                note_meta, _ = parse_frontmatter(src.read_text(encoding="utf-8"))
+            except OSError:
+                note_meta = {}
         dst = safe_join(user_id, "retired", f"{clean_slug}.md")
         dst.parent.mkdir(parents=True, exist_ok=True)
         src.replace(dst)
+        fresh_meta = _load_meta(user_id)
+        if record_rejection:
+            _record_rejected_in_meta(
+                fresh_meta,
+                slug=clean_slug,
+                title=str(note_meta.get("title") or clean_slug),
+                hook=str(note_meta.get("hook") or ""),
+                reason=reason,
+            )
+        _bump_revision(fresh_meta)
+        _save_meta(user_id, fresh_meta)
         _rebuild_index_unlocked(user_id)
         return True
 
@@ -483,24 +579,46 @@ async def restore_note(user_id: int, slug: str) -> bool:
         fresh_meta = _load_meta(user_id)
         usage = fresh_meta["usage"].setdefault(clean_slug, {"usedCount": 0, "lastUsedAt": None})
         usage["lastUsedAt"] = utcnow_iso()
+        _clear_rejected_in_meta(fresh_meta, clean_slug)
+        _bump_revision(fresh_meta)
         _save_meta(user_id, fresh_meta)
         _rebuild_index_unlocked(user_id)
         return True
 
 
-async def delete_note_permanently(user_id: int, slug: str) -> bool:
+async def delete_note_permanently(
+    user_id: int,
+    slug: str,
+    *,
+    record_rejection: bool = True,
+) -> bool:
     """彻底删除单条手记（支持删除 notes/ 或 retired/ 下的文件）。"""
     clean_slug = validate_slug(slug)
     async with user_lock(user_id):
         removed = False
+        note_meta: dict[str, Any] = {}
         for folder in ("notes", "retired"):
             path = safe_join(user_id, folder, f"{clean_slug}.md")
             if path.exists():
+                if record_rejection and not note_meta:
+                    try:
+                        note_meta, _ = parse_frontmatter(path.read_text(encoding="utf-8"))
+                    except OSError:
+                        note_meta = {}
                 path.unlink()
                 removed = True
         if removed:
             fresh_meta = _load_meta(user_id)
             fresh_meta.get("usage", {}).pop(clean_slug, None)
+            if record_rejection:
+                _record_rejected_in_meta(
+                    fresh_meta,
+                    slug=clean_slug,
+                    title=str(note_meta.get("title") or clean_slug),
+                    hook=str(note_meta.get("hook") or ""),
+                    reason="user_delete",
+                )
+            _bump_revision(fresh_meta)
             _save_meta(user_id, fresh_meta)
             _rebuild_index_unlocked(user_id)
         return removed
@@ -517,8 +635,11 @@ async def toggle_pin(user_id: int, slug: str, pinned: bool) -> NoteEntry | None:
         meta["pinned"] = bool(pinned)
         meta["modified"] = utcnow_iso()
         atomic_write_text(path, render_frontmatter(meta, body))
+        fresh_meta = _load_meta(user_id)
+        _bump_revision(fresh_meta)
+        _save_meta(user_id, fresh_meta)
         _rebuild_index_unlocked(user_id)
-        return _parse_note_file(path, "active", _load_meta(user_id).get("usage") or {}, utcnow())
+        return _parse_note_file(path, "active", fresh_meta.get("usage") or {}, utcnow())
 
 
 async def forget_by_query(user_id: int, query_or_slug: str) -> dict[str, Any]:
@@ -531,7 +652,7 @@ async def forget_by_query(user_id: int, query_or_slug: str) -> dict[str, Any]:
     try:
         slug = validate_slug(raw)
         if safe_join(user_id, "notes", f"{slug}.md").exists():
-            await retire_note(user_id, slug)
+            await retire_note(user_id, slug, record_rejection=True, reason="user_forget")
             return {"status": "forgotten", "slug": slug, "candidates": []}
     except SandboxViolation:
         pass
@@ -542,7 +663,7 @@ async def forget_by_query(user_id: int, query_or_slug: str) -> dict[str, Any]:
         return {"status": "not_found", "candidates": []}
     if len(matches) == 1 and matches[0]["matchScore"] >= 0.65:
         slug = matches[0]["slug"]
-        await retire_note(user_id, slug)
+        await retire_note(user_id, slug, record_rejection=True, reason="user_forget")
         return {"status": "forgotten", "slug": slug, "title": matches[0]["title"], "candidates": []}
     return {"status": "ambiguous", "candidates": matches}
 
@@ -574,6 +695,9 @@ async def retire_stale_notes(user_id: int) -> list[str]:
                     src.replace(dst)
                     retired_slugs.append(note.slug)
         if retired_slugs:
+            fresh_meta = _load_meta(user_id)
+            _bump_revision(fresh_meta)
+            _save_meta(user_id, fresh_meta)
             _rebuild_index_unlocked(user_id)
     return retired_slugs
 
@@ -633,5 +757,29 @@ async def increment_daily_extract_count(user_id: int, day_str: str) -> int:
         for old_day in sorted(daily.keys())[:-7]:
             daily.pop(old_day, None)
         meta["dailyExtract"] = daily
+        _save_meta(user_id, meta)
+        return new_count
+
+
+def get_daily_consolidate_count(user_id: int, day_str: str) -> int:
+    meta = _load_meta(user_id)
+    daily = meta.get("dailyConsolidate")
+    if not isinstance(daily, dict):
+        return 0
+    return int(daily.get(day_str) or 0)
+
+
+async def increment_daily_consolidate_count(user_id: int, day_str: str) -> int:
+    """递增当日 Stage 2 整合次数，仅保留最近 7 天键值防 _meta.json 膨胀。"""
+    async with user_lock(user_id):
+        meta = _load_meta(user_id)
+        daily = meta.get("dailyConsolidate")
+        if not isinstance(daily, dict):
+            daily = {}
+        new_count = int(daily.get(day_str) or 0) + 1
+        daily[day_str] = new_count
+        for old_day in sorted(daily.keys())[:-7]:
+            daily.pop(old_day, None)
+        meta["dailyConsolidate"] = daily
         _save_meta(user_id, meta)
         return new_count

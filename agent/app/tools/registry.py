@@ -153,7 +153,7 @@ MEMORY_TOOLS: list[dict[str, Any]] = [
     ),
     _fn(
         "save_note",
-        "记住一条跨会话有用的私人信息（严禁记录积分/排名/打卡记录/订单/帮亲友问的信息）。feedback 类型必须写清 why 和 how_to_apply。",
+        "记住一条跨会话有用的私人软信息（作息/喜好/风格 profile、纠偏 feedback、目标 goal、临时日程/短期体感 episode）；严禁记录积分/排名/打卡记录/订单/帮亲友问的信息，也不要把身高体重、固定可用器械或伤病红线重复记入此工具（请改调 propose_health_update）。feedback 类型必须写清 why 和 how_to_apply。",
         {
             "note_type": {"type": "string", "enum": ["profile", "feedback", "goal", "episode"]},
             "title": {"type": "string", "description": "简短标题（≤20字）"},
@@ -201,7 +201,7 @@ MEMORY_TOOLS: list[dict[str, Any]] = [
     ),
     _fn(
         "propose_health_update",
-        "提议新增、更新或解除用户健康档案/伤病红线（HEALTH.md），生成确认卡由用户确认后才落盘。",
+        "提议新增、更新或解除用户的身体条件、长期可用器械增删或伤病红线（HEALTH.md），生成确认卡由用户确认后才落盘。",
         {
             "kind": {"type": "string", "enum": ["add", "update", "resolve"]},
             "part": {"type": "string", "description": "部位，如 左膝 / 腰椎"},
@@ -209,7 +209,8 @@ MEMORY_TOOLS: list[dict[str, Any]] = [
             "forbidden_actions": {"type": "array", "items": {"type": "string"}, "description": "禁止动作列表"},
             "safe_alternatives": {"type": "array", "items": {"type": "string"}, "description": "推荐替代动作"},
             "basic_info": {"type": "string", "description": "身高体重体能等基础画像"},
-            "equipment": {"type": "array", "items": {"type": "string"}, "description": "可用器械列表"},
+            "equipment": {"type": "array", "items": {"type": "string"}, "description": "新增的长期可用器械列表"},
+            "remove_equipment": {"type": "array", "items": {"type": "string"}, "description": "需从档案中移除的不再持有器械列表"},
         },
         required=["kind"],
     ),
@@ -453,6 +454,7 @@ async def dispatch_tool(
                 safe_alternatives=args.get("safe_alternatives"),
                 basic_info=str(args.get("basic_info") or ""),
                 equipment=args.get("equipment"),
+                remove_equipment=args.get("remove_equipment"),
             )
         elif name == "search_gear_and_deals":
             data = await search_gear_and_deals(
