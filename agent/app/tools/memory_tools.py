@@ -1,13 +1,17 @@
 """文件级长期记忆与课表工具（带确定性 Hook 拦截与真实引用遥测）。"""
 
+import logging
 from typing import Any
 
 from ..actions.ticket_store import create_ticket
 from ..auth import UserIdentity
 from ..engine.hooks import check_plan_against_health, validate_note_content
+from ..gateway_client import GatewayClient, GatewayError, gateway_client
 from ..workspace.health_store import read_health
 from ..workspace.memory_store import forget_by_query, read_note, save_note, search_notes
 from ..workspace.plan_store import save_plan
+
+logger = logging.getLogger(__name__)
 
 
 async def tool_read_note(identity: UserIdentity, slug: str) -> dict[str, Any]:
@@ -86,26 +90,101 @@ async def tool_update_plan(
     goal: str = "",
     items: list[dict[str, Any]] | None = None,
     notes: str = "",
+    allow_unmatched: bool = False,
+    gw: GatewayClient | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any] | None]:
-    """L1 轻写（含 Pre-Write 安全自愈 Hook）：写入 PLAN.md 前强制扫描 HEALTH.md 禁用动作。"""
+    """L1 轻写（Pre-Write 健康红线 Hook + 运动项目强一致等值匹配门禁）。"""
+    raw_items = [item for item in (items or []) if isinstance(item, dict)]
+
+    # 门禁 1（最高优先）：伤病红线硬拦截，避免出现“先问要不要新增禁用动作”的顺序倒挂
     health = read_health(identity.user_id)
-    violation = check_plan_against_health(items or [], notes, health)
+    violation = check_plan_against_health(raw_items, notes, health)
     if violation is not None:
         # 不写盘！把结构化违规报告退回给模型，驱动模型当轮自动替换动作并重调 update_plan
         return violation, None
+
+    # 门禁 2：实时查询用户「我的运动」，做严格等值匹配并自动绑定 user_sport_id
+    client = gw or gateway_client
+    resolved_items: list[dict[str, Any]] = [dict(item) for item in raw_items]
+    unmatched_sports: list[str] = []
+    gateway_warning: str | None = None
+
+    my_sports_raw: Any = None
+    try:
+        my_sports_raw = await client.get("/api/sport/my-types", identity.token, params={"all": "false"})
+    except GatewayError as exc:
+        logger.warning("update_plan 查询我的运动失败，降级保存课表：%s", exc)
+        gateway_warning = f"暂时无法校验「我的运动」列表（{exc}），已按原样保存课表，待恢复后对账。"
+
+    if isinstance(my_sports_raw, list):
+        existing_sports: list[dict[str, Any]] = []
+        exact_by_name: dict[str, dict[str, Any]] = {}
+        for row in my_sports_raw:
+            if not isinstance(row, dict):
+                continue
+            name = str(row.get("name") or "").strip()
+            sport_id = row.get("id")
+            if not name or sport_id is None:
+                continue
+            try:
+                clean_id = int(sport_id)
+            except (TypeError, ValueError):
+                continue
+            entry = {"id": clean_id, "name": name}
+            existing_sports.append(entry)
+            exact_by_name.setdefault(name.lower(), entry)
+
+        seen_unmatched: set[str] = set()
+        for item in resolved_items:
+            sport_name = str(item.get("sport") or "").strip()
+            if not sport_name:
+                continue
+            matched = exact_by_name.get(sport_name.lower())
+            if matched is not None:
+                item["sport"] = matched["name"]
+                item["user_sport_id"] = matched["id"]
+            else:
+                item.pop("user_sport_id", None)
+                item.pop("userSportId", None)
+                key = sport_name.lower()
+                if key not in seen_unmatched:
+                    seen_unmatched.add(key)
+                    unmatched_sports.append(sport_name)
+
+        if unmatched_sports and not allow_unmatched:
+            # 刻意不设置 blocked=True，避免将正常业务确认混入 Trace 的安全 Hook 拦截指标
+            return {
+                "saved": False,
+                "needsUserDecision": True,
+                "unmatchedSports": unmatched_sports,
+                "existingSports": existing_sports,
+                "instruction": (
+                    "课表草案包含用户「我的运动」中尚未创建的运动项目，本次暂未写入 PLAN.md。"
+                    "若用户本轮尚未明确要求新增这些项目，严禁擅自调用 create_my_sport！"
+                    "请先向用户展示完整课表草案并列出未创建项目，明确询问："
+                    "（1）是否为你新增这些运动项目并保存课表；"
+                    "（2）或替换为已有运动项目；"
+                    "（3）或暂不新增、按临时项直接保存（用户明确同意不新增时，携带 allow_unmatched=true 重新调用 update_plan）。"
+                ),
+            }, None
 
     plan = await save_plan(
         identity.user_id,
         title=title,
         goal=goal,
-        items=items or [],
+        items=resolved_items,
         notes=notes,
     )
     notice = {
         "kind": "plan_updated",
         "text": f"已更新本周课表：{plan.title}（共 {len(plan.items)} 项）",
     }
-    return {"saved": True, "plan": plan.to_dict()}, notice
+    payload: dict[str, Any] = {"saved": True, "plan": plan.to_dict()}
+    if unmatched_sports:
+        payload["unmatchedSports"] = unmatched_sports
+    if gateway_warning:
+        payload["warning"] = gateway_warning
+    return payload, notice
 
 
 async def tool_propose_health_update(

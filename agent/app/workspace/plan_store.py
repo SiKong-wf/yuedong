@@ -79,6 +79,16 @@ async def fetch_plan_records(client, token: str, plan: PlanData, now: datetime) 
     return await fetch_records(client, token, start, start + timedelta(days=6))
 
 
+def _parse_optional_positive_int(raw: Any) -> int | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        val = int(raw)
+    except (TypeError, ValueError):
+        return None
+    return val if val > 0 else None
+
+
 def read_plan(user_id: int) -> PlanData:
     """读取并解析用户当前 PLAN.md；无课表时返回空对象。"""
     path = _plan_path(user_id)
@@ -97,12 +107,16 @@ def read_plan(user_id: int) -> PlanData:
             target_min = max(1, int(raw_item.get("target_min") or raw_item.get("targetMin") or 30))
         except (TypeError, ValueError):
             target_min = 30
+        user_sport_id = _parse_optional_positive_int(
+            raw_item.get("user_sport_id") if raw_item.get("user_sport_id") is not None else raw_item.get("userSportId")
+        )
         items.append(
             PlanItem(
                 day=str(raw_item.get("day") or "").strip() or "灵活",
                 sport=sport,
                 target_min=target_min,
                 note=str(raw_item.get("note") or "").strip(),
+                user_sport_id=user_sport_id,
             )
         )
     return PlanData(
@@ -139,12 +153,16 @@ async def save_plan(
                 target_min = max(1, min(int(raw_item.get("target_min") or raw_item.get("targetMin") or 30), 360))
             except (TypeError, ValueError):
                 target_min = 30
+            user_sport_id = _parse_optional_positive_int(
+                raw_item.get("user_sport_id") if raw_item.get("user_sport_id") is not None else raw_item.get("userSportId")
+            )
             clean_items.append(
                 PlanItem(
                     day=str(raw_item.get("day") or "").strip() or "灵活",
                     sport=sport,
                     target_min=target_min,
                     note=str(raw_item.get("note") or "").strip(),
+                    user_sport_id=user_sport_id,
                 )
             )
         plan = PlanData(
@@ -165,6 +183,7 @@ async def save_plan(
                 {
                     "day": item.day,
                     "sport": item.sport,
+                    **({"user_sport_id": item.user_sport_id} if item.user_sport_id is not None else {}),
                     "target_min": item.target_min,
                     **({"note": item.note} if item.note else {}),
                 }
@@ -199,12 +218,11 @@ def _parse_submit_dt(raw: Any) -> datetime | None:
     return None
 
 
-def _sport_matches(plan_sport: str, record_sport: str) -> bool:
+def _sport_exact_matches(plan_sport: str, record_sport: str) -> bool:
+    """严格等值匹配运动名（去首尾空白且大小写不敏感），杜绝子串包含串台。"""
     a = (plan_sport or "").strip().lower()
     b = (record_sport or "").strip().lower()
-    if not a or not b:
-        return False
-    return a == b or a in b or b in a
+    return bool(a and b and a == b)
 
 
 def reconcile_plan_with_records(
@@ -212,7 +230,7 @@ def reconcile_plan_with_records(
     records: list[dict[str, Any]],
     now: datetime | None = None,
 ) -> dict[str, Any]:
-    """用确定性代码将本周真实运动记录与 PLAN.md 逐项对账。"""
+    """用确定性代码将本周真实运动记录与 PLAN.md 逐项对账（ID 优先 + 名称严格等值两轮核销）。"""
     ref_now = now or datetime.now()
     week_start = week_start_for(plan, ref_now)
     week_end = week_start + timedelta(days=7)
@@ -228,9 +246,10 @@ def reconcile_plan_with_records(
             continue
         week_records.append(rec)
 
-    # 提取本周打卡分钟数池，按运动名称顺序核销各课表项
+    # 提取本周打卡分钟数池，记录 userSportId 与运动名称供两轮精确核销
     remaining_minutes: list[dict[str, Any]] = [
         {
+            "userSportId": _parse_optional_positive_int(rec.get("userSportId")),
             "sport": str(rec.get("sportName") or "").strip(),
             "minutes": round(int(rec.get("duration") or 0) / 60, 1),
             "weekday": (_parse_submit_dt(rec.get("submitTime") or rec.get("createTime")) or ref_now).weekday() + 1,
@@ -238,24 +257,49 @@ def reconcile_plan_with_records(
         for rec in week_records
     ]
 
+    done_per_item: list[float] = [0.0] * len(plan.items)
+
+    # 第一轮：优先按 user_sport_id 精确核销（抗运动中途改名且绝不误抢）
+    for idx, item in enumerate(plan.items):
+        if item.user_sport_id is None:
+            continue
+        done_min = done_per_item[idx]
+        for rec in remaining_minutes:
+            if rec["minutes"] <= 0:
+                continue
+            if rec["userSportId"] == item.user_sport_id:
+                take = min(rec["minutes"], max(0.0, item.target_min - done_min))
+                done_min += take
+                rec["minutes"] -= take
+                if done_min >= item.target_min:
+                    break
+        done_per_item[idx] = done_min
+
+    # 第二轮：对无 ID 的旧课表/临时项（或按 ID 未命中但存在同名新建运动的项）做严格等值名核销
+    for idx, item in enumerate(plan.items):
+        if item.user_sport_id is not None and done_per_item[idx] > 0:
+            continue
+        done_min = done_per_item[idx]
+        for rec in remaining_minutes:
+            if rec["minutes"] <= 0:
+                continue
+            if _sport_exact_matches(item.sport, rec["sport"]):
+                take = min(rec["minutes"], max(0.0, item.target_min - done_min))
+                done_min += take
+                rec["minutes"] -= take
+                if done_min >= item.target_min:
+                    break
+        done_per_item[idx] = done_min
+
     item_results: list[dict[str, Any]] = []
     total_target = 0
     total_done_capped = 0
     completed_count = 0
     today_items: list[dict[str, Any]] = []
 
-    for item in plan.items:
+    for idx, item in enumerate(plan.items):
         total_target += item.target_min
-        done_min = 0.0
-        for rec in remaining_minutes:
-            if rec["minutes"] <= 0:
-                continue
-            if _sport_matches(item.sport, rec["sport"]):
-                take = min(rec["minutes"], max(0.0, item.target_min - done_min))
-                done_min += take
-                rec["minutes"] -= take
-                if done_min >= item.target_min:
-                    break
+        done_min = done_per_item[idx]
         completed = done_min >= item.target_min * 0.9
         if completed:
             completed_count += 1
@@ -265,6 +309,7 @@ def reconcile_plan_with_records(
         entry = {
             "day": item.day,
             "sport": item.sport,
+            "userSportId": item.user_sport_id,
             "targetMin": item.target_min,
             "doneMin": round(done_min, 1),
             "remainingMin": max(0, int(round(item.target_min - done_min))),

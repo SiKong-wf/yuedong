@@ -135,25 +135,31 @@ async def test_plan_pre_write_hook_blocks_then_allows_self_heal(user_identity: U
         ],
     )
 
+    gw = FakeGatewayClient({("GET", "/api/sport/my-types"): [{"id": 2, "name": "游泳", "icon": "🏊"}]})
+
     # 1. 模型误排跳绳 -> Pre-Write Hook 当场打回，不写盘
     blocked_res, notice = await tool_update_plan(
         user_identity,
         title="减脂课表",
         items=[{"day": "周六", "sport": "跳绳", "target_min": 30}],
+        gw=gw,
     )
     assert blocked_res.get("blocked") is True
     assert notice is None
     assert read_plan(user_identity.user_id).items == []
 
-    # 2. 模型自愈替换为游泳 -> 放行并原子落盘
+    # 2. 模型自愈替换为游泳 -> 放行并原子落盘（自动绑定 user_sport_id=2）
     ok_res, ok_notice = await tool_update_plan(
         user_identity,
         title="护膝减脂课表",
         items=[{"day": "周六", "sport": "游泳", "target_min": 30, "note": "避免跳绳，保护左膝"}],
+        gw=gw,
     )
     assert ok_res.get("saved") is True
     assert ok_notice is not None
-    assert len(read_plan(user_identity.user_id).items) == 1
+    saved_plan = read_plan(user_identity.user_id)
+    assert len(saved_plan.items) == 1
+    assert saved_plan.items[0].user_sport_id == 2
 
 
 async def test_action_ticket_idempotency_for_sport_record_and_health(user_identity: UserIdentity):
@@ -226,11 +232,14 @@ async def test_plan_hook_blocks_synonym_variants_and_transition_clauses(user_ide
         ],
     )
 
+    gw = FakeGatewayClient({("GET", "/api/sport/my-types"): [{"id": 2, "name": "游泳", "icon": "🏊"}]})
+
     # 1. 禁深蹲 -> 同族变体“保加利亚分腿蹲”被拦
     b1, _ = await tool_update_plan(
         user_identity,
         title="下肢训练",
         items=[{"day": "周二", "sport": "保加利亚分腿蹲", "target_min": 25}],
+        gw=gw,
     )
     assert b1.get("blocked") is True
 
@@ -239,6 +248,7 @@ async def test_plan_hook_blocks_synonym_variants_and_transition_clauses(user_ide
         user_identity,
         title="有氧替代",
         items=[{"day": "周三", "sport": "居家训练", "target_min": 20, "note": "不要深蹲改为波比跳"}],
+        gw=gw,
     )
     assert b2.get("blocked") is True
 
@@ -247,6 +257,7 @@ async def test_plan_hook_blocks_synonym_variants_and_transition_clauses(user_ide
         user_identity,
         title="护膝合规课表",
         items=[{"day": "周三", "sport": "游泳", "target_min": 30, "note": "避免深蹲，改为靠墙静蹲热身"}],
+        gw=gw,
     )
     assert ok.get("saved") is True and notice is not None
 
@@ -273,3 +284,143 @@ async def test_count_distinct_duration_mentions_and_completeness_warning(user_id
     )
     assert card is not None
     assert "completenessWarning" in res
+
+
+async def test_plan_exact_match_binds_id_and_pauses_for_unmatched_sports(user_identity: UserIdentity):
+    """强一致方案：等值命中自动绑 ID；含未建运动暂不落盘且不污染 Trace 安全指标；Hook 1 优先于未建拦截；网关异常降级。"""
+    from app.gateway_client import GatewayError
+    from app.tools.registry import dispatch_tool
+
+    gw = FakeGatewayClient(
+        {
+            ("GET", "/api/sport/my-types"): [
+                {"id": 10, "name": "健身", "icon": "🏋️"},
+                {"id": 11, "name": "篮球", "icon": "🏀"},
+            ]
+        }
+    )
+
+    # 1. 全部等值命中 -> 落盘 PLAN.md 并持久化 user_sport_id
+    ok_res, ok_notice = await tool_update_plan(
+        user_identity,
+        title="基础周课表",
+        items=[
+            {"day": "周一", "sport": "健身", "target_min": 30},
+            {"day": "周三", "sport": "篮球", "target_min": 40},
+        ],
+        gw=gw,
+    )
+    assert ok_res.get("saved") is True and ok_notice is not None
+    stored = read_plan(user_identity.user_id)
+    assert [(i.sport, i.user_sport_id) for i in stored.items] == [("健身", 10), ("篮球", 11)]
+
+    # 2. 含未建运动（椭圆机）-> 强一致暂不写盘，不覆写原课表，且通过 dispatch_tool 不计入安全 Hook 拦截
+    exec_res = await dispatch_tool(
+        "update_plan",
+        {
+            "title": "新课表草案",
+            "items": [
+                {"day": "周一", "sport": "健身", "target_min": 30},
+                {"day": "周五", "sport": "椭圆机", "target_min": 25},
+            ],
+        },
+        user_identity,
+        gw=gw,
+    )
+    import json
+
+    decision_payload = json.loads(exec_res.output_json)
+    assert decision_payload.get("saved") is False
+    assert decision_payload.get("needsUserDecision") is True
+    assert decision_payload.get("blocked") is None
+    assert decision_payload.get("unmatchedSports") == ["椭圆机"]
+    assert exec_res.status == "ok"
+    assert exec_res.hook is None
+    assert exec_res.notice is None
+    # 原 PLAN.md 未被篡改
+    assert read_plan(user_identity.user_id).title == "基础周课表"
+
+    # 3. 用户明确拒绝新增 -> allow_unmatched=True 放行保存（已有项绑 ID，未建项留 None）
+    allow_res, allow_notice = await tool_update_plan(
+        user_identity,
+        title="临时混合课表",
+        items=[
+            {"day": "周一", "sport": "健身", "target_min": 30},
+            {"day": "周五", "sport": "椭圆机", "target_min": 25},
+        ],
+        allow_unmatched=True,
+        gw=gw,
+    )
+    assert allow_res.get("saved") is True and allow_notice is not None
+    assert allow_res.get("unmatchedSports") == ["椭圆机"]
+    stored_mixed = read_plan(user_identity.user_id)
+    assert [(i.sport, i.user_sport_id) for i in stored_mixed.items] == [("健身", 10), ("椭圆机", None)]
+
+    # 4. 门禁顺序：Hook 1（伤病禁用）必须早于未建运动询问，绝不问用户要不要新增“深蹲”
+    await save_health(
+        user_identity.user_id,
+        conditions=[
+            {
+                "part": "左膝",
+                "description": "半月板旧伤",
+                "forbidden_actions": ["深蹲"],
+                "safe_alternatives": ["游泳"],
+            }
+        ],
+    )
+    hook_first, _ = await tool_update_plan(
+        user_identity,
+        title="含禁用动作草案",
+        items=[{"day": "周二", "sport": "深蹲", "target_min": 20}],
+        gw=gw,
+    )
+    assert hook_first.get("blocked") is True
+    assert hook_first.get("needsUserDecision") is None
+
+    # 5. 网关不可达时优雅降级保存并附带 warning
+    broken_gw = FakeGatewayClient({("GET", "/api/sport/my-types"): GatewayError("gateway down")})
+    degraded, degraded_notice = await tool_update_plan(
+        user_identity,
+        title="降级课表",
+        items=[{"day": "周四", "sport": "游泳", "target_min": 30}],
+        gw=broken_gw,
+    )
+    assert degraded.get("saved") is True and degraded_notice is not None
+    assert "warning" in degraded
+
+
+async def test_plan_reconcile_exact_id_and_name_without_substring_collision(user_identity: UserIdentity):
+    """两轮精确对账：杜绝子串误抢（跑步 vs 跑步机快走）、ID 绑定抗改名、删后重建同名兜底。"""
+    from datetime import datetime
+    from app.workspace.plan_store import reconcile_plan_with_records, save_plan
+
+    now = datetime(2026, 12, 23, 18, 0, 0)  # 周三
+    plan = await save_plan(
+        user_identity.user_id,
+        title="精确对账测试周",
+        week_of="2026-12-21",
+        items=[
+            {"day": "周一", "sport": "跑步", "user_sport_id": 12, "target_min": 30},
+            {"day": "周二", "sport": "跑步机快走", "user_sport_id": 18, "target_min": 30},
+            {"day": "周三", "sport": "游泳", "user_sport_id": 99, "target_min": 30},
+            {"day": "周四", "sport": "跑步", "target_min": 20},  # 旧课表未绑 ID，检验绝不误抢跑步机快走
+        ],
+    )
+
+    records = [
+        # 1) id=12 中途改名为“晨跑” -> 第一轮靠 user_sport_id=12 仍精确核销周一“跑步”
+        {"userSportId": 12, "sportName": "晨跑", "duration": 1800, "submitTime": "2026-12-21 08:00:00"},
+        # 2) id=18 跑步机快走 -> 只核销周二“跑步机快走”，绝不能被周四未绑 ID 的“跑步”通过子串包含误抢
+        {"userSportId": 18, "sportName": "跑步机快走", "duration": 1800, "submitTime": "2026-12-22 19:00:00"},
+        # 3) 游泳删后重建为新 id=105 但保持同名 -> 第二轮严格等值名兜底核销周三“游泳”
+        {"userSportId": 105, "sportName": "游泳", "duration": 1800, "submitTime": "2026-12-23 12:00:00"},
+    ]
+
+    progress = reconcile_plan_with_records(plan, records, now=now)
+    by_day = {item["day"]: item for item in progress["items"]}
+
+    assert by_day["周一"]["completed"] is True and by_day["周一"]["doneMin"] == 30.0
+    assert by_day["周二"]["completed"] is True and by_day["周二"]["doneMin"] == 30.0
+    assert by_day["周三"]["completed"] is True and by_day["周三"]["doneMin"] == 30.0
+    assert by_day["周四"]["completed"] is False and by_day["周四"]["doneMin"] == 0.0
+    assert progress["completedItems"] == 3

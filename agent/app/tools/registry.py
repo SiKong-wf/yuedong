@@ -174,7 +174,7 @@ MEMORY_TOOLS: list[dict[str, Any]] = [
     ),
     _fn(
         "update_plan",
-        "保存或更新用户的本周训练课表（PLAN.md）。写入前会经过健康红线 Hook 校验，若含禁动会报错打回供你重排。",
+        "保存或更新用户的本周训练课表（PLAN.md）。写入前会先经健康红线 Hook 校验，再与用户「我的运动」做严格等值匹配并绑定 ID；若包含未创建运动会返回 needsUserDecision=true 暂不保存，此时严禁擅自调 create_my_sport，必须先征询用户决定。",
         {
             "title": {"type": "string", "description": "课表标题"},
             "goal": {"type": "string", "description": "本周目标"},
@@ -184,7 +184,7 @@ MEMORY_TOOLS: list[dict[str, Any]] = [
                     "type": "object",
                     "properties": {
                         "day": {"type": "string", "description": "周一..周日 或 灵活"},
-                        "sport": {"type": "string", "description": "运动名称（尽量对齐我的运动）"},
+                        "sport": {"type": "string", "description": "运动名称（优先严格使用「我的运动」已有准确名称）"},
                         "target_min": {"type": "integer", "description": "目标分钟数"},
                         "note": {"type": "string", "description": "强度或注意事项"},
                     },
@@ -192,6 +192,10 @@ MEMORY_TOOLS: list[dict[str, Any]] = [
                 },
             },
             "notes": {"type": "string", "description": "补充训练叮嘱"},
+            "allow_unmatched": {
+                "type": "boolean",
+                "description": "默认 false。仅当用户明确拒绝新增未创建运动、要求按临时项目直接保存课表时才传 true。",
+            },
         },
         required=["title", "items"],
     ),
@@ -436,6 +440,8 @@ async def dispatch_tool(
                 goal=str(args.get("goal") or ""),
                 items=args.get("items") or [],
                 notes=str(args.get("notes") or ""),
+                allow_unmatched=bool(args.get("allow_unmatched", False)),
+                gw=gw,
             )
         elif name == "propose_health_update":
             data, card = await tool_propose_health_update(

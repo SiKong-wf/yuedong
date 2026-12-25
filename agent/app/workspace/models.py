@@ -72,12 +72,13 @@ class HealthProfile:
 
 @dataclass
 class PlanItem:
-    """单日/单项训练课表条目，直接对齐用户自定义运动名与目标分钟数。"""
+    """单日/单项训练课表条目，直接对齐用户自定义运动名、ID 与目标分钟数。"""
 
     day: str
     sport: str
     target_min: int
     note: str = ""
+    user_sport_id: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -85,6 +86,7 @@ class PlanItem:
             "sport": self.sport,
             "targetMin": self.target_min,
             "note": self.note,
+            "userSportId": self.user_sport_id,
         }
 
 
