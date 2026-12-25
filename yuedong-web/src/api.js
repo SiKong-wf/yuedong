@@ -53,13 +53,15 @@ export const getProducts = (params) => request.get('/products/page', { params })
 export const getProduct = (id) => request.get(`/products/${id}`)
 export const getProductCategories = () => request.get('/products/categories')
 
-// 限时秒杀（用户端）：活动列表、提交抢购、轮询排队结果
+// 限时秒杀（用户端）：活动列表、签发防伪抢购令牌、提交抢购、轮询排队结果
 export const getSeckillList = () => request.get('/seckill/list')
+export const issueSeckillToken = (seckillId) => request.post(`/seckill/${seckillId}/token`)
 export const submitSeckillOrder = (seckillId, data) => request.post(`/seckill/${seckillId}/order`, data)
 export const getSeckillOrderResult = (orderId) => request.get(`/seckill/orders/${orderId}/result`)
 
-// 优惠券（用户端）：可领取列表、领取、领券回执查询、我的优惠券分页
+// 优惠券（用户端）：可领取列表、签发防伪领券令牌、领取、领券回执查询、我的优惠券分页
 export const getAvailableCoupons = () => request.get('/user-coupons/available')
+export const issueCouponToken = (couponId) => request.post(`/user-coupons/${couponId}/token`)
 export const receiveCoupon = (couponId, requestId) =>
   request.post('/user-coupons/' + couponId + '/receive', null, { params: { requestId } })
 export const getCouponReceipt = (id) => request.get('/user-coupons/receipts/' + id)

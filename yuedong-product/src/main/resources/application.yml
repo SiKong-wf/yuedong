@@ -69,6 +69,14 @@ yuedong:
       expected-insertions: 100000
       false-probability: 0.01
       rebuild-cron: "0 0 3 ? * SUN"
+  purchase:
+    token:
+      # 秒杀/领券防伪请求令牌 HMAC-SHA256 共享密钥（多实例必须一致，生产通过环境变量注入）
+      secret: ${YUEDONG_PURCHASE_TOKEN_SECRET:${YUDONG_JWT_SECRET:}}
+      # 多机时钟偏差宽限窗口（毫秒）：售罄挡板命中时仅放行 issuedAt <= soldOutAt + clockSkewMs 的已签发令牌查 Redis 幂等键
+      clock-skew-ms: ${YUEDONG_PURCHASE_TOKEN_CLOCK_SKEW_MS:500}
+      # 令牌作为售罄幂等重试凭证的最大有效期（毫秒，默认 24 小时与 Redis idemKey TTL 对齐）
+      max-age-ms: ${YUEDONG_PURCHASE_TOKEN_MAX_AGE_MS:86400000}
 
 logging:
   level:

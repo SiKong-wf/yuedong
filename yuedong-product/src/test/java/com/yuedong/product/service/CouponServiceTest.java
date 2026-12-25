@@ -93,6 +93,8 @@ class CouponServiceTest {
     private SeckillCacheService seckillCacheService;
 
     private ObjectMapper objectMapper;
+    private PurchaseRequestTokenServiceTest.MutableClock testClock;
+    private PurchaseRequestTokenService tokenService;
     private CouponCacheService cacheService;
     private CouponService couponService;
     private CouponReceiveConsumer consumer;
@@ -126,8 +128,13 @@ class CouponServiceTest {
         lenient().when(redisTemplate.opsForHash()).thenReturn(hashOperations);
         lenient().when(redisTemplate.opsForZSet()).thenReturn(zSetOperations);
 
-        cacheService = new CouponCacheService(redisTemplate, objectMapper);
-        couponService = new CouponService(couponMapper, userCouponMapper, cacheService, rabbitTemplate, new CacheEvictionSupport(), ledger);
+        testClock = new PurchaseRequestTokenServiceTest.MutableClock(1_760_000_000_000L);
+        tokenService = new PurchaseRequestTokenService(
+                "unit-test-purchase-token-secret-2026-abcdef", 500L, 86_400_000L, testClock);
+        cacheService = new CouponCacheService(redisTemplate, objectMapper, testClock);
+        couponService = new CouponService(
+                couponMapper, userCouponMapper, cacheService, rabbitTemplate,
+                new CacheEvictionSupport(), ledger, tokenService);
 
         txStatus = mock(TransactionStatus.class);
         TransactionTemplate txTemplate = new TransactionTemplate() {
@@ -309,22 +316,40 @@ class CouponServiceTest {
     }
 
     @Test
-    void receiveWhenOutOfStockShouldMarkLocalSoldOutAndReuseCachedIdempotencyOnRetry() throws Exception {
+    void receiveWhenOutOfStockShouldMarkLocalSoldOutAndOnlyAllowSignedPreSoldOutTokenOnRetry() throws Exception {
         when(valueOperations.get("yuedong:coupon:info:2005"))
                 .thenReturn(activeInfoJson(2005L, 2, -10, 120));
         when(ledger.reserve(any(), eq("yuedong:coupon:stock:2005"), eq("yuedong:coupon:received:2005"), eq(1)))
                 .thenReturn(new PurchaseLedger.ReserveResult(-1L, null));
 
+        // 领完前签发的防伪令牌
+        String preSoldOutToken = couponService.issueReceiveToken(2005L);
+
+        // 触发领完并记录首次售罄时间戳
+        testClock.advance(100L);
         assertThrows(BizException.class, () -> couponService.receive(2005L));
         assertTrue(cacheService.isLocalSoldOut(2005L));
+        Long soldOutAt = cacheService.getLocalSoldOutAt(2005L);
+        assertNotNull(soldOutAt);
 
+        // 领完后新请求申请令牌直接在 JVM 内存拦截
+        assertThrows(BizException.class, () -> couponService.issueReceiveToken(2005L));
+
+        // 无 requestId、未签名字符串或超出时钟宽限的令牌均在 JVM 内存拦截，不穿透查 Redis
         assertThrows(BizException.class, () -> couponService.receive(2005L));
+        assertThrows(BizException.class, () -> couponService.receive(2005L, "same-coupon"));
+        testClock.set(soldOutAt + 501L);
+        String postSoldOutToken = tokenService.issue(PurchaseLedger.COUPON, 2005L, 1001L);
+        assertThrows(BizException.class, () -> couponService.receive(2005L, postSoldOutToken));
+
         verify(ledger, times(1)).reserve(any(), eq("yuedong:coupon:stock:2005"), eq("yuedong:coupon:received:2005"), eq(1));
+        verify(ledger, never()).cachedPrevious(anyString(), anyLong(), anyString(), anyLong(), anyInt());
         verify(rabbitTemplate, never()).convertAndSend(anyString(), anyString(), any(Object.class), any(CorrelationData.class));
 
-        when(ledger.cachedPrevious(PurchaseLedger.COUPON, 1001L, "same-coupon", 2005L, 1))
+        // 领完前签发的防伪令牌允许查 Redis 幂等键并复用原发券记录
+        when(ledger.cachedPrevious(PurchaseLedger.COUPON, 1001L, preSoldOutToken, 2005L, 1))
                 .thenReturn(new PurchaseLedger.Receipt(8888L, 2005L, 1, "QUEUING", null));
-        CouponReceiveVO reused = couponService.receive(2005L, "same-coupon");
+        CouponReceiveVO reused = couponService.receive(2005L, preSoldOutToken);
         assertEquals(8888L, reused.getUserCouponId());
     }
 

@@ -100,6 +100,8 @@ class SeckillServiceTest {
     private RabbitTemplate rabbitTemplate;
 
     private ObjectMapper objectMapper;
+    private PurchaseRequestTokenServiceTest.MutableClock testClock;
+    private PurchaseRequestTokenService tokenService;
     private SeckillCacheService cacheService;
     private SeckillService seckillService;
     private SeckillOrderConsumer consumer;
@@ -135,9 +137,13 @@ class SeckillServiceTest {
 
         lenient().when(valueOperations.get(org.mockito.ArgumentMatchers.startsWith("yuedong:seckill:stock:")))
                 .thenReturn("1");
-        cacheService = new SeckillCacheService(redisTemplate, objectMapper);
+        testClock = new PurchaseRequestTokenServiceTest.MutableClock(1_760_000_000_000L);
+        tokenService = new PurchaseRequestTokenService(
+                "unit-test-purchase-token-secret-2026-abcdef", 500L, 86_400_000L, testClock);
+        cacheService = new SeckillCacheService(redisTemplate, objectMapper, testClock);
         seckillService = new SeckillService(
-                seckillProductMapper, productMapper, orderMapper, orderItemMapper, cacheService, rabbitTemplate, new CacheEvictionSupport(), ledger);
+                seckillProductMapper, productMapper, orderMapper, orderItemMapper, cacheService, rabbitTemplate,
+                new CacheEvictionSupport(), ledger, tokenService);
         TransactionTemplate txTemplate = new TransactionTemplate() {
             @Override
             public <T> T execute(org.springframework.transaction.support.TransactionCallback<T> action) {
@@ -262,27 +268,68 @@ class SeckillServiceTest {
     }
 
     @Test
-    void submitOrderShouldMarkLocalSoldOutAndReuseCachedIdempotencyOnRetry() throws Exception {
+    void submitOrderShouldMarkLocalSoldOutAndOnlyAllowSignedPreSoldOutTokenOnRetry() throws Exception {
         when(valueOperations.get("yuedong:seckill:info:11")).thenReturn(activeInfoJson(11L, 1));
         when(ledger.reserve(any(), eq("yuedong:seckill:stock:11"), eq("yuedong:seckill:bought:11"), eq(1)))
                 .thenReturn(new PurchaseLedger.ReserveResult(-1L, null));
 
+        // 售罄前签发的防伪令牌（t = 0）
+        String preSoldOutToken = seckillService.issueOrderToken(11L);
+
+        // t = +100ms 触发售罄并落本机售罄时间戳
+        testClock.advance(100L);
         assertThrows(BizException.class, () -> seckillService.submitOrder(11L, new SeckillOrderDTO()));
         assertTrue(cacheService.isLocalSoldOut(11L));
+        Long soldOutAt = cacheService.getLocalSoldOutAt(11L);
+        assertNotNull(soldOutAt);
 
+        // 售罄后新点击申请令牌直接在 JVM 内存拦截（零 Redis）
+        assertThrows(BizException.class, () -> seckillService.issueOrderToken(11L));
+
+        // 重复 markLocalSoldOut 不应把最早售罄时间戳向后推
+        testClock.advance(300L);
+        cacheService.markLocalSoldOut(11L);
+        assertEquals(soldOutAt, cacheService.getLocalSoldOutAt(11L));
+
+        // 无 requestId 或未签名随机 UUID 均在 JVM 内存拦截，绝不穿透查询 Redis 幂等键
         assertThrows(BizException.class, () -> seckillService.submitOrder(11L, new SeckillOrderDTO()));
+        SeckillOrderDTO unsignedDto = new SeckillOrderDTO();
+        unsignedDto.setRequestId("unsigned-random-uuid");
+        unsignedDto.setQuantity(1);
+        assertThrows(BizException.class, () -> seckillService.submitOrder(11L, unsignedDto));
+
+        // 售罄后超出时钟容差（soldOutAt + 501ms）在其它节点签发的令牌也直接在 JVM 内存拦截
+        testClock.set(soldOutAt + 501L);
+        String postSoldOutToken = tokenService.issue(PurchaseLedger.SALE, 11L, 1001L);
+        SeckillOrderDTO postDto = new SeckillOrderDTO();
+        postDto.setRequestId(postSoldOutToken);
+        postDto.setQuantity(1);
+        assertThrows(BizException.class, () -> seckillService.submitOrder(11L, postDto));
+
         verify(ledger, times(1)).reserve(any(), eq("yuedong:seckill:stock:11"), eq("yuedong:seckill:bought:11"), eq(1));
+        verify(ledger, never()).cachedPrevious(anyString(), anyLong(), anyString(), anyLong(), anyInt());
         verify(rabbitTemplate, never()).convertAndSend(
                 anyString(), anyString(), any(Object.class), any(CorrelationData.class));
 
-        when(ledger.cachedPrevious(PurchaseLedger.SALE, 1001L, "retry-1", 11L, 1))
+        // 售罄前签发的有效防伪令牌允许穿透查询一次 Redis 幂等键并复用原订单号
+        when(ledger.cachedPrevious(PurchaseLedger.SALE, 1001L, preSoldOutToken, 11L, 1))
                 .thenReturn(new PurchaseLedger.Receipt(7777L, 11L, 1, "QUEUING", null));
         SeckillOrderDTO retryDto = new SeckillOrderDTO();
-        retryDto.setRequestId("retry-1");
+        retryDto.setRequestId(preSoldOutToken);
         retryDto.setQuantity(1);
         SeckillOrderSubmitVO reused = seckillService.submitOrder(11L, retryDto);
         assertEquals(7777L, reused.getOrderId());
         assertEquals("QUEUING", reused.getStatus());
+
+        // 在多机时钟容差内（soldOutAt + 500ms）签发的令牌同样允许复查幂等键，防止时钟微偏误杀
+        testClock.set(soldOutAt + 500L);
+        String skewToken = tokenService.issue(PurchaseLedger.SALE, 11L, 1001L);
+        when(ledger.cachedPrevious(PurchaseLedger.SALE, 1001L, skewToken, 11L, 1))
+                .thenReturn(new PurchaseLedger.Receipt(7778L, 11L, 1, "QUEUING", null));
+        SeckillOrderDTO skewDto = new SeckillOrderDTO();
+        skewDto.setRequestId(skewToken);
+        skewDto.setQuantity(1);
+        assertEquals(7778L, seckillService.submitOrder(11L, skewDto).getOrderId());
     }
 
     @Test

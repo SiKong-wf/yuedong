@@ -33,7 +33,9 @@ request.interceptors.response.use(
     }
     const message = body?.msg || '请求失败'
     ElMessage.error(message)
-    return Promise.reject(new Error(message))
+    const err = new Error(message)
+    err.bizCode = body?.code
+    return Promise.reject(err)
   },
   (error) => {
     const status = error.response?.status

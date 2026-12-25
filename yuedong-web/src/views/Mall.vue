@@ -284,6 +284,8 @@ import {
   getProducts,
   getSeckillList,
   getSeckillOrderResult,
+  issueCouponToken,
+  issueSeckillToken,
   payOrder,
   receiveCoupon,
   getCouponReceipt,
@@ -452,16 +454,28 @@ async function loadCoupons() {
   }
 }
 
-// 异步领券：同一券重试复用 requestId 保证幂等，提交后轮询回执（最多 12 次 × 500ms）等待 MQ 落库
+// 异步领券：先向服务端申请带时间戳签名的防伪令牌，网络超时重试复用同一令牌；明确业务拒单时清理缓存令牌
 const receiving = reactive(new Set())
 const couponRequests = new Map()
 async function receive(c) {
   if (receiving.has(c.id)) return
   receiving.add(c.id)
-  const key = couponRequests.get(c.id) || crypto.randomUUID()
-  couponRequests.set(c.id, key)
   try {
-    const { userCouponId } = await receiveCoupon(c.id, key)
+    let key = couponRequests.get(c.id)
+    if (!key) {
+      const tokenRes = await issueCouponToken(c.id)
+      key = tokenRes.requestId
+      couponRequests.set(c.id, key)
+    }
+    let userCouponId
+    try {
+      ({ userCouponId } = await receiveCoupon(c.id, key))
+    } catch (e) {
+      if (e?.bizCode != null) {
+        couponRequests.delete(c.id)
+      }
+      throw e
+    }
     for (let i = 0; i < 12; i++) {
       const result = await getCouponReceipt(userCouponId)
       if (result.status !== 'QUEUING') {
@@ -624,12 +638,24 @@ async function grabSeckill(s) {
   try {
     const qty = s.perUserLimit > 1 ? (seckillQty[s.id] || 1) : 1
     const key = JSON.stringify([s.id, qty])
-    const requestId = saleRequests.get(key) || crypto.randomUUID()
-    saleRequests.set(key, requestId)
-    const res = await submitSeckillOrder(s.id, {
-      quantity: qty,
-      requestId
-    })
+    let requestId = saleRequests.get(key)
+    if (!requestId) {
+      const tokenRes = await issueSeckillToken(s.id)
+      requestId = tokenRes.requestId
+      saleRequests.set(key, requestId)
+    }
+    let res
+    try {
+      res = await submitSeckillOrder(s.id, {
+        quantity: qty,
+        requestId
+      })
+    } catch (e) {
+      if (e?.bizCode != null) {
+        saleRequests.delete(key)
+      }
+      throw e
+    }
     saleRequests.delete(key)
     if (version !== pollVersion) return
     seckillDialog.orderId = res.orderId

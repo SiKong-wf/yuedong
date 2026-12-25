@@ -39,6 +39,12 @@ public class UserCouponController {
         return R.ok(couponService.available());
     }
 
+    /** 签发带服务端时间戳与签名的领券请求令牌（用于售罄挡板时间窗防穿透与幂等重试）。 */
+    @PostMapping("/{couponId}/token")
+    public R<java.util.Map<String, String>> issueToken(@PathVariable("couponId") Long couponId) {
+        return R.ok(java.util.Map.of("requestId", couponService.issueReceiveToken(couponId)));
+    }
+
     /** 异步领取优惠券（Redis Lua 原子预扣 + MQ 异步落库）；可选 requestId 保证重试幂等，返回 QUEUING 与预生成 userCouponId。 */
     @PostMapping("/{couponId}/receive")
     public R<CouponReceiveVO> receive(@PathVariable("couponId") Long couponId,

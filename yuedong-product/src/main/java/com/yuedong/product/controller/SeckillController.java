@@ -22,6 +22,7 @@ import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 
 import java.util.List;
+import java.util.Map;
 
 @RestController
 @RequestMapping("/seckill")
@@ -36,6 +37,14 @@ public class SeckillController {
     @GetMapping("/list")
     public R<List<SeckillProductVO>> list() {
         return R.ok(seckillService.listActive());
+    }
+
+    /**
+     * 签发带服务端时间戳与签名的抢购请求令牌（用于售罄挡板时间窗防穿透与幂等重试）。
+     */
+    @PostMapping("/{seckillId}/token")
+    public R<Map<String, String>> issueToken(@PathVariable("seckillId") Long seckillId) {
+        return R.ok(Map.of("requestId", seckillService.issueOrderToken(seckillId)));
     }
 
     /**

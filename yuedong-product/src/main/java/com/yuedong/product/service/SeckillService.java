@@ -64,6 +64,7 @@ public class SeckillService {
     private final CacheEvictionSupport cacheEvictionSupport;
 
     private final PurchaseLedger ledger;
+    private final PurchaseRequestTokenService tokenService;
     private final SingleFlight<Boolean> rebuildSingleFlight = new SingleFlight<>();
 
     /**
@@ -257,7 +258,29 @@ public class SeckillService {
     }
 
     /**
-     * 秒杀抢购入口：本地售罄挡板 → 活动校验 → 纯 Redis Lua 原子幂等+限购+预扣+在途登记 → 带确认投递 RabbitMQ（热路径零 MySQL）。
+     * 签发带服务器时间戳的秒杀防伪请求令牌（纯 CPU + 本地缓存校验，售罄时零 Redis 直接拦截）。
+     */
+    public String issueOrderToken(Long seckillId) {
+        Long userId = requireUser();
+        if (seckillCacheService.isLocalSoldOut(seckillId)) {
+            throw new BizException(ErrorCode.CONFLICT, "商品已抢光");
+        }
+        SeckillInfoCache info = loadInfo(seckillId);
+        if (info == null || info.getStatus() == null || info.getStatus() != 1) {
+            throw new BizException(ErrorCode.PRODUCT_NOT_FOUND, "秒杀活动不存在或未开启");
+        }
+        LocalDateTime now = LocalDateTime.now();
+        if (now.isBefore(info.getStartTime())) {
+            throw new BizException(ErrorCode.CONFLICT, "秒杀活动尚未开始");
+        }
+        if (now.isAfter(info.getEndTime())) {
+            throw new BizException(ErrorCode.CONFLICT, "秒杀活动已结束");
+        }
+        return tokenService.issue(PurchaseLedger.SALE, seckillId, userId);
+    }
+
+    /**
+     * 秒杀抢购入口：本地售罄挡板（仅放行验签且签发时间早于售罄窗口的令牌复查幂等）→ 活动校验 → 纯 Redis Lua 原子预扣 → 带确认投递 RabbitMQ（热路径零 MySQL）。
      */
     public SeckillOrderSubmitVO submitOrder(Long seckillId, SeckillOrderDTO dto) {
         Long userId = requireUser();
@@ -270,8 +293,10 @@ public class SeckillService {
         if (hasClientRequestId && requestId.length() > 64) {
             throw new BizException(ErrorCode.BAD_REQUEST, "请求号过长");
         }
-        if (seckillCacheService.isLocalSoldOut(seckillId)) {
-            if (hasClientRequestId) {
+        Long soldOutAt = seckillCacheService.getLocalSoldOutAt(seckillId);
+        if (soldOutAt != null) {
+            if (hasClientRequestId && tokenService.allowSoldOutIdempotencyLookup(
+                    PurchaseLedger.SALE, seckillId, userId, requestId, soldOutAt)) {
                 var previous = ledger.cachedPrevious(PurchaseLedger.SALE, userId, requestId, seckillId, quantity);
                 if (previous != null) return new SeckillOrderSubmitVO(previous.id(), "QUEUING");
             }

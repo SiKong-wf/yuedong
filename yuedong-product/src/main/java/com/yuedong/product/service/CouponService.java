@@ -61,6 +61,7 @@ public class CouponService {
     private final CacheEvictionSupport cacheEvictionSupport;
 
     private final PurchaseLedger ledger;
+    private final PurchaseRequestTokenService tokenService;
     private final SingleFlight<Boolean> rebuildSingleFlight = new SingleFlight<>();
 
     /**
@@ -123,12 +124,34 @@ public class CouponService {
         }).toList();
     }
 
+    /**
+     * 签发带服务器时间戳的领券防伪请求令牌（纯 CPU + 本地缓存校验，领完时零 Redis 直接拦截）。
+     */
+    public String issueReceiveToken(Long couponId) {
+        Long userId = requireUser();
+        if (couponCacheService.isLocalSoldOut(couponId)) {
+            throw new BizException(ErrorCode.CONFLICT, "优惠券已领完");
+        }
+        CouponInfoCache info = loadInfo(couponId);
+        if (info == null || !Integer.valueOf(2).equals(info.getStatus())) {
+            throw new BizException(ErrorCode.COUPON_NOT_FOUND, "优惠券不存在或未启用");
+        }
+        LocalDateTime now = LocalDateTime.now();
+        if (info.getIssueBeginTime() != null && now.isBefore(info.getIssueBeginTime())) {
+            throw new BizException(ErrorCode.CONFLICT, "优惠券尚未开始发放");
+        }
+        if (info.getIssueEndTime() != null && now.isAfter(info.getIssueEndTime())) {
+            throw new BizException(ErrorCode.CONFLICT, "优惠券发放已结束");
+        }
+        return tokenService.issue(PurchaseLedger.COUPON, couponId, userId);
+    }
+
     public CouponReceiveVO receive(Long couponId) {
         return receive(couponId, null);
     }
 
     /**
-     * 高并发领取优惠券：本地挡板（含显式 requestId 幂等复查）→ 开关与时间窗校验 → PurchaseLedger 纯 Redis 预扣（缺失时 SingleFlight 重建重试）→ 发送 RabbitMQ。
+     * 高并发领取优惠券：本地挡板（仅放行验签且签发时间早于售罄窗口的令牌复查幂等）→ 开关与时间窗校验 → PurchaseLedger 纯 Redis 预扣（缺失时 SingleFlight 重建重试）→ 发送 RabbitMQ。
      */
     public CouponReceiveVO receive(Long couponId, String key) {
         Long userId = requireUser();
@@ -137,8 +160,10 @@ public class CouponService {
         if (hasClientRequestId && requestId.length() > 64) {
             throw new BizException(ErrorCode.BAD_REQUEST, "请求号过长");
         }
-        if (couponCacheService.isLocalSoldOut(couponId)) {
-            if (hasClientRequestId) {
+        Long soldOutAt = couponCacheService.getLocalSoldOutAt(couponId);
+        if (soldOutAt != null) {
+            if (hasClientRequestId && tokenService.allowSoldOutIdempotencyLookup(
+                    PurchaseLedger.COUPON, couponId, userId, requestId, soldOutAt)) {
                 var previous = ledger.cachedPrevious(PurchaseLedger.COUPON, userId, requestId, couponId, 1);
                 if (previous != null) return new CouponReceiveVO(previous.id(), couponId);
             }

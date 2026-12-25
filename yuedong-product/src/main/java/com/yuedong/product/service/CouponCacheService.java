@@ -14,6 +14,7 @@ import lombok.AllArgsConstructor;
 import lombok.Data;
 import lombok.NoArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.data.redis.connection.StringRedisConnection;
 import org.springframework.data.redis.core.RedisCallback;
 import org.springframework.data.redis.core.StringRedisTemplate;
@@ -21,6 +22,7 @@ import org.springframework.data.redis.core.ZSetOperations;
 import org.springframework.stereotype.Service;
 import org.springframework.util.StringUtils;
 
+import java.time.Clock;
 import java.time.Duration;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
@@ -50,8 +52,9 @@ public class CouponCacheService {
 
     private final StringRedisTemplate redisTemplate;
     private final ObjectMapper objectMapper;
-    /** 本机售罄挡板（Caffeine 限容并带兜底过期，防止残留永久脏标记）。 */
-    private final Cache<Long, Boolean> soldOutCache = Caffeine.newBuilder()
+    private final Clock clock;
+    /** 本机售罄挡板（记录首次观测售罄的毫秒时间戳，Caffeine 限容并带 2 秒兜底过期，防止残留永久脏标记）。 */
+    private final Cache<Long, Long> soldOutCache = Caffeine.newBuilder()
             .maximumSize(1_000)
             .expireAfterWrite(Duration.ofSeconds(2))
             .build();
@@ -60,9 +63,16 @@ public class CouponCacheService {
             .maximumSize(500)
             .expireAfterWrite(Duration.ofSeconds(5))
             .build();
+
+    @Autowired
     public CouponCacheService(StringRedisTemplate redisTemplate, ObjectMapper objectMapper) {
+        this(redisTemplate, objectMapper, Clock.systemUTC());
+    }
+
+    CouponCacheService(StringRedisTemplate redisTemplate, ObjectMapper objectMapper, Clock clock) {
         this.redisTemplate = redisTemplate;
         this.objectMapper = objectMapper;
+        this.clock = clock == null ? Clock.systemUTC() : clock;
     }
 
     /**
@@ -415,7 +425,12 @@ public class CouponCacheService {
     }
 
     public boolean isLocalSoldOut(Long couponId) {
-        return couponId != null && Boolean.TRUE.equals(soldOutCache.getIfPresent(couponId));
+        return getLocalSoldOutAt(couponId) != null;
+    }
+
+    /** 返回本机售罄挡板记录的首次售罄毫秒时间戳；未领完或已过期返回 null。 */
+    public Long getLocalSoldOutAt(Long couponId) {
+        return couponId == null ? null : soldOutCache.getIfPresent(couponId);
     }
 
     public void clearLocalSoldOut(Long couponId) {
@@ -424,9 +439,10 @@ public class CouponCacheService {
         }
     }
 
+    /** 记录本机售罄时间戳（窗口内保留最早观测到的售罄时刻，防止并发重复标记把放行时间窗向后推）。 */
     public void markLocalSoldOut(Long couponId) {
         if (couponId != null) {
-            soldOutCache.put(couponId, Boolean.TRUE);
+            soldOutCache.asMap().putIfAbsent(couponId, clock.millis());
         }
     }
 
@@ -469,9 +485,9 @@ public class CouponCacheService {
 
     private void updateLocalSoldOut(Long couponId, int availableStock) {
         if (availableStock <= 0) {
-            soldOutCache.put(couponId, Boolean.TRUE);
+            markLocalSoldOut(couponId);
         } else {
-            soldOutCache.invalidate(couponId);
+            clearLocalSoldOut(couponId);
         }
     }
 

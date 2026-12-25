@@ -66,3 +66,40 @@ test('closing the old seckill dialog invalidates its in-flight poll', async () =
   assert.equal(run('seckillDialog.orderId'),'B')
   assert.equal(run('seckillDialog.order?.id'),undefined)
 })
+
+test('seckill reuses server-signed token on timeout retry and clears it after biz rejection', async () => {
+  let tokenCalls = 0
+  const submitted = []
+  let failMode = 'timeout'
+  const run = page('Mall', 'const router =', {
+    useRouter: () => ({}), onUnmounted: () => {}, getSeckillList: async () => [],
+    getSeckillOrderResult: async () => ({ status: 'CREATED', order: { id: '9001' } }),
+    issueSeckillToken: async () => ({ requestId: `pt1.ts.nonce${++tokenCalls}.sig` }),
+    submitSeckillOrder: async (_, payload) => {
+      submitted.push(payload.requestId)
+      if (failMode === 'timeout') throw new Error('network timeout')
+      if (failMode === 'biz') {
+        const err = new Error('商品已抢光')
+        err.bizCode = 409
+        throw err
+      }
+      return { orderId: '9001', status: 'QUEUING' }
+    }
+  })
+
+  // 首次抢购网络超时：保留服务端令牌
+  await assert.rejects(run('grabSeckill({id:"11", perUserLimit:1})'), /network timeout/)
+  assert.equal(tokenCalls, 1)
+
+  // 超时重试：复用同一枚服务端令牌，不再申请新令牌；收到明确 409 拒单后清理缓存令牌
+  failMode = 'biz'
+  await assert.rejects(run('grabSeckill({id:"11", perUserLimit:1})'), /商品已抢光/)
+  assert.equal(tokenCalls, 1)
+  assert.equal(submitted[0], submitted[1])
+
+  // 再次发起新抢购：重新向服务端申请新令牌并成功提交
+  failMode = 'ok'
+  await run('grabSeckill({id:"11", perUserLimit:1})')
+  assert.equal(tokenCalls, 2)
+  assert.notEqual(submitted[1], submitted[2])
+})
