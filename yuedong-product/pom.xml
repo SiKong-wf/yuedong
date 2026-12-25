@@ -41,10 +41,10 @@
             <groupId>com.github.ben-manes.caffeine</groupId>
             <artifactId>caffeine</artifactId>
         </dependency>
-        <!-- Redisson：分类商品缓存重建分布式锁，自动装配 RedissonClient -->
+        <!-- Redisson：仅用于分布式锁与布隆过滤器（避免 starter 抢占原生 Lettuce RedisConnectionFactory 拖慢 Lua 热路径） -->
         <dependency>
             <groupId>org.redisson</groupId>
-            <artifactId>redisson-spring-boot-starter</artifactId>
+            <artifactId>redisson</artifactId>
             <version>3.30.0</version>
         </dependency>
         <!-- RabbitMQ：秒杀异步下单与死信补偿 -->

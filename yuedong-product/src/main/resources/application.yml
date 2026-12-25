@@ -1,6 +1,8 @@
 # 商品服务：商品、优惠券、订单与支付，端口 8084
 server:
   port: 8084
+  tomcat:
+    accept-count: 500
 
 spring:
   application:
@@ -13,6 +15,9 @@ spring:
     url: jdbc:mysql://${MYSQL_HOST:127.0.0.1}:${MYSQL_PORT:3306}/yuedong_product?useUnicode=true&characterEncoding=utf8&serverTimezone=Asia/Shanghai&useSSL=false&allowPublicKeyRetrieval=true
     username: ${MYSQL_USERNAME:root}
     password: ${MYSQL_PASSWORD:}
+    hikari:
+      maximum-pool-size: 32
+      minimum-idle: 10
   # Redis/Redisson：分类缓存、分类商品列表缓存、Redisson 重建锁、领券短锁、秒杀预扣，使用 0 号库
   data:
     redis:
@@ -29,10 +34,17 @@ spring:
     virtual-host: /
     publisher-confirm-type: correlated
     publisher-returns: true
+    cache:
+      channel:
+        # 覆盖高并发 Tomcat 线程数，避免超过默认 25 后反复开闭带 Publisher Confirm 的 AMQP Channel 产生额外 RTT
+        size: 256
     template:
       mandatory: true
     listener:
       simple:
+        concurrency: 4
+        max-concurrency: 8
+        prefetch: 50
         retry:
           enabled: true
           max-attempts: 3
