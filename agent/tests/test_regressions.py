@@ -111,6 +111,7 @@ async def test_resume_receipt_before_order(user_identity):
         return {"status": state}
 
     gw = FakeGatewayClient({
+        ("POST", "/api/user-coupons/42/token"): {"requestId": "pt1.cpn.nonce.sig"},
         ("POST", "/api/user-coupons/42/receive"): {"userCouponId": "981"},
         ("GET", "/api/user-coupons/receipts/981"): check,
         ("POST", "/api/orders"): {"id": "200"},
@@ -119,10 +120,123 @@ async def test_resume_receipt_before_order(user_identity):
                                  summary="test", payload={"productId": 12, "receiveCouponId": 42})
     with pytest.raises(GatewayError):
         await confirm_or_cancel_ticket(user_identity, ticket["ticketId"], gw=gw)
-    assert len(gw.calls) == 2
+    assert [c["path"] for c in gw.calls] == [
+        "/api/user-coupons/42/token",
+        "/api/user-coupons/42/receive",
+        "/api/user-coupons/receipts/981",
+    ]
+    assert gw.calls[1]["params"]["requestId"] == "pt1.cpn.nonce.sig"
     await confirm_or_cancel_ticket(user_identity, ticket["ticketId"], gw=gw)
-    assert [call["method"] for call in gw.calls] == ["POST", "GET", "GET", "POST"]
+    assert [call["method"] for call in gw.calls] == ["POST", "POST", "GET", "GET", "POST"]
     assert gw.calls[-1]["json"]["userCouponId"] == 981
+
+
+async def test_seckill_token_reused_on_network_retry_and_cleared_on_biz_error(user_identity):
+    # 1. 网络超时（biz_code is None）：重试必须复用同一个 pt1 令牌，不再重复调 /token
+    sale_tokens = iter(["pt1.sale.1.sig", "pt1.sale.unexpected.sig"])
+    order_attempts = 0
+
+    def submit_timeout(params, json_body):
+        nonlocal order_attempts
+        order_attempts += 1
+        if order_attempts == 1:
+            raise GatewayError("gateway timeout")
+        return {"orderId": 9001, "requestId": json_body["requestId"]}
+
+    gw_net = FakeGatewayClient({
+        ("POST", "/api/seckill/7/token"): lambda params, json_body: {"requestId": next(sale_tokens)},
+        ("POST", "/api/seckill/7/order"): submit_timeout,
+    })
+    t1 = await create_ticket(
+        user_identity.user_id,
+        action_type="seckill_order",
+        title="秒杀",
+        summary="秒杀测试",
+        payload={"seckillId": 7, "quantity": 1},
+    )
+    with pytest.raises(GatewayError):
+        await confirm_or_cancel_ticket(user_identity, t1["ticketId"], gw=gw_net)
+    done1 = await confirm_or_cancel_ticket(user_identity, t1["ticketId"], gw=gw_net)
+    assert done1["status"] == "succeeded"
+    assert [c["path"] for c in gw_net.calls] == [
+        "/api/seckill/7/token",
+        "/api/seckill/7/order",
+        "/api/seckill/7/order",
+    ]
+    assert gw_net.calls[1]["json"]["requestId"] == "pt1.sale.1.sig"
+    assert gw_net.calls[2]["json"]["requestId"] == "pt1.sale.1.sig"
+
+    # 2. 明确业务拒单（biz_code != None）：清理缓存令牌，再次确认重新签发新令牌
+    biz_tokens = iter(["pt1.sale.old.sig", "pt1.sale.fresh.sig"])
+    biz_attempts = 0
+
+    def submit_biz(params, json_body):
+        nonlocal biz_attempts
+        biz_attempts += 1
+        if biz_attempts == 1:
+            raise GatewayError("秒杀活动尚未开始", status_code=200, biz_code=409)
+        return {"orderId": 9002, "requestId": json_body["requestId"]}
+
+    gw_biz = FakeGatewayClient({
+        ("POST", "/api/seckill/8/token"): lambda params, json_body: {"requestId": next(biz_tokens)},
+        ("POST", "/api/seckill/8/order"): submit_biz,
+    })
+    t2 = await create_ticket(
+        user_identity.user_id,
+        action_type="seckill_order",
+        title="秒杀",
+        summary="业务拒单后重签",
+        payload={"seckillId": 8, "quantity": 2},
+    )
+    with pytest.raises(GatewayError):
+        await confirm_or_cancel_ticket(user_identity, t2["ticketId"], gw=gw_biz)
+    done2 = await confirm_or_cancel_ticket(user_identity, t2["ticketId"], gw=gw_biz)
+    assert done2["status"] == "succeeded"
+    assert [c["path"] for c in gw_biz.calls] == [
+        "/api/seckill/8/token",
+        "/api/seckill/8/order",
+        "/api/seckill/8/token",
+        "/api/seckill/8/order",
+    ]
+    assert gw_biz.calls[1]["json"]["requestId"] == "pt1.sale.old.sig"
+    assert gw_biz.calls[3]["json"]["requestId"] == "pt1.sale.fresh.sig"
+
+
+async def test_coupon_token_reused_on_network_retry(user_identity):
+    cpn_tokens = iter(["pt1.cpn.1.sig", "pt1.cpn.unexpected.sig"])
+    receive_attempts = 0
+
+    def receive_flaky(params, json_body):
+        nonlocal receive_attempts
+        receive_attempts += 1
+        if receive_attempts == 1:
+            raise GatewayError("network timeout")
+        return {"userCouponId": "777"}
+
+    gw = FakeGatewayClient({
+        ("POST", "/api/user-coupons/55/token"): lambda params, json_body: {"requestId": next(cpn_tokens)},
+        ("POST", "/api/user-coupons/55/receive"): receive_flaky,
+        ("GET", "/api/user-coupons/receipts/777"): {"status": "ISSUED"},
+    })
+    ticket = await create_ticket(
+        user_identity.user_id,
+        action_type="coupon_receive",
+        title="领券",
+        summary="领券超时重试复用令牌",
+        payload={"couponId": 55},
+    )
+    with pytest.raises(GatewayError):
+        await confirm_or_cancel_ticket(user_identity, ticket["ticketId"], gw=gw)
+    done = await confirm_or_cancel_ticket(user_identity, ticket["ticketId"], gw=gw)
+    assert done["status"] == "succeeded"
+    assert [c["path"] for c in gw.calls] == [
+        "/api/user-coupons/55/token",
+        "/api/user-coupons/55/receive",
+        "/api/user-coupons/55/receive",
+        "/api/user-coupons/receipts/777",
+    ]
+    assert gw.calls[1]["params"]["requestId"] == "pt1.cpn.1.sig"
+    assert gw.calls[2]["params"]["requestId"] == "pt1.cpn.1.sig"
 
 
 async def test_plan_reads_every_page():

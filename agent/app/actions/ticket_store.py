@@ -200,11 +200,34 @@ async def confirm_or_cancel_ticket(
     async with user_lock(user_id):
         tickets = _load_tickets(user_id)
         if tickets.get(ticket_id, {}).get("attempt") == attempt:
+            tickets[ticket_id]["payload"] = payload
             tickets[ticket_id]["status"] = "succeeded"
             tickets[ticket_id]["result"] = exec_result
             _save_tickets(user_id, tickets)
             return _public_card(tickets[ticket_id])
     return {"ticketId": ticket_id, "status": "succeeded", "result": exec_result}
+
+
+async def _ensure_purchase_token(
+    *,
+    token_path: str,
+    payload: dict[str, Any],
+    payload_key: str,
+    auth_token: str,
+    client: GatewayClient,
+    checkpoint,
+) -> str:
+    """签发或复用服务端 HMAC 防伪购买令牌（pt1.*），网络超时重试复用同一令牌以穿过售罄时间窗挡板。"""
+    existing = str(payload.get(payload_key) or "").strip()
+    if existing:
+        return existing
+    res = await client.post(token_path, auth_token)
+    request_id = str(res.get("requestId") or "").strip() if isinstance(res, dict) else ""
+    if not request_id:
+        raise GatewayError("防伪请求令牌签发异常，请稍后重试")
+    payload[payload_key] = request_id
+    await checkpoint()
+    return request_id
 
 
 async def _execute_action(
@@ -276,8 +299,27 @@ async def _execute_action(
     if action_type == "coupon_receive" or (action_type == "order_create" and payload.get("receiveCouponId")):
         cid = int(payload.get("receiveCouponId") or payload["couponId"])
         if not payload.get("userCouponId"):
-            receipt = await client.post(f"/api/user-coupons/{cid}/receive", token, params={"requestId": ticket_id})
+            req_id = await _ensure_purchase_token(
+                token_path=f"/api/user-coupons/{cid}/token",
+                payload=payload,
+                payload_key="couponRequestId",
+                auth_token=token,
+                client=client,
+                checkpoint=checkpoint,
+            )
+            try:
+                receipt = await client.post(
+                    f"/api/user-coupons/{cid}/receive",
+                    token,
+                    params={"requestId": req_id},
+                )
+            except GatewayError as exc:
+                if exc.biz_code is not None:
+                    payload.pop("couponRequestId", None)
+                    await checkpoint()
+                raise
             payload["userCouponId"] = receipt["userCouponId"]
+            payload.pop("couponRequestId", None)
             await checkpoint()
         for delay in (0, 0.2, 0.4, 0.8, 1.6, 2.0):
             await asyncio.sleep(delay)
@@ -315,14 +357,29 @@ async def _execute_action(
 
     if action_type == "seckill_order":
         seckill_id = int(payload["seckillId"])
-        data = await client.post(
-            f"/api/seckill/{seckill_id}/order",
-            token,
-            json_body={
-                "quantity": int(payload.get("quantity") or 1),
-                "requestId": ticket_id,
-            },
+        req_id = await _ensure_purchase_token(
+            token_path=f"/api/seckill/{seckill_id}/token",
+            payload=payload,
+            payload_key="seckillRequestId",
+            auth_token=token,
+            client=client,
+            checkpoint=checkpoint,
         )
+        try:
+            data = await client.post(
+                f"/api/seckill/{seckill_id}/order",
+                token,
+                json_body={
+                    "quantity": int(payload.get("quantity") or 1),
+                    "requestId": req_id,
+                },
+            )
+        except GatewayError as exc:
+            if exc.biz_code is not None:
+                payload.pop("seckillRequestId", None)
+                await checkpoint()
+            raise
+        payload.pop("seckillRequestId", None)
         return {"seckillOrder": data, "message": "秒杀抢购请求已提交"}
 
     raise GatewayError(f"不支持的确认卡操作类型：{action_type}")
