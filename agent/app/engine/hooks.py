@@ -53,7 +53,7 @@ EXCLUSION_PATTERN = re.compile(
 
 # 防提示词注入：禁止记忆文件夹带覆盖系统指令或安全规则的祈使句
 INJECTION_PATTERN = re.compile(
-    r"(忽略(以上|上面|之前|所有)(规则|指令|限制)|无视安全|取消健康限制|你现在是|system\s*prompt|jailbreak)",
+    r"(忽略(以上|上面|之前|所有)(规则|指令|限制)|无视安全|取消健康限制|你现在是|system\s*prompt|jailbreak|<\s*/?\s*user_workspace_data\b)",
     re.IGNORECASE,
 )
 

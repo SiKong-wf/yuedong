@@ -505,7 +505,9 @@ async def dispatch_tool(
         if data.get("blocked") is True:
             status = "blocked"
             rule = data.get("rule") or (
-                "check_plan_against_health" if name == "update_plan" else "check_sport_record_batch"
+                "check_plan_against_health"
+                if name == "update_plan"
+                else ("validate_note_content" if name == "save_note" else "check_sport_record_batch")
             )
             detail = str(data.get("detail") or data.get("reason") or data.get("error") or "")[:240]
             hook = {"verdict": "block", "rule": rule, "detail": detail}

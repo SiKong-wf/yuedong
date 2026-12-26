@@ -26,12 +26,12 @@ logger = logging.getLogger(__name__)
 SCHEMA_VERSION = 1
 _WRITE_LOCK = threading.Lock()
 
-# 敏感/凭据类文本脱敏
+# 敏感/凭据类文本脱敏（兼容中文无空格贴连的手机号与身份证号）
 _SECRET_PATTERNS = [
     (re.compile(r"Bearer\s+[A-Za-z0-9._\-]+", re.IGNORECASE), "Bearer ***"),
     (re.compile(r"eyJ[A-Za-z0-9_\-]{10,}(?:\.[A-Za-z0-9_\-]+)*"), "***"),
-    (re.compile(r"\b1[3-9]\d{9}\b"), "1**********"),
-    (re.compile(r"\b\d{17}[\dXx]\b"), "******************"),
+    (re.compile(r"(?<!\d)\d{17}[\dXx](?![\dA-Za-z])"), "******************"),
+    (re.compile(r"(?<!\d)1[3-9]\d{9}(?!\d)"), "1**********"),
     (re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}"), "***@***"),
 ]
 

@@ -43,7 +43,7 @@ async def tool_save_note(
     """L1 轻写：经 Pre-Write Hook 校验后写入 notes/*.md 并重建 MEMORY.md。"""
     err = validate_note_content(note_type, title, body, why, how_to_apply)
     if err:
-        return {"saved": False, "blocked": True, "error": err}, None
+        return {"saved": False, "blocked": True, "rule": "validate_note_content", "error": err}, None
 
     entry = await save_note(
         identity.user_id,

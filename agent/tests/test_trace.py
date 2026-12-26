@@ -26,10 +26,17 @@ def _read_traces() -> list[dict]:
 
 
 def test_mask_text_truncates_and_redacts_secrets():
-    masked = mask_text("联系我 13812345678 邮箱 a.b@example.com Bearer abc.def token eyJhbGciOiJIUzI1NiJ9.xxx", 120)
+    masked = mask_text(
+        "联系我 13812345678 手机号13987654321方便联系 身份证11010119900101123X请核对 "
+        "邮箱 a.b@example.com Bearer abc.def token eyJhbGciOiJIUzI1NiJ9.xxx 跑量120000米",
+        240,
+    )
     assert "13812345678" not in masked
+    assert "13987654321" not in masked
+    assert "11010119900101123X" not in masked
     assert "a.b@example.com" not in masked
     assert "eyJhbGciOiJIUzI1NiJ9" not in masked
+    assert "跑量120000米" in masked
     long_text = "跑步" * 200
     truncated = mask_text(long_text, 50)
     assert len(truncated) <= 51 and truncated.endswith("…")
