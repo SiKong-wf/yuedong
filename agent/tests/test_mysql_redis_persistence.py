@@ -532,26 +532,217 @@ async def test_trace_stdout_sink_emits_masked_single_line_json(
     assert not list((settings.trace_log_path).glob("*.jsonl")) if settings.trace_log_path.exists() else True
 
 
-async def test_idempotent_legacy_data_migration_script():
-    """真实 agent/coach_data 连续两次迁移到测试库：数据完整且第二次行数零翻倍。"""
+async def test_idempotent_legacy_data_migration_script(tmp_path: Path):
+    """自包含旧版 coach_data 目录连续两次迁移到测试库：覆盖全表数据且第二次行数零翻倍（不依赖 gitignored 本地目录）。"""
     from scripts.migrate_coach_data_to_mysql import migrate_directory
 
-    legacy_dir = Path(__file__).resolve().parents[1] / "coach_data"
-    assert (legacy_dir / "users" / "2").exists()
+    legacy_dir = tmp_path / "legacy_coach_data"
+    udir = legacy_dir / "users" / "2"
+    (udir / "notes").mkdir(parents=True, exist_ok=True)
+    (udir / "retired").mkdir(parents=True, exist_ok=True)
+    (udir / "_stage1").mkdir(parents=True, exist_ok=True)
+    (udir / "_stage1_failed").mkdir(parents=True, exist_ok=True)
+    (udir / "conversations").mkdir(parents=True, exist_ok=True)
+
+    (udir / "HEALTH.md").write_text(
+        "---\n"
+        "basic_info: 业余跑者\n"
+        "equipment:\n  - 跑鞋\n"
+        "conditions:\n"
+        "  - part: 左膝\n"
+        "    description: 轻度不适\n"
+        "    forbidden_actions:\n      - 深蹲\n"
+        "    safe_alternatives:\n      - 游泳\n"
+        "forbidden_actions:\n  - 深蹲\n"
+        "safe_alternatives:\n  - 游泳\n"
+        "updated_at: '2026-12-20T08:00:00Z'\n"
+        "---\n# 健康档案\n",
+        encoding="utf-8",
+    )
+    (udir / "health_proposals.json").write_text(
+        json.dumps(
+            [
+                {
+                    "id": "hp_mig_01",
+                    "status": "pending",
+                    "mergeCount": 1,
+                    "source": "background",
+                    "payload": {"kind": "add", "part": "右踝", "description": "扭伤恢复期"},
+                    "createdAt": "2026-12-20T08:00:00Z",
+                }
+            ],
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    (udir / "PLAN.md").write_text(
+        "---\n"
+        "week_of: '2026-12-21'\n"
+        "title: 恢复周课表\n"
+        "goal: 低冲击有氧\n"
+        "notes: 循序渐进\n"
+        "items:\n"
+        "  - day: 周一\n"
+        "    sport: 游泳\n"
+        "    target_min: 30\n"
+        "updated_at: '2026-12-20T08:00:00Z'\n"
+        "---\n# 恢复周课表\n",
+        encoding="utf-8",
+    )
+    (udir / "notes" / "profile-night-run.md").write_text(
+        "---\n"
+        "slug: profile-night-run\n"
+        "type: profile\n"
+        "title: 夜跑习惯\n"
+        "hook: 偏好晚间慢跑\n"
+        "created: '2026-12-18T10:00:00Z'\n"
+        "---\n平时习惯晚 8 点慢跑 5 公里。\n",
+        encoding="utf-8",
+    )
+    (udir / "retired" / "goal-old.md").write_text(
+        "---\n"
+        "slug: goal-old\n"
+        "type: goal\n"
+        "title: 已过期目标\n"
+        "created: '2026-11-01T10:00:00Z'\n"
+        "---\n旧目标。\n",
+        encoding="utf-8",
+    )
+    (udir / "_meta.json").write_text(
+        json.dumps(
+            {
+                "notesRevision": 3,
+                "latestSessionSummaries": [{"convId": "conv_mig_01", "summary": "讨论恢复训练"}],
+                "rejectedNotes": [
+                    {"slug": "profile-bad", "title": "误记", "reason": "user_undo", "rejectedAt": "2026-12-19T10:00:00Z"}
+                ],
+                "watermarks": {"conv_mig_01": 2},
+                "usage": {"profile-night-run": {"usedCount": 2, "lastUsedAt": "2026-12-20T09:00:00Z"}},
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    (udir / "_stage1" / "conv_mig_01.json").write_text(
+        json.dumps(
+            {
+                "conversationId": "conv_mig_01",
+                "until": 2,
+                "candidates": [{"type": "profile", "title": "候选", "body": "内容"}],
+                "stage2Attempts": 0,
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    (udir / "_stage1_failed" / "conv_mig_fail.json").write_text(
+        json.dumps(
+            {
+                "conversationId": "conv_mig_01",
+                "until": 2,
+                "candidates": [{"type": "profile", "title": "毒丸", "body": "内容"}],
+                "stage2Attempts": 3,
+                "lastError": "json decode failed",
+                "lastFailedAt": "2026-12-20T09:10:00Z",
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    (udir / "conversations" / "index.json").write_text(
+        json.dumps(
+            [
+                {
+                    "id": "conv_mig_01",
+                    "title": "恢复训练咨询",
+                    "incognito": False,
+                    "messageCount": 2,
+                    "lastSeq": 2,
+                    "createdAt": "2026-12-20T08:00:00Z",
+                    "lastMessageAt": "2026-12-20T08:05:00Z",
+                }
+            ],
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    (udir / "conversations" / "conv_mig_01.jsonl").write_text(
+        "\n".join(
+            [
+                json.dumps(
+                    {
+                        "seq": 1,
+                        "role": "user",
+                        "content": "膝盖不适怎么安排训练",
+                        "clientMessageId": "",
+                        "createdAt": "2026-12-20T08:00:00Z",
+                    },
+                    ensure_ascii=False,
+                ),
+                json.dumps(
+                    {
+                        "seq": 2,
+                        "role": "assistant",
+                        "content": "建议改为低冲击游泳训练。",
+                        "steps": [{"tool": "get_coach_snapshot", "arguments": {}, "result": "{}"}],
+                        "usage": {"prompt_tokens": 50, "completion_tokens": 20, "total_tokens": 70},
+                        "elapsedMs": 1200,
+                        "traceId": "tr_mig_01",
+                        "createdAt": "2026-12-20T08:05:00Z",
+                    },
+                    ensure_ascii=False,
+                ),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    (udir / "conversations" / "conv_mig_01.feedback.json").write_text(
+        json.dumps({"2": "up"}, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    (udir / "_tickets.json").write_text(
+        json.dumps(
+            {
+                "act_mig_01": {
+                    "ticketId": "act_mig_01",
+                    "actionType": "health_update",
+                    "title": "更新健康档案",
+                    "summary": "记录右踝恢复期",
+                    "status": "succeeded",
+                    "payload": {"kind": "add", "part": "右踝"},
+                    "createdAt": "2026-12-20T08:10:00Z",
+                    "expiresTs": 1766218800,
+                }
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
 
     stats1 = await migrate_directory(legacy_dir, dry_run=False)
-    assert stats1["users"] >= 1
-    assert stats1["coach_health"] >= 1
-    assert stats1["coach_plan"] >= 1
-    assert stats1["coach_conversation"] >= 5
-    assert stats1["coach_message"] >= 10
-    assert stats1["coach_action_ticket"] >= 1
+    assert stats1["users"] == 1
+    assert stats1["coach_health"] == 1
+    assert stats1["coach_health_proposal"] == 1
+    assert stats1["coach_plan"] == 1
+    assert stats1["coach_note"] == 2
+    assert stats1["coach_conversation"] == 1
+    assert stats1["coach_message"] == 2
+    assert stats1["coach_message_extra"] == 1
+    assert stats1["coach_action_ticket"] == 1
+
+    from app.db.models import CoachHealthProposal
 
     async def _table_counts() -> dict[str, int]:
         models = {
             "coach_health": CoachHealth,
+            "coach_health_proposal": CoachHealthProposal,
             "coach_plan": CoachPlan,
+            "coach_note": CoachNote,
             "coach_user_meta": CoachUserMeta,
+            "coach_rejected_note": CoachRejectedNote,
+            "coach_stage1_pending": CoachStage1Pending,
+            "coach_stage1_failed": CoachStage1Failed,
             "coach_conversation": CoachConversation,
             "coach_message": CoachMessage,
             "coach_message_extra": CoachMessageExtra,
@@ -567,4 +758,14 @@ async def test_idempotent_legacy_data_migration_script():
     await migrate_directory(legacy_dir, dry_run=False)
     counts_after_second = await _table_counts()
     assert counts_after_first == counts_after_second
-    assert counts_after_first["coach_conversation"] == 5
+    assert counts_after_first["coach_conversation"] == 1
+    assert counts_after_first["coach_stage1_failed"] == 1
+
+    # 空串 clientMessageId 必须被规范化为 NULL
+    async with session_scope() as session:
+        msg1 = (
+            await session.execute(
+                select(CoachMessage).where(CoachMessage.conv_id == "conv_mig_01", CoachMessage.seq == 1)
+            )
+        ).scalar_one()
+        assert msg1.client_message_id is None

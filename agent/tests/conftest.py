@@ -12,7 +12,7 @@ import os
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from urllib.parse import unquote, urlparse
+from urllib.parse import quote_plus, unquote, urlparse
 
 import pymysql
 import pytest
@@ -83,12 +83,13 @@ def _truncate_test_mysql(params: dict[str, Any]) -> None:
         password=params["password"],
         database=params["database"],
         charset="utf8mb4",
-        autocommit=True,
+        autocommit=False,
     )
     try:
         with conn.cursor() as cur:
             for tbl in ALL_TABLES:
-                cur.execute(f"TRUNCATE TABLE `{tbl}`")
+                cur.execute(f"DELETE FROM `{tbl}`")
+        conn.commit()
     finally:
         conn.close()
 
@@ -125,8 +126,11 @@ def ensure_test_schema() -> None:
     finally:
         conn.close()
 
+    user_enc = quote_plus(params["user"])
+    pwd_enc = quote_plus(params["password"])
+    auth = f"{user_enc}:{pwd_enc}" if params["password"] else user_enc
     sync_url = (
-        f"mysql+pymysql://{params['user']}:{params['password']}"
+        f"mysql+pymysql://{auth}"
         f"@{params['host']}:{params['port']}/{params['database']}?charset=utf8mb4"
     )
     eng = create_engine(sync_url)
