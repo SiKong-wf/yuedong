@@ -11,6 +11,7 @@ import asyncio
 import json
 import logging
 import re
+import threading
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -42,6 +43,190 @@ from .sandbox import atomic_write_json, read_json, safe_join, utcnow, utcnow_iso
 logger = logging.getLogger(__name__)
 
 MAX_STAGE2_ATTEMPTS = 3
+_STATE_LOCK = threading.Lock()
+_dirty_epoch: dict[int, int] = {}
+
+
+def _lifecycle_state_path() -> Path:
+    return settings.data_path / "_lifecycle_state.json"
+
+
+def _load_lifecycle_state() -> dict[str, Any]:
+    raw = read_json(_lifecycle_state_path(), {})
+    if not isinstance(raw, dict):
+        raw = {}
+    users = raw.get("users")
+    clean_users: dict[str, float] = {}
+    if isinstance(users, dict):
+        for k, v in users.items():
+            if str(k).isdigit():
+                try:
+                    clean_users[str(int(k))] = float(v)
+                except (TypeError, ValueError):
+                    pass
+    return {
+        "users": clean_users,
+        "lastStaleSweepAt": raw.get("lastStaleSweepAt"),
+    }
+
+
+def _save_lifecycle_state(state: dict[str, Any]) -> None:
+    atomic_write_json(_lifecycle_state_path(), state)
+
+
+def mark_user_dirty(
+    user_id: int,
+    *,
+    ready_at: float | None = None,
+    bump_epoch: bool = True,
+) -> None:
+    """将活跃用户登记到增量脏集（_lifecycle_state.json），避免后台巡检全量扫盘。
+
+    同一用户连发多条消息时若已存在更早的触发时间，仅递增内存 epoch 防并发漏醒，零额外磁盘写。
+    """
+    uid = int(user_id)
+    if uid <= 0:
+        return
+    uid_key = str(uid)
+    target_ts = float(
+        ready_at
+        if ready_at is not None
+        else (utcnow().timestamp() + max(1, settings.memory_idle_minutes) * 60.0)
+    )
+    with _STATE_LOCK:
+        if bump_epoch:
+            _dirty_epoch[uid] = _dirty_epoch.get(uid, 0) + 1
+        state = _load_lifecycle_state()
+        users = state["users"]
+        existing = users.get(uid_key)
+        if existing is not None and float(existing) <= target_ts:
+            return
+        users[uid_key] = target_ts
+        _save_lifecycle_state(state)
+
+
+def get_dirty_users() -> dict[int, float]:
+    """返回当前脏集中的 {user_id: ready_at_timestamp}（用于监控与测试）。"""
+    with _STATE_LOCK:
+        state = _load_lifecycle_state()
+        return {int(k): float(v) for k, v in state["users"].items()}
+
+
+def _bootstrap_dirty_users_if_needed(now: datetime) -> dict[str, Any]:
+    """首次升级缺少 _lifecycle_state.json 时，按目录活跃度一次性初始化脏集。"""
+    with _STATE_LOCK:
+        state_path = _lifecycle_state_path()
+        if state_path.exists():
+            return _load_lifecycle_state()
+
+        users_map: dict[str, float] = {}
+        users_dir = settings.data_path / "users"
+        cutoff_ts = (now - timedelta(days=30)).timestamp()
+        idle_sec = max(1, settings.memory_idle_minutes) * 60.0
+        if users_dir.exists():
+            for entry in sorted(users_dir.iterdir()):
+                if not entry.is_dir() or not entry.name.isdigit():
+                    continue
+                uid = int(entry.name)
+                stage1_dir = entry / "_stage1"
+                if stage1_dir.exists() and any(stage1_dir.glob("*.json")):
+                    users_map[str(uid)] = 0.0
+                    continue
+                idx_file = entry / "conversations" / "index.json"
+                if not idx_file.exists():
+                    continue
+                try:
+                    if idx_file.stat().st_mtime < cutoff_ts:
+                        continue
+                except OSError:
+                    continue
+                earliest: float | None = None
+                for conv in list_conversations(uid, limit=50):
+                    if conv.get("incognito"):
+                        continue
+                    conv_id = str(conv.get("id") or "")
+                    if int(conv.get("lastSeq") or 0) <= get_extract_watermark(uid, conv_id):
+                        continue
+                    last_dt = _parse_iso(conv.get("lastMessageAt"))
+                    if last_dt is None or (now - last_dt) > timedelta(days=30):
+                        continue
+                    ready_ts = last_dt.timestamp() + idle_sec
+                    if earliest is None or ready_ts < earliest:
+                        earliest = ready_ts
+                if earliest is not None:
+                    users_map[str(uid)] = earliest
+
+        state = {"users": users_map, "lastStaleSweepAt": None}
+        _save_lifecycle_state(state)
+        return state
+
+
+def _compute_next_dirty_ready_ts(user_id: int, now: datetime) -> float | None:
+    """计算该用户本轮整理后是否仍需留在脏集；返回 None 表示已全部处理完毕可移出。"""
+    today_str = now.strftime("%Y-%m-%d")
+    daily_limit = max(1, int(settings.memory_daily_max_extractions_per_user))
+
+    stage1_dir = safe_join(user_id, "_stage1")
+    if stage1_dir.exists() and any(stage1_dir.glob("*.json")):
+        if get_daily_consolidate_count(user_id, today_str) >= daily_limit:
+            return now.timestamp() + 3600.0
+        return now.timestamp()
+
+    idle_delta_req = timedelta(minutes=settings.memory_idle_minutes)
+    earliest: float | None = None
+    extract_quota_hit = get_daily_extract_count(user_id, today_str) >= daily_limit
+    for conv in list_conversations(user_id, limit=50):
+        if conv.get("incognito"):
+            continue
+        last_dt = _parse_iso(conv.get("lastMessageAt"))
+        if last_dt is None or (now - last_dt) > timedelta(days=30):
+            continue
+        conv_id = str(conv.get("id") or "")
+        watermark = get_extract_watermark(user_id, conv_id)
+        if int(conv.get("lastSeq") or 0) <= watermark:
+            continue
+        msgs = list_messages(user_id, conv_id, after_seq=watermark, limit=100, exclude_private=True)
+        user_turns = sum(1 for m in msgs if m.get("role") == "user")
+        if not (user_turns >= settings.memory_min_new_user_turns or bool(watermark and msgs)):
+            continue
+        if (now - last_dt) < idle_delta_req:
+            ready_ts = (last_dt + idle_delta_req).timestamp()
+        elif extract_quota_hit:
+            ready_ts = now.timestamp() + 3600.0
+        else:
+            ready_ts = now.timestamp()
+        if earliest is None or ready_ts < earliest:
+            earliest = ready_ts
+    return earliest
+
+
+def _finalize_dirty_user(
+    user_id: int,
+    *,
+    epoch_before: int,
+    now: datetime,
+    failed: bool,
+) -> None:
+    """本轮单用户执行完毕后无竞态更新脏集（若执行途中收到新消息则保留并顺延）。"""
+    uid_key = str(int(user_id))
+    next_ts: float | None = None
+    if failed:
+        next_ts = now.timestamp()
+    else:
+        next_ts = _compute_next_dirty_ready_ts(user_id, now)
+
+    with _STATE_LOCK:
+        state = _load_lifecycle_state()
+        users = state["users"]
+        if _dirty_epoch.get(user_id, 0) != epoch_before:
+            # 整理期间有新消息到达，确保不丢失唤醒
+            fresh_ready = now.timestamp() + max(1, settings.memory_idle_minutes) * 60.0
+            users[uid_key] = min(next_ts, fresh_ready) if next_ts is not None else fresh_ready
+        elif next_ts is not None:
+            users[uid_key] = next_ts
+        else:
+            users.pop(uid_key, None)
+        _save_lifecycle_state(state)
 
 STAGE1_SYSTEM = """你是悦动 AI 运动教练的后台记忆提取员（Stage 1）。
 请阅读用户一段已经结束的对话，只提炼“后端业务数据库查不到、但未来多轮对话有价值”的稳定信息。
@@ -351,6 +536,7 @@ async def extract_session_stage1(
     candidates = [c for c in (data.get("candidates") or []) if isinstance(c, dict)]
     if candidates:
         atomic_write_json(stage1_path, {"conversationId": conv_id, "until": max_seq, "candidates": candidates})
+        mark_user_dirty(user_id, ready_at=0.0, bump_epoch=False)
     await set_extract_watermark(user_id, conv_id, max_seq)
     await increment_daily_extract_count(user_id, today_str)
     return {"candidates": candidates, "session_summary": summary}
@@ -535,59 +721,133 @@ async def run_lifecycle_pass(
     max_concurrency: int | None = None,
     user_timeout: float | None = None,
     llm_caller=_call_json_llm,
+    now: datetime | None = None,
 ) -> dict[str, int]:
-    """扫描所有用户目录，以有界并发池 + 单用户超时熔断执行闲置提取、增量整合与过期淡出。"""
+    """增量脏集巡检：仅处理已到闲置触发时间的活跃用户（O(活跃脏用户数)），不再全量扫盘。"""
     users_dir = settings.data_path / "users"
     if not users_dir.exists():
-        return {"extracted": 0, "consolidated": 0, "retired": 0}
+        return {"scannedUsers": 0, "extracted": 0, "consolidated": 0, "retired": 0}
 
-    user_ids = [
-        int(entry.name)
-        for entry in sorted(users_dir.iterdir())
-        if entry.is_dir() and entry.name.isdigit()
-    ]
-    if not user_ids:
-        return {"extracted": 0, "consolidated": 0, "retired": 0}
+    ref_now = now or utcnow()
+    ref_ts = ref_now.timestamp()
+    state = _bootstrap_dirty_users_if_needed(ref_now)
+    ready_user_ids = sorted(
+        int(uid_str)
+        for uid_str, ready_ts in state["users"].items()
+        if float(ready_ts) <= ref_ts and (users_dir / uid_str).is_dir()
+    )
+    if not ready_user_ids:
+        return {"scannedUsers": 0, "extracted": 0, "consolidated": 0, "retired": 0}
 
-    now = utcnow()
     concurrency = max(1, int(max_concurrency or settings.memory_worker_max_concurrency))
-    timeout_sec = max(0.01, float(user_timeout if user_timeout is not None else settings.memory_user_pass_timeout_seconds))
+    timeout_sec = max(
+        0.01,
+        float(user_timeout if user_timeout is not None else settings.memory_user_pass_timeout_seconds),
+    )
     sem = asyncio.Semaphore(concurrency)
 
     async def _guarded_user_pass(uid: int) -> tuple[int, int, int]:
         async with sem:
+            epoch_before = _dirty_epoch.get(uid, 0)
+            failed = False
+            cancelled = False
             try:
                 return await asyncio.wait_for(
-                    _run_user_lifecycle_pass(uid, now, llm_caller=llm_caller),
+                    _run_user_lifecycle_pass(uid, ref_now, llm_caller=llm_caller),
                     timeout=timeout_sec,
                 )
             except asyncio.TimeoutError:
+                failed = True
                 logger.warning("后台记忆巡检单用户超时熔断 user=%s timeout=%ss", uid, timeout_sec)
                 return (0, 0, 0)
             except asyncio.CancelledError:
+                cancelled = True
                 raise
             except Exception:
+                failed = True
                 logger.exception("后台记忆生命周期巡检异常 user=%s", uid)
                 return (0, 0, 0)
+            finally:
+                if not cancelled:
+                    _finalize_dirty_user(uid, epoch_before=epoch_before, now=ref_now, failed=failed)
 
-    results = await asyncio.gather(*(_guarded_user_pass(uid) for uid in user_ids))
+    results = await asyncio.gather(*(_guarded_user_pass(uid) for uid in ready_user_ids))
     return {
+        "scannedUsers": len(ready_user_ids),
         "extracted": sum(r[0] for r in results),
         "consolidated": sum(r[1] for r in results),
         "retired": sum(r[2] for r in results),
     }
 
 
+async def run_daily_stale_sweep(
+    *,
+    batch_size: int = 100,
+    pause_seconds: float = 0.05,
+    now: datetime | None = None,
+) -> dict[str, int]:
+    """每日低峰分批冷扫：为长期未上线沉默用户清理过期与超 45 天冷门笔记，批次间主动让出事件循环。"""
+    users_dir = settings.data_path / "users"
+    ref_now = now or utcnow()
+    if not users_dir.exists():
+        return {"scannedUsers": 0, "retired": 0}
+
+    user_ids = [
+        int(entry.name)
+        for entry in sorted(users_dir.iterdir())
+        if entry.is_dir() and entry.name.isdigit()
+    ]
+    step = max(1, int(batch_size))
+    scanned = 0
+    retired = 0
+    for start in range(0, len(user_ids), step):
+        batch = user_ids[start : start + step]
+        for uid in batch:
+            notes_dir = users_dir / str(uid) / "notes"
+            if not notes_dir.exists() or not any(notes_dir.glob("*.md")):
+                continue
+            scanned += 1
+            try:
+                retired += len(await retire_stale_notes(uid))
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("每日冷门记忆淡出扫描异常 user=%s", uid)
+        if start + step < len(user_ids) and pause_seconds > 0:
+            await asyncio.sleep(pause_seconds)
+
+    with _STATE_LOCK:
+        state = _load_lifecycle_state()
+        state["lastStaleSweepAt"] = ref_now.isoformat().replace("+00:00", "Z")
+        _save_lifecycle_state(state)
+    return {"scannedUsers": scanned, "retired": retired}
+
+
+def _is_stale_sweep_due(now: datetime) -> bool:
+    interval = max(300, int(settings.memory_stale_sweep_interval_seconds))
+    with _STATE_LOCK:
+        state = _load_lifecycle_state()
+    last_dt = _parse_iso(state.get("lastStaleSweepAt"))
+    if last_dt is None:
+        return True
+    return (now - last_dt).total_seconds() >= interval
+
+
 async def lifecycle_worker_loop() -> None:
-    """随 FastAPI lifespan 启动的轻量后台协程。"""
+    """随 FastAPI lifespan 启动的轻量后台协程：高频增量脏集巡检 + 每日低峰冷扫。"""
     interval = max(30, settings.memory_scan_interval_seconds)
     logger.info("coach memory lifecycle worker started (interval=%ss)", interval)
     while True:
         await asyncio.sleep(interval)
         try:
-            stats = await run_lifecycle_pass()
-            if any(stats.values()):
+            now = utcnow()
+            stats = await run_lifecycle_pass(now=now)
+            if stats.get("extracted") or stats.get("consolidated") or stats.get("retired"):
                 logger.info("memory lifecycle pass stats=%s", stats)
+            if _is_stale_sweep_due(now):
+                sweep_stats = await run_daily_stale_sweep(now=now)
+                if sweep_stats.get("retired"):
+                    logger.info("memory daily stale sweep stats=%s", sweep_stats)
         except asyncio.CancelledError:
             raise
         except Exception:

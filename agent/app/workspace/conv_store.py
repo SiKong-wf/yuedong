@@ -260,8 +260,13 @@ async def append_message(
         target["lastMessageAt"] = now
         if role == "user" and target.get("title") in ("新对话", "") and content.strip():
             target["title"] = " ".join(content.strip().split())[:28]
+        is_incognito = bool(target.get("incognito"))
         _save_index(user_id, rows)
-        return msg
+    if role == "user" and not is_incognito:
+        from .lifecycle import mark_user_dirty
+
+        mark_user_dirty(user_id)
+    return msg
 
 
 async def update_compaction(user_id: int, conv_id: str, summary: str, until_seq: int) -> None:

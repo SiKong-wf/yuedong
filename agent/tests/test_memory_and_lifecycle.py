@@ -560,13 +560,102 @@ async def test_run_lifecycle_pass_bounded_concurrency_and_timeout_isolation():
         finally:
             in_flight -= 1
 
-    stats = await run_lifecycle_pass(max_concurrency=2, user_timeout=1.2, llm_caller=fake_llm)
+    stats = await run_lifecycle_pass(
+        max_concurrency=2,
+        user_timeout=1.2,
+        llm_caller=fake_llm,
+        now=utcnow() + timedelta(minutes=30),
+    )
     assert peak_in_flight == 2
+    assert stats["scannedUsers"] == 6
     # 6 个用户中 102 超时、103 报错，其余 4 个正常完成 Stage 1 + Stage 2
     assert stats["extracted"] == 4
     assert stats["consolidated"] == 4
     for ok_uid in (101, 104, 105, 106):
         assert "夜练偏好" in read_index(ok_uid)
-    # 失败用户不污染自身数据也不影响他人
+    # 失败用户不污染自身数据也不影响他人，且留在脏集等待下次重试；成功用户自动移出脏集
     assert list_notes(102) == []
     assert list_notes(103) == []
+    from app.workspace.lifecycle import get_dirty_users
+
+    remaining_dirty = get_dirty_users()
+    assert 102 in remaining_dirty and 103 in remaining_dirty
+    for ok_uid in (101, 104, 105, 106):
+        assert ok_uid not in remaining_dirty
+
+
+async def test_lifecycle_dirty_queue_skips_silent_users_and_daily_stale_sweep():
+    """增量脏集巡检只扫活跃到点用户（O(活跃用户数)），沉默用户留给每日低峰分批冷扫。"""
+    from app.workspace.lifecycle import (
+        get_dirty_users,
+        mark_user_dirty,
+        run_daily_stale_sweep,
+        run_lifecycle_pass,
+    )
+    from app.workspace.sandbox import atomic_write_json, read_json, safe_join
+
+    # 1. 创建 10 个沉默用户，每人都有 1 条已过期笔记（不应在高频 5 分钟巡检被扫盘）
+    for silent_uid in range(201, 211):
+        await save_note(
+            silent_uid,
+            note_type="episode",
+            title="去年出差",
+            body="酒店无器械",
+            expires="2020-01-01",
+        )
+
+    # 2. 创建 2 个活跃用户：301 尚在 20 分钟冷却期内，302 已满闲置门槛
+    for uid in (301, 302):
+        conv = await create_conversation(uid, title=f"用户{uid}")
+        await append_message(uid, conv["id"], role="user", content=f"用户{uid}平时喜欢夜跑")
+        await append_message(uid, conv["id"], role="assistant", content="好的")
+        await append_message(uid, conv["id"], role="user", content="周末喜欢游泳")
+        await append_message(uid, conv["id"], role="assistant", content="收到")
+
+    now = utcnow()
+    old_ts = (now - timedelta(minutes=30)).isoformat().replace("+00:00", "Z")
+    idx_302 = safe_join(302, "conversations", "index.json")
+    rows_302 = read_json(idx_302, [])
+    for row in rows_302:
+        row["lastMessageAt"] = old_ts
+    atomic_write_json(idx_302, rows_302)
+    mark_user_dirty(302, ready_at=0.0)
+
+    called_prompts: list[str] = []
+
+    async def fake_llm(system_prompt: str, user_prompt: str, max_tokens: int):
+        called_prompts.append(user_prompt)
+        if "Stage 1" in system_prompt:
+            return {
+                "candidates": [{"type": "profile", "title": "夜跑偏好", "body": "喜欢夜跑和周末游泳"}],
+                "health_signals": [],
+                "session_summary": "记录运动时间偏好",
+            }
+        return {
+            "ops": [{"op": "add", "type": "profile", "title": "夜跑偏好", "body": "喜欢夜跑和周末游泳"}]
+        }
+
+    # 第一轮高频巡检：仅 302 到点被处理；301 在冷却期不扫，201..210 沉默用户完全不扫
+    stats1 = await run_lifecycle_pass(llm_caller=fake_llm, now=now)
+    assert stats1["scannedUsers"] == 1
+    assert stats1["extracted"] == 1
+    assert stats1["consolidated"] == 1
+    assert "夜跑偏好" in read_index(302)
+    assert 302 not in get_dirty_users()
+    assert 301 in get_dirty_users()
+    # 沉默用户的过期笔记尚未在高频巡检中被触碰
+    assert len(list_notes(201)) == 1
+
+    # 30 分钟后第二轮巡检：301 到点被处理并自动移出脏集
+    stats2 = await run_lifecycle_pass(llm_caller=fake_llm, now=now + timedelta(minutes=30))
+    assert stats2["scannedUsers"] == 1
+    assert stats2["extracted"] == 1
+    assert stats2["consolidated"] == 1
+    assert "夜跑偏好" in read_index(301)
+    assert get_dirty_users() == {}
+
+    # 每日低峰分批冷扫：将 10 个沉默用户的过期笔记全部优雅淡出
+    sweep = await run_daily_stale_sweep(batch_size=4, pause_seconds=0.0, now=now)
+    assert sweep["retired"] == 10
+    for silent_uid in range(201, 211):
+        assert list_notes(silent_uid) == []

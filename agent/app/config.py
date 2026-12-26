@@ -22,6 +22,10 @@ class Settings(BaseSettings):
 
     # 业务后端网关地址，所有业务读/写通过它访问
     gateway_base_url: str = "http://127.0.0.1:8080"
+    # 与 yuedong-gateway 的 RATE_LIMIT_INTERNAL_SOURCE_TOKEN 对齐，跳过 Layer 1 边缘 IP 40 QPS 防洪（仍受 JWT 与 userId 限流）
+    gateway_internal_source_token: str = ""
+    gateway_max_connections: int = 200
+    gateway_max_keepalive_connections: int = 50
 
     # 文件记忆与静态知识路径
     data_dir: str = "coach_data"
@@ -64,6 +68,7 @@ class Settings(BaseSettings):
     memory_retire_unused_days: int = 45
     memory_worker_enabled: bool = True
     memory_scan_interval_seconds: int = 300
+    memory_stale_sweep_interval_seconds: int = 86400
     memory_worker_max_concurrency: int = 4
     memory_user_pass_timeout_seconds: float = 60.0
     memory_daily_max_extractions_per_user: int = 10
