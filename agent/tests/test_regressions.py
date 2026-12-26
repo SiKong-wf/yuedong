@@ -251,3 +251,28 @@ async def test_plan_reads_every_page():
     gw = FakeGatewayClient({("GET", "/api/sport/records/page"): records})
     result = await fetch_records(gw, "token", datetime(2026, 12, 14), datetime(2026, 12, 20))
     assert result["list"] == list(range(31))
+
+
+async def test_gateway_client_sends_internal_source_token_only_with_bearer():
+    import httpx
+    from app.gateway_client import GatewayClient
+
+    seen_headers: list[dict[str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_headers.append(dict(request.headers))
+        return httpx.Response(200, json={"code": 200, "msg": "ok", "data": {"ok": True}})
+
+    client = GatewayClient(base_url="http://gateway.test", internal_source_token="agent-internal-secret")
+    client._client = httpx.AsyncClient(base_url="http://gateway.test", transport=httpx.MockTransport(handler))
+    try:
+        # 已认证请求：同时携带 Authorization Bearer 与 X-Internal-Source-Token
+        await client.get("/api/sport/my-types", token="jwt-123")
+        # 未认证请求：不携带内部源令牌，防止蹭白名单
+        await client.get("/api/seckill/list", token=None)
+    finally:
+        await client.close()
+
+    assert seen_headers[0].get("authorization") == "Bearer jwt-123"
+    assert seen_headers[0].get("x-internal-source-token") == "agent-internal-secret"
+    assert "x-internal-source-token" not in seen_headers[1]

@@ -242,4 +242,56 @@ class GatewayAuthAndRateLimitTest {
         verify(chain).filter(agentCallbackReq);
         verify(redisTemplate, never()).execute(any(RedisScript.class), anyList(), anyList());
     }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void edgeFilterShouldBypassLayer1AndStripHeaderWhenInternalTokenAndBearerMatch() {
+        properties.setInternalSourceToken("agent-secret-2026");
+        MockServerWebExchange exchange = MockServerWebExchange.from(
+                MockServerHttpRequest.get("/api/sport/records")
+                        .remoteAddress(new InetSocketAddress("203.0.113.20", 41234))
+                        .header("Authorization", "Bearer user-jwt-token")
+                        .header(EdgeRateLimitFilter.INTERNAL_SOURCE_HEADER, "agent-secret-2026")
+                        .build());
+
+        edgeRateLimitFilter.filter(exchange, chain).block();
+
+        ArgumentCaptor<ServerWebExchange> captor = ArgumentCaptor.forClass(ServerWebExchange.class);
+        verify(chain).filter(captor.capture());
+        assertNull(captor.getValue().getRequest().getHeaders().getFirst(EdgeRateLimitFilter.INTERNAL_SOURCE_HEADER));
+        verify(redisTemplate, never()).execute(any(RedisScript.class), anyList(), anyList());
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void edgeFilterShouldEnforceLayer1AndStripHeaderWhenInternalTokenLacksBearerOrMismatch() {
+        properties.setInternalSourceToken("agent-secret-2026");
+        when(redisTemplate.execute(any(RedisScript.class), eq(List.of("yuedong:rate:edge:ip:203.0.113.21")), anyList()))
+                .thenReturn(Flux.just(List.of(1L, 199L, 0L)));
+
+        // 1. 有正确令牌但无 Bearer 鉴权头（如登录接口）：不得跳过 Layer 1，且仍剥离该头
+        MockServerWebExchange noBearerReq = MockServerWebExchange.from(
+                MockServerHttpRequest.post("/api/auth/login")
+                        .remoteAddress(new InetSocketAddress("203.0.113.21", 41235))
+                        .header(EdgeRateLimitFilter.INTERNAL_SOURCE_HEADER, "agent-secret-2026")
+                        .build());
+        edgeRateLimitFilter.filter(noBearerReq, chain).block();
+
+        // 2. 有 Bearer 但令牌不匹配：不得跳过 Layer 1，且仍剥离该头
+        MockServerWebExchange wrongTokenReq = MockServerWebExchange.from(
+                MockServerHttpRequest.get("/api/sport/records")
+                        .remoteAddress(new InetSocketAddress("203.0.113.21", 41236))
+                        .header("Authorization", "Bearer user-jwt-token")
+                        .header(EdgeRateLimitFilter.INTERNAL_SOURCE_HEADER, "wrong-secret")
+                        .build());
+        edgeRateLimitFilter.filter(wrongTokenReq, chain).block();
+
+        ArgumentCaptor<ServerWebExchange> captor = ArgumentCaptor.forClass(ServerWebExchange.class);
+        verify(chain, org.mockito.Mockito.times(2)).filter(captor.capture());
+        for (ServerWebExchange forwarded : captor.getAllValues()) {
+            assertNull(forwarded.getRequest().getHeaders().getFirst(EdgeRateLimitFilter.INTERNAL_SOURCE_HEADER));
+        }
+        verify(redisTemplate, org.mockito.Mockito.times(2))
+                .execute(any(RedisScript.class), eq(List.of("yuedong:rate:edge:ip:203.0.113.21")), anyList());
+    }
 }

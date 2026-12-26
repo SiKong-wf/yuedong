@@ -23,9 +23,17 @@ class GatewayError(RuntimeError):
 class GatewayClient:
     """面向悦动 Spring Cloud Gateway 的异步 HTTP 客户端。"""
 
-    def __init__(self, base_url: str | None = None, timeout: float | None = None) -> None:
+    INTERNAL_SOURCE_HEADER = "X-Internal-Source-Token"
+
+    def __init__(
+        self,
+        base_url: str | None = None,
+        timeout: float | None = None,
+        internal_source_token: str | None = None,
+    ) -> None:
         self._base_url = (base_url or settings.gateway_base_url).rstrip("/")
         self._timeout = timeout if timeout is not None else settings.gateway_timeout
+        self._internal_source_token = internal_source_token
         self._client: httpx.AsyncClient | None = None
 
     def _get_client(self) -> httpx.AsyncClient:
@@ -33,9 +41,20 @@ class GatewayClient:
             self._client = httpx.AsyncClient(
                 base_url=self._base_url,
                 timeout=self._timeout,
-                limits=httpx.Limits(max_connections=50, max_keepalive_connections=20),
+                limits=httpx.Limits(
+                    max_connections=max(20, int(settings.gateway_max_connections)),
+                    max_keepalive_connections=max(10, int(settings.gateway_max_keepalive_connections)),
+                ),
             )
         return self._client
+
+    def _resolve_internal_source_token(self) -> str:
+        raw = (
+            self._internal_source_token
+            if self._internal_source_token is not None
+            else settings.gateway_internal_source_token
+        )
+        return (raw or "").strip()
 
     async def close(self) -> None:
         if self._client is not None and not self._client.is_closed:
@@ -55,6 +74,9 @@ class GatewayClient:
         headers: dict[str, str] = {}
         if token:
             headers["Authorization"] = f"Bearer {token}"
+            source_token = self._resolve_internal_source_token()
+            if source_token:
+                headers[self.INTERNAL_SOURCE_HEADER] = source_token
 
         clean_params = {k: v for k, v in (params or {}).items() if v is not None}
         client = self._get_client()

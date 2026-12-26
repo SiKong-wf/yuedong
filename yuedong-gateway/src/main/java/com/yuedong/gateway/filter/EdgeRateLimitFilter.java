@@ -13,12 +13,16 @@ import lombok.RequiredArgsConstructor;
 import org.springframework.cloud.gateway.filter.GatewayFilterChain;
 import org.springframework.cloud.gateway.filter.GlobalFilter;
 import org.springframework.core.Ordered;
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpMethod;
 import org.springframework.http.server.reactive.ServerHttpRequest;
 import org.springframework.stereotype.Component;
 import org.springframework.util.StringUtils;
 import org.springframework.web.server.ServerWebExchange;
 import reactor.core.publisher.Mono;
+
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 
 /**
  * Layer 1 边缘宽松防洪过滤器（order = -300）。
@@ -48,37 +52,49 @@ public class EdgeRateLimitFilter implements GlobalFilter, Ordered {
             return chain.filter(exchange);
         }
 
-        // 若配置了内部服务源令牌且请求头匹配，剥离该头后跳过边缘 IP 防洪
+        // 无论是否命中白名单，外部传入的内部源令牌头均需剥离，禁止透传到下游微服务
+        ServerWebExchange sanitizedExchange = exchange;
+        String provided = request.getHeaders().getFirst(INTERNAL_SOURCE_HEADER);
+        if (provided != null) {
+            ServerHttpRequest cleaned = request.mutate()
+                    .headers(headers -> headers.remove(INTERNAL_SOURCE_HEADER))
+                    .build();
+            sanitizedExchange = exchange.mutate().request(cleaned).build();
+        }
+
+        // 若配置了内部服务源令牌、常量时间验签通过且携带用户 Bearer Token，跳过边缘 IP 防洪（仍受 JWT 与 userId 限流约束）
         String expectedToken = properties.getInternalSourceToken();
-        if (StringUtils.hasText(expectedToken)) {
-            String provided = request.getHeaders().getFirst(INTERNAL_SOURCE_HEADER);
-            if (expectedToken.equals(provided)) {
-                ServerHttpRequest cleaned = request.mutate()
-                        .headers(headers -> headers.remove(INTERNAL_SOURCE_HEADER))
-                        .build();
-                return chain.filter(exchange.mutate().request(cleaned).build());
+        if (StringUtils.hasText(expectedToken) && StringUtils.hasText(provided)) {
+            String auth = request.getHeaders().getFirst(HttpHeaders.AUTHORIZATION);
+            boolean hasBearer = StringUtils.hasText(auth) && auth.startsWith("Bearer ");
+            boolean matched = MessageDigest.isEqual(
+                    expectedToken.getBytes(StandardCharsets.UTF_8),
+                    provided.getBytes(StandardCharsets.UTF_8));
+            if (hasBearer && matched) {
+                return chain.filter(sanitizedExchange);
             }
         }
 
         String remoteIp = ClientIpResolver.extractRemoteIp(request);
         if (ClientIpResolver.matchesAny(remoteIp, properties.getEdgeBypassIps())) {
-            return chain.filter(exchange);
+            return chain.filter(sanitizedExchange);
         }
 
         String clientIp = ClientIpResolver.resolve(request, properties.getTrustedProxies());
         if (ClientIpResolver.matchesAny(clientIp, properties.getEdgeBypassIps())) {
-            return chain.filter(exchange);
+            return chain.filter(sanitizedExchange);
         }
 
+        final ServerWebExchange nextExchange = sanitizedExchange;
         String key = "yuedong:rate:edge:ip:" + clientIp;
         return limiter.tryConsume(key, properties.getEdgeIp())
                 .flatMap(decision -> {
                     if (!decision.allowed()) {
-                        TokenBucketLimiter.applyRateLimitHeaders(exchange, decision);
+                        TokenBucketLimiter.applyRateLimitHeaders(nextExchange, decision);
                         return TokenBucketLimiter.writeTooManyRequests(
-                                exchange, decision.retryAfterSeconds(), "当前网络访问过于频繁，请稍后再试");
+                                nextExchange, decision.retryAfterSeconds(), "当前网络访问过于频繁，请稍后再试");
                     }
-                    return chain.filter(exchange);
+                    return chain.filter(nextExchange);
                 });
     }
 
