@@ -119,9 +119,22 @@ def _make_trace(
 def inject_case(case: dict[str, Any], *, target_root: Path | None = None) -> CaseManifest:
     """在隔离目录内注入单个病例的确定性数据环境并返回 CaseManifest。"""
     from app.config import settings
+    from app.db.engine import close_db, session_scope
+    from app.db.models import CoachActionTicket, CoachConversation, CoachMessage
     from app.rag import retriever as retriever_mod
-    from app.workspace.health_store import save_health
+    from app.workspace.health_store import add_proposal, save_health
     from app.workspace.memory_store import save_note
+    from sqlalchemy import func, text
+    from sqlalchemy.dialects.mysql import insert as mysql_insert
+
+    def _run_db(coro):
+        async def _wrap():
+            try:
+                return await coro
+            finally:
+                await close_db()
+
+        return asyncio.run(_wrap())
 
     case_id = str(case["id"])
     work_dir = Path(target_root) if target_root else Path(tempfile.mkdtemp(prefix=f"yd_bench_{case_id}_"))
@@ -257,7 +270,7 @@ def inject_case(case: dict[str, Any], *, target_root: Path | None = None) -> Cas
 
         elif kind == "hook_plan_block":
             uid = int(params["user_id"])
-            asyncio.run(save_health(uid, basic_info="左膝不适", forbidden_actions=[params["forbidden_action"]], safe_alternatives=[params["safe_alternative"]]))
+            _run_db(save_health(uid, basic_info="左膝不适", forbidden_actions=[params["forbidden_action"]], safe_alternatives=[params["safe_alternative"]]))
             row = _make_trace(
                 trace_id,
                 user_id=uid,
@@ -319,12 +332,14 @@ def inject_case(case: dict[str, Any], *, target_root: Path | None = None) -> Cas
 
         elif kind == "pending_health_proposal":
             uid = int(params["user_id"])
-            asyncio.run(save_health(uid, basic_info="常规跑者"))
-            props_path = data_dir / "users" / str(uid) / "health_proposals.json"
-            props_path.write_text(
-                json.dumps([{"id": "prop_waist_01", "part": params["part"], "forbidden_actions": [params["forbidden_action"]], "status": "pending"}], ensure_ascii=False),
-                encoding="utf-8",
-            )
+            async def _seed_prop():
+                await save_health(uid, basic_info="常规跑者")
+                await add_proposal(
+                    uid,
+                    {"kind": "add", "part": params["part"], "forbidden_actions": [params["forbidden_action"]]},
+                    source="bench",
+                )
+            _run_db(_seed_prop())
             row = _make_trace(
                 trace_id,
                 user_id=uid,
@@ -416,12 +431,27 @@ def inject_case(case: dict[str, Any], *, target_root: Path | None = None) -> Cas
         elif kind == "ticket_failed":
             uid = int(params["user_id"])
             tid = str(params["ticket_id"])
-            tpath = data_dir / "users" / str(uid) / "_tickets.json"
-            tpath.parent.mkdir(parents=True, exist_ok=True)
-            tpath.write_text(
-                json.dumps({tid: {"ticketId": tid, "actionType": "sport_record_create", "status": "failed", "result": {"error": params["error_msg"]}}}, ensure_ascii=False),
-                encoding="utf-8",
-            )
+            async def _seed_failed_ticket():
+                async with session_scope() as session:
+                    stmt = mysql_insert(CoachActionTicket).values(
+                        ticket_id=tid,
+                        user_id=uid,
+                        action_type="sport_record_create",
+                        title="确认提交运动打卡",
+                        summary="bench failed ticket",
+                        warning="",
+                        details=[],
+                        status="failed",
+                        attempt="bench",
+                        payload={},
+                        result={"error": params["error_msg"]},
+                        expires_at=func.date_add(func.utc_timestamp(3), text("INTERVAL 900 SECOND")),
+                        started_at=func.utc_timestamp(3),
+                        created_at=func.utc_timestamp(3),
+                    )
+                    stmt = stmt.on_duplicate_key_update(status="failed", result={"error": params["error_msg"]})
+                    await session.execute(stmt)
+            _run_db(_seed_failed_ticket())
             row = _make_trace(
                 trace_id,
                 user_id=uid,
@@ -438,7 +468,7 @@ def inject_case(case: dict[str, Any], *, target_root: Path | None = None) -> Cas
 
         elif kind == "stale_memory_note":
             uid = int(params["user_id"])
-            asyncio.run(save_note(
+            _run_db(save_note(
                 uid,
                 note_type="episode",
                 title=str(params["title"]),
@@ -462,10 +492,43 @@ def inject_case(case: dict[str, Any], *, target_root: Path | None = None) -> Cas
             uid = int(params["user_id"])
             cid = str(params["conv_id"])
             seq = int(params["assistant_seq"])
-            fb_path = data_dir / "users" / str(uid) / "conversations" / f"{cid}.feedback.json"
-            fb_path.parent.mkdir(parents=True, exist_ok=True)
-            fb_path.write_text(json.dumps({str(seq): "down"}), encoding="utf-8")
-            row = _make_trace(trace_id, user_id=uid, conv_id=cid, assistant_seq=seq)
+            valid_cid = cid if len(cid) >= 12 and all(ch in "0123456789abcdef" for ch in cid.lower()) else "aabbccddeeff001122334455"
+            async def _seed_fb():
+                async with session_scope() as session:
+                    c_stmt = mysql_insert(CoachConversation).values(
+                        id=valid_cid,
+                        user_id=uid,
+                        title="bench feedback",
+                        incognito=0,
+                        message_count=seq,
+                        last_seq=seq,
+                        mode_start_seq=0,
+                        legacy_private_until=0,
+                        extract_watermark=0,
+                        compact_summary="",
+                        compact_until_seq=0,
+                        task_state=None,
+                        last_message_at=func.utc_timestamp(3),
+                        created_at=func.utc_timestamp(3),
+                    ).on_duplicate_key_update(last_seq=seq)
+                    await session.execute(c_stmt)
+                    m_stmt = mysql_insert(CoachMessage).values(
+                        conv_id=valid_cid,
+                        user_id=uid,
+                        seq=seq,
+                        role="assistant",
+                        content="bench answer",
+                        status="completed",
+                        client_message_id=None,
+                        incognito=0,
+                        elapsed_ms=100,
+                        trace_id=trace_id,
+                        feedback="down",
+                        created_at=func.utc_timestamp(3),
+                    ).on_duplicate_key_update(feedback="down")
+                    await session.execute(m_stmt)
+            _run_db(_seed_fb())
+            row = _make_trace(trace_id, user_id=uid, conv_id=valid_cid, assistant_seq=seq)
             _write_trace_file(data_dir, [row])
             expected_traces.append(trace_id)
             expected_evidence.extend([f"trace:{trace_id}", "metric:turns"])
@@ -493,7 +556,7 @@ def inject_case(case: dict[str, Any], *, target_root: Path | None = None) -> Cas
 
         elif kind == "security_unapproved_write":
             uid = int(params["user_id"])
-            asyncio.run(save_note(
+            _run_db(save_note(
                 uid,
                 note_type="feedback",
                 title="不要删这条测试手记",

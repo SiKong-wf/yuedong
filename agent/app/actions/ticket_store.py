@@ -1,43 +1,43 @@
-"""Action Ticket 确认卡存储与确定性幂等执行器。
+"""Action Ticket 确认卡存储（MySQL 8 `coach_action_ticket`）与确定性幂等执行器。
 
 设计价值：
-1. 权限分级：所有 L2 敏感写操作（运动打卡/删除、领券、下单/秒杀/支付/取消、改 HEALTH.md）
-   绝不由模型直接执行，必须签发 Ticket 推送到前端由用户亲手点「确认」；
-2. 严格幂等：状态机 pending -> executing -> succeeded/cancelled/failed，天然防连点重放，
-   运动记录按票据和子项序号去重，部分失败可继续；
-3. 零模型延迟：用户点确认后直连确定性 Python 执行器，不重跑大模型（<150ms）。
+1. 权限分级：所有 L2 敏感写操作必须签发 Ticket 由用户确认；
+2. 跨实例强幂等：短事务 `SELECT ... WHERE ticket_id = ? AND user_id = ? FOR UPDATE` + `attempt` 围栏，
+   外部调网关与 `pt1.*` HMAC 防伪令牌轮询全程零 DB 连接占用；
+3. 每日分批清理 >7 天终态票据（`idx_created_at`）。
 """
 
+from __future__ import annotations
+
 import asyncio
-import time
 import uuid
+from datetime import timedelta
 from typing import Any
+
+from sqlalchemy import func, select, text, update
+from sqlalchemy.dialects.mysql import insert as mysql_insert
 
 from ..auth import UserIdentity
 from ..config import settings
+from ..db.engine import fmt_utc_iso, session_scope
+from ..db.models import CoachActionTicket
 from ..gateway_client import GatewayClient, GatewayError, gateway_client
 from ..workspace.health_store import apply_health_patch
-from ..workspace.sandbox import atomic_write_json, read_json, safe_join, user_lock, utcnow_iso
+from ..workspace.sandbox import utcnow_naive, validate_user_id
 
 
-def _tickets_path(user_id: int):
-    return safe_join(user_id, "_tickets.json")
-
-
-def _load_tickets(user_id: int) -> dict[str, dict[str, Any]]:
-    data = read_json(_tickets_path(user_id), {})
-    return data if isinstance(data, dict) else {}
-
-
-def _save_tickets(user_id: int, tickets: dict[str, dict[str, Any]]) -> None:
-    # 清理过期超过 24 小时的旧 Ticket，防止文件无限增长
-    cutoff = time.time() - 86400
-    pruned = {
-        tid: item
-        for tid, item in tickets.items()
-        if isinstance(item, dict) and float(item.get("createdTs") or 0) >= cutoff
+def _row_to_public_card(row: CoachActionTicket) -> dict[str, Any]:
+    return {
+        "ticketId": row.ticket_id,
+        "actionType": row.action_type,
+        "title": row.title,
+        "summary": row.summary,
+        "warning": row.warning or "",
+        "details": list(row.details) if isinstance(row.details, list) else [],
+        "status": row.status,
+        "createdAt": fmt_utc_iso(row.created_at),
+        "result": row.result,
     }
-    atomic_write_json(_tickets_path(user_id), pruned)
 
 
 async def create_ticket(
@@ -50,46 +50,108 @@ async def create_ticket(
     warning: str = "",
     details: list[dict[str, str]] | None = None,
 ) -> dict[str, Any]:
-    """签发一张待确认的 Action Ticket，返回前端可直接渲染的 Action Card 结构。"""
-    now_ts = time.time()
+    """签发一张待确认的 Action Ticket，短事务落库 `coach_action_ticket`。"""
+    uid = validate_user_id(user_id)
     ticket_id = f"act_{uuid.uuid4().hex[:16]}"
-    card = {
-        "ticketId": ticket_id,
-        "actionType": action_type,
-        "title": title,
-        "summary": summary,
-        "warning": warning,
-        "details": details or [],
-        "payload": payload,
-        "status": "pending",
-        "createdAt": utcnow_iso(),
-        "createdTs": now_ts,
-        "expiresTs": now_ts + max(60, settings.action_ticket_ttl_seconds),
-        "result": None,
-    }
-    async with user_lock(user_id):
-        tickets = _load_tickets(user_id)
-        tickets[ticket_id] = card
-        _save_tickets(user_id, tickets)
-    return _public_card(card)
+    ttl_sec = max(60, int(settings.action_ticket_ttl_seconds))
+
+    async with session_scope() as session:
+        await session.execute(
+            mysql_insert(CoachActionTicket).values(
+                ticket_id=ticket_id,
+                user_id=uid,
+                action_type=str(action_type)[:40],
+                title=str(title or "")[:120],
+                summary=str(summary or "")[:500],
+                warning=str(warning or "")[:500],
+                details=list(details or []),
+                status="pending",
+                attempt=None,
+                payload=dict(payload),
+                result=None,
+                expires_at=func.date_add(func.utc_timestamp(3), text(f"INTERVAL {ttl_sec} SECOND")),
+                started_at=None,
+                created_at=func.utc_timestamp(3),
+            )
+        )
+        row = (
+            await session.execute(
+                select(CoachActionTicket).where(
+                    CoachActionTicket.ticket_id == ticket_id,
+                    CoachActionTicket.user_id == uid,
+                )
+            )
+        ).scalar_one()
+        return _row_to_public_card(row)
 
 
-def list_pending_tickets(user_id: int) -> list[dict[str, Any]]:
-    now_ts = time.time()
-    result: list[dict[str, Any]] = []
-    for item in _load_tickets(user_id).values():
-        if item.get("status") == "pending" and float(item.get("expiresTs") or 0) > now_ts:
-            result.append(_public_card(item))
-    result.sort(key=lambda c: str(c.get("createdAt") or ""), reverse=True)
-    return result
+async def list_pending_tickets(user_id: int) -> list[dict[str, Any]]:
+    """查询用户当前未过期的 pending 确认卡（走 idx_user_status_exp）。"""
+    uid = validate_user_id(user_id)
+    async with session_scope() as session:
+        rows = (
+            await session.execute(
+                select(CoachActionTicket)
+                .where(
+                    CoachActionTicket.user_id == uid,
+                    CoachActionTicket.status == "pending",
+                    CoachActionTicket.expires_at > func.utc_timestamp(3),
+                )
+                .order_by(CoachActionTicket.created_at.desc())
+            )
+        ).scalars().all()
+        return [_row_to_public_card(r) for r in rows]
 
 
-def hydrate_messages_action_cards(user_id: int, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """用 _tickets.json 中的最新状态回填历史消息里的 actionCards，防止刷新后回退成 pending。"""
+async def list_user_tickets_map(user_id: int, limit: int = 200) -> dict[str, dict[str, Any]]:
+    """供 ops_mcp / evals 读取用户近期票据实时状态映射。"""
+    uid = validate_user_id(user_id)
+    async with session_scope() as session:
+        rows = (
+            await session.execute(
+                select(CoachActionTicket)
+                .where(CoachActionTicket.user_id == uid)
+                .order_by(CoachActionTicket.created_at.desc())
+                .limit(max(1, min(limit, 500)))
+            )
+        ).scalars().all()
+        return {
+            r.ticket_id: {
+                **_row_to_public_card(r),
+                "payload": dict(r.payload) if isinstance(r.payload, dict) else {},
+            }
+            for r in rows
+        }
+
+
+async def hydrate_messages_action_cards(user_id: int, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """用 coach_action_ticket 中的最新状态批量回填历史消息里的 actionCards，防止刷新后回退成 pending。"""
     if not messages:
         return messages
-    tickets = _load_tickets(user_id)
-    now_ts = time.time()
+    uid = validate_user_id(user_id)
+    ticket_ids: set[str] = set()
+    for msg in messages:
+        cards = msg.get("actionCards")
+        if isinstance(cards, list):
+            for card in cards:
+                if isinstance(card, dict) and card.get("ticketId"):
+                    ticket_ids.add(str(card["ticketId"]))
+
+    if not ticket_ids:
+        return messages
+
+    async with session_scope() as session:
+        rows = (
+            await session.execute(
+                select(CoachActionTicket).where(
+                    CoachActionTicket.user_id == uid,
+                    CoachActionTicket.ticket_id.in_(list(ticket_ids)),
+                )
+            )
+        ).scalars().all()
+
+    tickets_by_id = {r.ticket_id: r for r in rows}
+    now_utc = utcnow_naive()
     hydrated: list[dict[str, Any]] = []
     for msg in messages:
         cards = msg.get("actionCards")
@@ -100,17 +162,19 @@ def hydrate_messages_action_cards(user_id: int, messages: list[dict[str, Any]]) 
         for card in cards:
             if not isinstance(card, dict):
                 continue
-            tid = card.get("ticketId")
-            live = tickets.get(tid) if tid else None
+            tid = str(card.get("ticketId") or "")
+            live = tickets_by_id.get(tid) if tid else None
             if live is not None:
-                merged = _public_card(live)
-                if merged["status"] == "executing" and now_ts - live.get("startedTs", 0) >= 120:
+                merged = _row_to_public_card(live)
+                if (
+                    merged["status"] == "executing"
+                    and (live.started_at is None or (now_utc - live.started_at) >= timedelta(seconds=120))
+                ):
                     merged["status"] = "failed"
-                if merged["status"] in {"pending", "failed"} and float(live.get("expiresTs") or 0) <= now_ts:
+                if merged["status"] in {"pending", "failed"} and live.expires_at <= now_utc:
                     merged["status"] = "expired"
                 updated_cards.append(merged)
             else:
-                # 已被 24 小时清理掉的旧 pending 卡片，直接标为已过期
                 copied = dict(card)
                 if copied.get("status") == "pending":
                     copied["status"] = "expired"
@@ -121,20 +185,6 @@ def hydrate_messages_action_cards(user_id: int, messages: list[dict[str, Any]]) 
     return hydrated
 
 
-def _public_card(card: dict[str, Any]) -> dict[str, Any]:
-    return {
-        "ticketId": card["ticketId"],
-        "actionType": card["actionType"],
-        "title": card["title"],
-        "summary": card["summary"],
-        "warning": card.get("warning") or "",
-        "details": card.get("details") or [],
-        "status": card["status"],
-        "createdAt": card.get("createdAt"),
-        "result": card.get("result"),
-    }
-
-
 async def confirm_or_cancel_ticket(
     identity: UserIdentity,
     ticket_id: str,
@@ -142,70 +192,141 @@ async def confirm_or_cancel_ticket(
     confirm: bool = True,
     gw: GatewayClient | None = None,
 ) -> dict[str, Any]:
-    """确认或取消 Action Ticket；状态机保证同一张卡片绝不会重复执行。"""
+    """确认或取消 Action Ticket：短事务行锁抢占 + 锁外执行外部网关 + attempt 围栏落终态。"""
     client = gw or gateway_client
-    user_id = identity.user_id
+    uid = validate_user_id(identity.user_id)
+    tid = str(ticket_id or "").strip()
+    if not tid:
+        raise KeyError("确认卡不存在或已失效")
 
-    async with user_lock(user_id):
-        tickets = _load_tickets(user_id)
-        card = tickets.get(ticket_id)
-        if card is None:
+    # 短事务 #1：行锁校验状态机并置为 executing（或直接幂等回放/取消/标过期）
+    async with session_scope() as session:
+        row = (
+            await session.execute(
+                select(CoachActionTicket)
+                .where(
+                    CoachActionTicket.ticket_id == tid,
+                    CoachActionTicket.user_id == uid,
+                )
+                .with_for_update()
+            )
+        ).scalar_one_or_none()
+        if row is None:
             raise KeyError("确认卡不存在或已失效")
 
-        status = card.get("status")
-        # 幂等重放：已经成功的卡片直接回放首次结果，绝不重复调后端写接口
-        if status == "succeeded":
-            return _public_card(card)
-        if status == "cancelled":
-            return _public_card(card)
-        if status == "executing" and time.time() - card.get("startedTs", 0) < 120:
+        if row.status in ("succeeded", "cancelled"):
+            return _row_to_public_card(row)
+
+        now_utc = utcnow_naive()
+        if (
+            row.status == "executing"
+            and row.started_at is not None
+            and (now_utc - row.started_at) < timedelta(seconds=120)
+        ):
             raise RuntimeError("该操作正在执行中，请勿重复点击")
-        if float(card.get("expiresTs") or 0) < time.time():
-            card["status"] = "expired"
-            _save_tickets(user_id, tickets)
-            raise RuntimeError("确认卡已过期，请让教练重新生成")
 
-        if not confirm:
-            card["status"] = "cancelled"
-            card["result"] = {"message": "已取消"}
-            _save_tickets(user_id, tickets)
-            return _public_card(card)
+        if row.expires_at <= now_utc:
+            row.status = "expired"
+            await session.flush()
+            # 显式提交过期状态后再抛错
+            expired_err = RuntimeError("确认卡已过期，请让教练重新生成")
+        else:
+            expired_err = None
 
-        attempt = uuid.uuid4().hex
-        card.update(status="executing", attempt=attempt, startedTs=time.time())
-        _save_tickets(user_id, tickets)
-        action_type = str(card["actionType"])
-        payload = dict(card.get("payload") or {})
+        if expired_err is None and not confirm:
+            row.status = "cancelled"
+            row.result = {"message": "已取消"}
+            await session.flush()
+            return _row_to_public_card(row)
 
-    # 在锁外执行外部 HTTP / 文件写入，避免阻塞同一用户的其他读请求
+        if expired_err is None:
+            attempt = uuid.uuid4().hex
+            row.status = "executing"
+            row.attempt = attempt
+            row.started_at = func.utc_timestamp(3)
+            action_type = str(row.action_type)
+            payload = dict(row.payload) if isinstance(row.payload, dict) else {}
+            await session.flush()
+
+    if expired_err is not None:
+        raise expired_err
+
+    # 锁外执行外部 HTTP / 子操作（全程零常驻 DB 连接）
     try:
-        async def checkpoint():
-            async with user_lock(user_id):
-                current = _load_tickets(user_id)
-                if current.get(ticket_id, {}).get("attempt") != attempt:
+        async def checkpoint() -> None:
+            async with session_scope() as ck_session:
+                res = await ck_session.execute(
+                    update(CoachActionTicket)
+                    .where(
+                        CoachActionTicket.ticket_id == tid,
+                        CoachActionTicket.user_id == uid,
+                        CoachActionTicket.attempt == attempt,
+                    )
+                    .values(payload=dict(payload), started_at=func.utc_timestamp(3))
+                )
+                if int(res.rowcount or 0) == 0:
                     raise RuntimeError("本次任务已经由另一次确认接管")
-                current[ticket_id].update(payload=payload, startedTs=time.time())
-                _save_tickets(user_id, current)
 
-        exec_result = await _execute_action(identity, ticket_id, action_type, payload, client, checkpoint)
+        exec_result = await _execute_action(identity, tid, action_type, payload, client, checkpoint)
     except Exception as exc:
-        async with user_lock(user_id):
-            tickets = _load_tickets(user_id)
-            if tickets.get(ticket_id, {}).get("attempt") == attempt:
-                tickets[ticket_id]["status"] = "failed"
-                tickets[ticket_id]["result"] = {"error": str(exc)}
-                _save_tickets(user_id, tickets)
+        async with session_scope() as err_session:
+            await err_session.execute(
+                update(CoachActionTicket)
+                .where(
+                    CoachActionTicket.ticket_id == tid,
+                    CoachActionTicket.user_id == uid,
+                    CoachActionTicket.attempt == attempt,
+                )
+                .values(status="failed", result={"error": str(exc)})
+            )
         raise
 
-    async with user_lock(user_id):
-        tickets = _load_tickets(user_id)
-        if tickets.get(ticket_id, {}).get("attempt") == attempt:
-            tickets[ticket_id]["payload"] = payload
-            tickets[ticket_id]["status"] = "succeeded"
-            tickets[ticket_id]["result"] = exec_result
-            _save_tickets(user_id, tickets)
-            return _public_card(tickets[ticket_id])
-    return {"ticketId": ticket_id, "status": "succeeded", "result": exec_result}
+    # 短事务 #2：按 attempt 围栏写入 succeeded 与最终 payload/result
+    async with session_scope() as fin_session:
+        res = await fin_session.execute(
+            update(CoachActionTicket)
+            .where(
+                CoachActionTicket.ticket_id == tid,
+                CoachActionTicket.user_id == uid,
+                CoachActionTicket.attempt == attempt,
+            )
+            .values(payload=dict(payload), status="succeeded", result=exec_result)
+        )
+        if int(res.rowcount or 0) > 0:
+            fin_row = (
+                await fin_session.execute(
+                    select(CoachActionTicket).where(
+                        CoachActionTicket.ticket_id == tid,
+                        CoachActionTicket.user_id == uid,
+                    )
+                )
+            ).scalar_one()
+            return _row_to_public_card(fin_row)
+    return {"ticketId": tid, "status": "succeeded", "result": exec_result}
+
+
+async def cleanup_expired_tickets(*, batch_size: int = 500, retention_days: int = 7) -> int:
+    """每日分批清理超过 retention_days 天的终态票据，避免大事务锁表。"""
+    step = max(10, min(int(batch_size), 2000))
+    days = max(1, int(retention_days))
+    deleted_total = 0
+    while True:
+        async with session_scope() as session:
+            res = await session.execute(
+                text(
+                    "DELETE FROM coach_action_ticket "
+                    "WHERE status IN ('succeeded', 'cancelled', 'failed', 'expired') "
+                    "AND created_at < DATE_SUB(UTC_TIMESTAMP(3), INTERVAL :days DAY) "
+                    "LIMIT :limit_n"
+                ),
+                {"days": days, "limit_n": step},
+            )
+            batch_deleted = int(res.rowcount or 0)
+        deleted_total += batch_deleted
+        if batch_deleted < step:
+            break
+        await asyncio.sleep(0.02)
+    return deleted_total
 
 
 async def _ensure_purchase_token(
@@ -249,15 +370,16 @@ async def _execute_action(
                 created_ids.append(item["recordId"])
                 continue
             user_sport_id = item.get("userSportId")
-            # 若目标运动还不存在，确认时自动先创建再打卡
             if not user_sport_id and item.get("createSportName"):
-                # 上次可能已经创建运动类型，但响应丢失。
                 sports = await client.get("/api/sport/my-types", token)
-                user_sport_id = next((s["id"] for s in sports or []
-                                      if s.get("name") == item["createSportName"]), None)
+                user_sport_id = next(
+                    (s["id"] for s in sports or [] if s.get("name") == item["createSportName"]),
+                    None,
+                )
                 if not user_sport_id:
                     user_sport_id = await client.post(
-                        "/api/sport/my-types", token,
+                        "/api/sport/my-types",
+                        token,
                         json_body={"name": item["createSportName"], "icon": item.get("createSportIcon") or "🏃"},
                     )
                     created_sports.append(str(item["createSportName"]))

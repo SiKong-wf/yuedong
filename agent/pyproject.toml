@@ -1,8 +1,8 @@
-# 悦动新一代 AI 运动教练（单进程真流式 + Markdown 档案夹记忆）
+# 悦动新一代 AI 运动教练（无状态真流式 + MySQL 8 / Redis 7 持久层）
 [project]
 name = "yuedong-coach"
-version = "2.0.0"
-description = "悦动 AI 运动教练（单进程真流式引擎 + 文件级长期记忆）"
+version = "2.1.0"
+description = "悦动 AI 运动教练（无状态真流式引擎 + MySQL 8/Redis 7 长期记忆）"
 requires-python = ">=3.11,<3.14"
 dependencies = [
     "fastapi>=0.115.0",
@@ -13,6 +13,12 @@ dependencies = [
     "python-dotenv>=1.0.0",
     "pyyaml>=6.0.0",
     "jieba>=0.42",
+    "sqlalchemy[asyncio]>=2.0.36",
+    "aiomysql>=0.2.0",
+    "pymysql>=1.1.0",
+    "cryptography>=42.0.0",
+    "alembic>=1.14.0",
+    "redis>=5.2.0",
 ]
 
 [project.optional-dependencies]

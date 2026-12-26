@@ -118,7 +118,7 @@ async def _resolve_conversation(
     incognito: bool,
 ) -> dict[str, Any]:
     if conversation_id:
-        conv = get_conversation(user_id, conversation_id)
+        conv = await get_conversation(user_id, conversation_id)
         if conv is None:
             raise KeyError("会话不存在")
         return conv
@@ -186,7 +186,7 @@ async def _maybe_auto_compact(
     llm_client: Any | None,
 ) -> tuple[dict[str, Any], dict[str, Any] | None]:
     """逼近上下文预算时自动折叠较早历史，保护 Prefix KV Cache；失败时降级继续。"""
-    if not should_auto_compact(user_id, conv):
+    if not await should_auto_compact(user_id, conv):
         return conv, None
     conv_id = str(conv["id"])
     try:
@@ -198,7 +198,7 @@ async def _maybe_auto_compact(
         )
         if not auto_comp.get("compacted"):
             return conv, None
-        refreshed = get_conversation(user_id, conv_id) or conv
+        refreshed = await get_conversation(user_id, conv_id) or conv
         notice = {
             "kind": "context_compacted",
             "text": f"已自动折叠较早 {auto_comp['foldedCount']} 条历史以保持长对话流畅",
@@ -413,7 +413,7 @@ async def stream_coach_chat(
             content=user_text,
             client_message_id=client_message_id,
         )
-        conv = get_conversation(user_id, conv_id) or conv
+        conv = await get_conversation(user_id, conv_id) or conv
         trace = TraceCollector(
             user_id=user_id,
             conv_id=conv_id,
@@ -429,11 +429,12 @@ async def stream_coach_chat(
             notices.append(comp_notice)
             yield {"event": "notice", "data": comp_notice}
 
-        recent_history = list_messages(
+        recent_history = await list_messages(
             user_id,
             conv_id,
             after_seq=max(int(conv.get("compactUntilSeq") or 0), int(conv.get("modeStartSeq") or 0)),
             limit=8,
+            include_extra=False,
         )
         route_decision = route_tools(
             identity,
@@ -456,7 +457,7 @@ async def stream_coach_chat(
             shop_mounted=bool(route_decision.shop_mounted),
         )
         trace.set_context(history_msgs=len(recent_history))
-        messages = build_messages(
+        messages = await build_messages(
             user_id,
             conv,
             user_text,

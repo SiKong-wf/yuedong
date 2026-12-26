@@ -198,41 +198,43 @@ def rag_debug(
 # 5. workspace_inspect (L0)
 # ---------------------------------------------------------------------------
 def workspace_inspect(user_id: int) -> dict[str, Any]:
-    """只读体检用户沙箱：HEALTH 红线、PLAN 概览、MEMORY 行数、notes 引用计数、健康提案与未决票据（不返回会话全文）。"""
+    """只读体检用户工作区（MySQL 8）：HEALTH 红线、PLAN 概览、MEMORY 行数、notes 引用计数、健康提案与未决票据（不返回会话全文）。"""
 
     def _impl() -> dict[str, Any]:
         try:
             uid = validate_user_id(user_id)
-            user_dir = safe_ops_path("users", str(uid))
         except GuardViolation as exc:
             return err(exc.error_code, str(exc))
 
-        if not user_dir.exists():
-            return err("NOT_FOUND", f"用户沙箱不存在：user_id={uid}")
-
-        from app.workspace.health_store import read_health
+        from app.db.engine import close_db
+        from app.workspace.health_store import list_proposals, read_health
         from app.workspace.memory_store import list_notes, read_index
         from app.workspace.plan_store import read_plan
 
-        health = read_health(uid)
-        plan = read_plan(uid)
-        memory_index = read_index(uid)
-        memory_lines = [ln for ln in memory_index.splitlines() if ln.strip()]
-        notes = list_notes(uid, include_retired=True)
-
-        proposals_path = safe_ops_path("users", str(uid), "health_proposals.json")
-        proposals: list[dict[str, Any]] = []
-        if proposals_path.exists():
+        async def _load_all():
             try:
-                raw_props = json.loads(proposals_path.read_text(encoding="utf-8"))
-                if isinstance(raw_props, list):
-                    proposals = [p for p in raw_props if isinstance(p, dict)]
-                elif isinstance(raw_props, dict):
-                    proposals = [v for v in raw_props.values() if isinstance(v, dict)]
-            except (OSError, ValueError):
-                proposals = []
+                h = await read_health(uid)
+                p = await read_plan(uid)
+                idx = await read_index(uid)
+                ns = await list_notes(uid, include_retired=True)
+                props = await list_proposals(uid, only_pending=True)
+                return h, p, idx, ns, props
+            finally:
+                await close_db()
 
+        health, plan, memory_index, notes, proposals = _run_coro(_load_all())
         tickets_raw = live_tickets(uid)
+        has_any_data = bool(
+            health.updated_at
+            or plan.updated_at
+            or notes
+            or proposals
+            or tickets_raw
+        )
+        if not has_any_data:
+            return err("NOT_FOUND", f"用户工作区不存在：user_id={uid}")
+
+        memory_lines = [ln for ln in memory_index.splitlines() if ln.strip()]
         pending_tickets = [
             {
                 "ticket_id": tid,
@@ -660,31 +662,52 @@ def shadow_replay(
             return err(exc.error_code, str(exc))
 
         from app.auth import UserIdentity
+        from app.db.engine import close_db
+        from app.db.redis_client import close_redis
         from app.engine.orchestrator import run_coach_chat
+        from app.workspace.conv_store import delete_conversation
         from evals.run_eval import EvalGatewayClient
 
+        shadow_uid = 900_000_000 + (uid % 100_000)
+
         with _REPLAY_LOCK:
-            prev_data_dir = settings.data_dir
+            prev_sink = settings.trace_sink
+            prev_trace_dir = settings.trace_log_dir
             with tempfile.TemporaryDirectory(prefix="yuedong_shadow_") as tmp_dir:
-                settings.data_dir = tmp_dir
+                settings.trace_sink = "file"
+                settings.trace_log_dir = tmp_dir
                 try:
-                    identity = UserIdentity(user_id=uid, token="shadow-token", username="shadow_replay", role="USER")
-                    gw = EvalGatewayClient()
-                    done_data = _run_coro(
-                        run_coach_chat(
-                            identity,
-                            resolved_query,
-                            incognito=incognito,
-                            llm_client=llm_client,
-                            gw=gw,
-                            routing_strategy=routing_strategy,
-                        )
-                    )
+                    async def _run_shadow():
+                        cid = None
+                        try:
+                            identity = UserIdentity(user_id=shadow_uid, token="shadow-token", username="shadow_replay", role="USER")
+                            gw = EvalGatewayClient()
+                            done = await run_coach_chat(
+                                identity,
+                                resolved_query,
+                                incognito=incognito,
+                                llm_client=llm_client,
+                                gw=gw,
+                                routing_strategy=routing_strategy,
+                            )
+                            cid = done.get("conversation_id")
+                            return done
+                        finally:
+                            if cid:
+                                try:
+                                    await delete_conversation(shadow_uid, str(cid))
+                                except Exception:  # noqa: BLE001
+                                    pass
+                            await close_redis()
+                            await close_db()
+
+                    done_data = _run_coro(_run_shadow())
                     new_trace_id = done_data.get("trace_id")
                     new_traces = load_traces(trace_id=new_trace_id) if new_trace_id else load_traces()
                     new_trace = new_traces[-1] if new_traces else None
                 finally:
-                    settings.data_dir = prev_data_dir
+                    settings.trace_sink = prev_sink
+                    settings.trace_log_dir = prev_trace_dir
 
         old_tools = [
             (s.get("tool") or {}).get("name")
@@ -787,57 +810,71 @@ def memory_retire_note(
     dry_run: bool = True,
     reason: str = "",
 ) -> dict[str, Any]:
-    """将用户某条活跃手记移入 retired/；dry_run=True 只预览影响范围，dry_run=False 写前备份到 retired/.backup/。"""
+    """将用户某条活跃手记置为 retired（MySQL coach_note）；dry_run=True 只预览，dry_run=False 留存审计快照并执行淡出。"""
     level = "L0" if dry_run else "L2"
 
     def _impl() -> dict[str, Any]:
         try:
             uid = validate_user_id(user_id)
             clean_slug = validate_ops_slug(slug)
-            active_path = safe_ops_path("users", str(uid), "notes", f"{clean_slug}.md")
-            retired_path = safe_ops_path("users", str(uid), "retired", f"{clean_slug}.md")
         except GuardViolation as exc:
             return err(exc.error_code, str(exc))
 
-        if not active_path.exists():
-            return err("NOT_FOUND", f"活跃手记不存在：user_id={uid}, slug={clean_slug}")
-
+        from app.db.engine import close_db
         from app.workspace.memory_store import read_note, retire_note
 
-        entry = _run_coro(read_note(uid, clean_slug, track_usage=False))
-        stamp = datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S")
-        backup_path = safe_ops_path("users", str(uid), "retired", ".backup", f"{clean_slug}.{stamp}.md")
+        async def _load():
+            try:
+                return await read_note(uid, clean_slug, track_usage=False)
+            finally:
+                await close_db()
 
+        entry = _run_coro(_load())
+        if entry is None or entry.status != "active":
+            return err("NOT_FOUND", f"活跃手记不存在：user_id={uid}, slug={clean_slug}")
+
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S")
         preview = {
             "dry_run": bool(dry_run),
             "user_id": uid,
             "slug": clean_slug,
-            "title": entry.title if entry else clean_slug,
-            "note_type": entry.note_type if entry else "unknown",
-            "used_count": entry.used_count if entry else 0,
+            "title": entry.title,
+            "note_type": entry.note_type,
+            "used_count": entry.used_count,
             "reason": mask_str(reason, max_chars=200),
             "source_path": f"users/{uid}/notes/{clean_slug}.md",
             "target_path": f"users/{uid}/retired/{clean_slug}.md",
-            "backup_path": f"users/{uid}/retired/.backup/{backup_path.name}",
-            "restore_hint": f"如需恢复，将 {backup_path.name} 复制回 users/{uid}/notes/{clean_slug}.md 即可",
+            "backup_snapshot_id": f"{clean_slug}.{stamp}",
+            "restore_hint": f"如需恢复，调用 PATCH /agent/workspace/notes/{clean_slug} (action=restore) 即可从 retired 捞回",
         }
         if dry_run:
             return ok(
                 preview,
                 evidence=[{"type": "workspace", "id": f"user:{uid}/notes/{clean_slug}.md"}],
-                hint="当前为 dry_run 预览，未修改任何文件；确认后传 dry_run=false 并通过 Harness 审批弹窗执行",
+                hint="当前为 dry_run 预览，未修改任何数据；确认后传 dry_run=false 并通过 Harness 审批弹窗执行",
             )
 
-        backup_path.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(active_path, backup_path)
-        retired = bool(_run_coro(retire_note(uid, clean_slug)))
+        async def _do_retire():
+            try:
+                ok_ret = await retire_note(uid, clean_slug)
+                after = await read_note(uid, clean_slug, track_usage=False)
+                return ok_ret, after
+            finally:
+                await close_db()
+
+        retired, after_entry = _run_coro(_do_retire())
         if not retired:
             return err("EXECUTION_FAILED", f"淡出手记失败：slug={clean_slug}")
 
         return ok(
-            {**preview, "executed": True, "retired_exists": retired_path.exists()},
+            {
+                **preview,
+                "executed": True,
+                "retired_exists": bool(after_entry and after_entry.status == "retired"),
+                "backup_snapshot": entry.to_dict(),
+            },
             evidence=[{"type": "workspace", "id": f"user:{uid}/retired/{clean_slug}.md"}],
-            hint="已备份并移入 retired/，MEMORY.md 目录已自动重建",
+            hint="已记录写前快照并将手记置为 retired，目录视图已同步更新",
         )
 
     return audited_call(

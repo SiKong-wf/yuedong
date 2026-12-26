@@ -166,7 +166,7 @@ async def test_plan_pre_write_hook_blocks_then_allows_self_heal(user_identity: U
     )
     assert blocked_res.get("blocked") is True
     assert notice is None
-    assert read_plan(user_identity.user_id).items == []
+    assert (await read_plan(user_identity.user_id)).items == []
 
     # 2. 模型自愈替换为游泳 -> 放行并原子落盘（自动绑定 user_sport_id=2）
     ok_res, ok_notice = await tool_update_plan(
@@ -177,7 +177,7 @@ async def test_plan_pre_write_hook_blocks_then_allows_self_heal(user_identity: U
     )
     assert ok_res.get("saved") is True
     assert ok_notice is not None
-    saved_plan = read_plan(user_identity.user_id)
+    saved_plan = await read_plan(user_identity.user_id)
     assert len(saved_plan.items) == 1
     assert saved_plan.items[0].user_sport_id == 2
 
@@ -224,16 +224,16 @@ async def test_action_ticket_idempotency_for_sport_record_and_health(user_identi
         forbidden_actions=["硬拉"],
         safe_alternatives=["平板支撑"],
     )
-    assert read_health(user_identity.user_id).conditions == []
+    assert (await read_health(user_identity.user_id)).conditions == []
     h_done = await confirm_or_cancel_ticket(user_identity, hcard["ticketId"], confirm=True, gw=gw)
     assert h_done["status"] == "succeeded"
-    assert "硬拉" in read_health(user_identity.user_id).all_forbidden_actions()
+    assert "硬拉" in (await read_health(user_identity.user_id)).all_forbidden_actions()
 
     # 模拟刷新页面拉取历史消息：actionCards 必须回填为最新 succeeded 状态，不能回退成 pending
     from app.actions.ticket_store import hydrate_messages_action_cards
 
     stale_messages = [{"id": 2, "role": "assistant", "content": "请确认", "actionCards": [card]}]
-    hydrated = hydrate_messages_action_cards(user_identity.user_id, stale_messages)
+    hydrated = await hydrate_messages_action_cards(user_identity.user_id, stale_messages)
     assert hydrated[0]["actionCards"][0]["status"] == "succeeded"
     assert "已完成 2 条运动打卡" in hydrated[0]["actionCards"][0]["result"]["message"]
 
@@ -331,7 +331,7 @@ async def test_plan_exact_match_binds_id_and_pauses_for_unmatched_sports(user_id
         gw=gw,
     )
     assert ok_res.get("saved") is True and ok_notice is not None
-    stored = read_plan(user_identity.user_id)
+    stored = await read_plan(user_identity.user_id)
     assert [(i.sport, i.user_sport_id) for i in stored.items] == [("健身", 10), ("篮球", 11)]
 
     # 2. 含未建运动（椭圆机）-> 强一致暂不写盘，不覆写原课表，且通过 dispatch_tool 不计入安全 Hook 拦截
@@ -358,7 +358,7 @@ async def test_plan_exact_match_binds_id_and_pauses_for_unmatched_sports(user_id
     assert exec_res.hook is None
     assert exec_res.notice is None
     # 原 PLAN.md 未被篡改
-    assert read_plan(user_identity.user_id).title == "基础周课表"
+    assert (await read_plan(user_identity.user_id)).title == "基础周课表"
 
     # 3. 用户明确拒绝新增 -> allow_unmatched=True 放行保存（已有项绑 ID，未建项留 None）
     allow_res, allow_notice = await tool_update_plan(
@@ -373,7 +373,7 @@ async def test_plan_exact_match_binds_id_and_pauses_for_unmatched_sports(user_id
     )
     assert allow_res.get("saved") is True and allow_notice is not None
     assert allow_res.get("unmatchedSports") == ["椭圆机"]
-    stored_mixed = read_plan(user_identity.user_id)
+    stored_mixed = await read_plan(user_identity.user_id)
     assert [(i.sport, i.user_sport_id) for i in stored_mixed.items] == [("健身", 10), ("椭圆机", None)]
 
     # 4. 门禁顺序：Hook 1（伤病禁用）必须早于未建运动询问，绝不问用户要不要新增“深蹲”
@@ -462,11 +462,11 @@ async def test_health_update_equipment_add_remove_and_card_wording(user_identity
     assert card_add["title"] == "确认更新运动条件与器械"
     assert "伤病红线" not in card_add["title"]
     assert "自动参考" in card_add["warning"]
-    assert read_health(user_identity.user_id).equipment == []
+    assert (await read_health(user_identity.user_id)).equipment == []
 
     done_add = await confirm_or_cancel_ticket(user_identity, card_add["ticketId"], confirm=True)
     assert done_add["status"] == "succeeded"
-    h1 = read_health(user_identity.user_id)
+    h1 = await read_health(user_identity.user_id)
     assert h1.basic_info == "176cm 72kg"
     assert h1.equipment == ["哑铃", "壶铃"]
 
@@ -484,7 +484,7 @@ async def test_health_update_equipment_add_remove_and_card_wording(user_identity
 
     done_mod = await confirm_or_cancel_ticket(user_identity, card_mod["ticketId"], confirm=True)
     assert done_mod["status"] == "succeeded"
-    assert read_health(user_identity.user_id).equipment == ["哑铃", "弹力带"]
+    assert (await read_health(user_identity.user_id)).equipment == ["哑铃", "弹力带"]
 
     # 3. 合法临时日程（含器械词）仍允许写入 episode 手记，不误杀
     assert validate_note_content("episode", "本周出差无器械", "本周出差酒店没有哑铃和弹力带，先安排徒手训练") is None

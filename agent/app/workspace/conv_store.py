@@ -1,63 +1,99 @@
-"""会话级隔离存储：conversations/index.json + conversations/{conv_id}.jsonl。
+"""会话与消息存储：coach_conversation + coach_message（窄热表）+ coach_message_extra（垂直副表）。
 
-特性：
-- 第 2 层隔离：一会话一 JSONL 文件，跨会话聊天记录完全互不串台；
-- 第 4 层隔离：每个会话自带 incognito（无痕开关），开启后不读不写个人档案；
-- 删除会话只删该会话文件与索引，绝不影响 HEALTH.md / PLAN.md / notes/。
+设计要点：
+- 所有单条读写 WHERE 必带 AND user_id = :auth_uid 防水平越权；
+- append_message 短事务内 FOR UPDATE 锁父会话行分配 seq，client_message_id 空串强转 NULL；
+- 流式中断重发自愈：重复 client_message_id 若无后续 assistant 消息（且外层生成锁已释放），复用原 user 消息续跑；
+- LLM 热路径 list_messages(include_extra=False) 只查窄热表 coach_message，绝不 JOIN coach_message_extra；
+- feedback 列直接融合在 coach_message 中，淘汰 .feedback.json。
 """
 
-import json
+from __future__ import annotations
+
 import uuid
-from pathlib import Path
 from typing import Any
 
-from .sandbox import (
-    atomic_write_json,
-    read_json,
-    safe_join,
-    user_lock,
-    utcnow_iso,
-    validate_conv_id,
-)
+from sqlalchemy import delete, func, select, update
+from sqlalchemy.dialects.mysql import insert as mysql_insert
+from sqlalchemy.exc import IntegrityError
+
+from ..db.engine import fmt_utc_iso, session_scope
+from ..db.models import CoachConversation, CoachMessage, CoachMessageExtra, CoachStage1Pending
+from .sandbox import ConversationBusyError, validate_conv_id, validate_user_id
+
+FEEDBACK_VALUES = ("up", "down")
 
 
-def _convs_dir(user_id: int) -> Path:
-    path = safe_join(user_id, "conversations")
-    path.mkdir(parents=True, exist_ok=True)
-    return path
+def _conv_to_dict(row: CoachConversation) -> dict[str, Any]:
+    out: dict[str, Any] = {
+        "id": row.id,
+        "title": row.title,
+        "incognito": bool(row.incognito),
+        "messageCount": int(row.message_count or 0),
+        "lastSeq": int(row.last_seq or 0),
+        "modeStartSeq": int(row.mode_start_seq or 0),
+        "legacyPrivateUntil": int(row.legacy_private_until or 0),
+        "extractWatermark": int(row.extract_watermark or 0),
+        "compactSummary": row.compact_summary or "",
+        "compactUntilSeq": int(row.compact_until_seq or 0),
+        "lastMessageAt": fmt_utc_iso(row.last_message_at),
+        "createdAt": fmt_utc_iso(row.created_at),
+    }
+    if row.task_state is not None:
+        out["taskState"] = row.task_state
+    return out
 
 
-def _index_path(user_id: int) -> Path:
-    return _convs_dir(user_id) / "index.json"
+def _msg_to_dict(msg: CoachMessage, extra: CoachMessageExtra | None = None) -> dict[str, Any]:
+    out: dict[str, Any] = {
+        "id": int(msg.seq),
+        "seq": int(msg.seq),
+        "role": msg.role,
+        "content": msg.content,
+        "status": msg.status,
+        "steps": list(extra.steps) if (extra is not None and isinstance(extra.steps, list)) else [],
+        "notices": list(extra.notices) if (extra is not None and isinstance(extra.notices, list)) else [],
+        "actionCards": list(extra.action_cards) if (extra is not None and isinstance(extra.action_cards, list)) else [],
+        "clientMessageId": msg.client_message_id,
+        "incognito": bool(msg.incognito),
+        "elapsedMs": int(msg.elapsed_ms) if msg.elapsed_ms is not None else None,
+        "usage": extra.usage_json if (extra is not None and extra.usage_json) else None,
+        "feedback": msg.feedback,
+        "createdAt": fmt_utc_iso(msg.created_at),
+    }
+    if msg.trace_id is not None:
+        out["traceId"] = msg.trace_id
+    return out
 
 
-def _jsonl_path(user_id: int, conv_id: str) -> Path:
-    clean_id = validate_conv_id(conv_id)
-    return safe_join(user_id, "conversations", f"{clean_id}.jsonl")
+async def list_conversations(user_id: int, limit: int = 50) -> list[dict[str, Any]]:
+    uid = validate_user_id(user_id)
+    lim = max(1, min(int(limit), 100))
+    async with session_scope() as session:
+        rows = (
+            await session.execute(
+                select(CoachConversation)
+                .where(CoachConversation.user_id == uid)
+                .order_by(CoachConversation.last_message_at.desc(), CoachConversation.id.desc())
+                .limit(lim)
+            )
+        ).scalars().all()
+        return [_conv_to_dict(r) for r in rows]
 
 
-def _load_index(user_id: int) -> list[dict[str, Any]]:
-    rows = read_json(_index_path(user_id), [])
-    return [r for r in rows if isinstance(r, dict)] if isinstance(rows, list) else []
-
-
-def _save_index(user_id: int, rows: list[dict[str, Any]]) -> None:
-    rows.sort(key=lambda r: str(r.get("lastMessageAt") or r.get("createdAt") or ""), reverse=True)
-    atomic_write_json(_index_path(user_id), rows)
-
-
-def list_conversations(user_id: int, limit: int = 50) -> list[dict[str, Any]]:
-    rows = _load_index(user_id)
-    rows.sort(key=lambda r: str(r.get("lastMessageAt") or r.get("createdAt") or ""), reverse=True)
-    return rows[: max(1, min(limit, 100))]
-
-
-def get_conversation(user_id: int, conv_id: str) -> dict[str, Any] | None:
-    clean_id = validate_conv_id(conv_id)
-    for row in _load_index(user_id):
-        if row.get("id") == clean_id:
-            return dict(row)
-    return None
+async def get_conversation(user_id: int, conv_id: str) -> dict[str, Any] | None:
+    uid = validate_user_id(user_id)
+    cid = validate_conv_id(conv_id)
+    async with session_scope() as session:
+        row = (
+            await session.execute(
+                select(CoachConversation).where(
+                    CoachConversation.id == cid,
+                    CoachConversation.user_id == uid,
+                )
+            )
+        ).scalar_one_or_none()
+        return _conv_to_dict(row) if row is not None else None
 
 
 async def create_conversation(
@@ -66,76 +102,127 @@ async def create_conversation(
     title: str = "新对话",
     incognito: bool = False,
 ) -> dict[str, Any]:
-    now = utcnow_iso()
-    conv = {
-        "id": uuid.uuid4().hex,
-        "title": (title or "新对话").strip()[:60] or "新对话",
-        "incognito": bool(incognito),
-        "messageCount": 0,
-        "lastSeq": 0,
-        "compactSummary": "",
-        "compactUntilSeq": 0,
-        "lastMessageAt": now,
-        "createdAt": now,
-    }
-    async with user_lock(user_id):
-        rows = _load_index(user_id)
-        rows.insert(0, conv)
-        _save_index(user_id, rows)
-    return conv
+    uid = validate_user_id(user_id)
+    cid = uuid.uuid4().hex
+    clean_title = (title or "新对话").strip()[:60] or "新对话"
+
+    async with session_scope() as session:
+        await session.execute(
+            mysql_insert(CoachConversation).values(
+                id=cid,
+                user_id=uid,
+                title=clean_title,
+                incognito=1 if incognito else 0,
+                message_count=0,
+                last_seq=0,
+                mode_start_seq=0,
+                legacy_private_until=0,
+                extract_watermark=0,
+                compact_summary="",
+                compact_until_seq=0,
+                task_state=None,
+                last_message_at=func.utc_timestamp(3),
+                created_at=func.utc_timestamp(3),
+            )
+        )
+        row = (
+            await session.execute(
+                select(CoachConversation).where(
+                    CoachConversation.id == cid,
+                    CoachConversation.user_id == uid,
+                )
+            )
+        ).scalar_one()
+        return _conv_to_dict(row)
 
 
 async def rename_conversation(user_id: int, conv_id: str, title: str) -> dict[str, Any] | None:
-    clean_id = validate_conv_id(conv_id)
+    uid = validate_user_id(user_id)
+    cid = validate_conv_id(conv_id)
     clean_title = (title or "").strip()[:60] or "新对话"
-    async with user_lock(user_id):
-        rows = _load_index(user_id)
-        for row in rows:
-            if row.get("id") == clean_id:
-                row["title"] = clean_title
-                _save_index(user_id, rows)
-                return dict(row)
-    return None
+    async with session_scope() as session:
+        row = (
+            await session.execute(
+                select(CoachConversation)
+                .where(CoachConversation.id == cid, CoachConversation.user_id == uid)
+                .with_for_update()
+            )
+        ).scalar_one_or_none()
+        if row is None:
+            return None
+        row.title = clean_title
+        await session.flush()
+        return _conv_to_dict(row)
 
 
 async def set_incognito(user_id: int, conv_id: str, incognito: bool) -> dict[str, Any] | None:
-    clean_id = validate_conv_id(conv_id)
-    async with user_lock(user_id):
-        rows = _load_index(user_id)
-        for row in rows:
-            if row.get("id") == clean_id:
-                if row.get("incognito") != bool(incognito):
-                    row["modeStartSeq"] = int(row.get("lastSeq") or 0)
-                    if row.get("incognito"):
-                        row["legacyPrivateUntil"] = row["modeStartSeq"]
-                    row.update(compactSummary="", compactUntilSeq=0, taskState=None)
-                row["incognito"] = bool(incognito)
-                _save_index(user_id, rows)
-                return dict(row)
-    return None
+    uid = validate_user_id(user_id)
+    cid = validate_conv_id(conv_id)
+    target_val = 1 if incognito else 0
+    async with session_scope() as session:
+        row = (
+            await session.execute(
+                select(CoachConversation)
+                .where(CoachConversation.id == cid, CoachConversation.user_id == uid)
+                .with_for_update()
+            )
+        ).scalar_one_or_none()
+        if row is None:
+            return None
+        if int(row.incognito) != target_val:
+            row.mode_start_seq = int(row.last_seq or 0)
+            if int(row.incognito) == 1:
+                row.legacy_private_until = row.mode_start_seq
+            row.compact_summary = ""
+            row.compact_until_seq = 0
+            row.task_state = None
+        row.incognito = target_val
+        await session.flush()
+        return _conv_to_dict(row)
 
 
 async def delete_conversation(user_id: int, conv_id: str) -> bool:
-    clean_id = validate_conv_id(conv_id)
-    async with user_lock(user_id):
-        rows = _load_index(user_id)
-        new_rows = [r for r in rows if r.get("id") != clean_id]
-        if len(new_rows) == len(rows):
+    uid = validate_user_id(user_id)
+    cid = validate_conv_id(conv_id)
+    async with session_scope() as session:
+        exists = (
+            await session.execute(
+                select(CoachConversation.id)
+                .where(CoachConversation.id == cid, CoachConversation.user_id == uid)
+                .with_for_update()
+            )
+        ).scalar_one_or_none()
+        if exists is None:
             return False
-        _save_index(user_id, new_rows)
-        path = _jsonl_path(user_id, clean_id)
-        if path.exists():
-            path.unlink()
-        feedback = _feedback_path(user_id, clean_id)
-        if feedback.exists():
-            feedback.unlink()
-        stage1 = safe_join(user_id, "_stage1", f"{clean_id}.json")
-        if stage1.exists():
-            stage1.unlink()
+
+        await session.execute(
+            delete(CoachMessageExtra).where(
+                CoachMessageExtra.conv_id == cid,
+                CoachMessageExtra.user_id == uid,
+            )
+        )
+        await session.execute(
+            delete(CoachMessage).where(
+                CoachMessage.conv_id == cid,
+                CoachMessage.user_id == uid,
+            )
+        )
+        await session.execute(
+            delete(CoachStage1Pending).where(
+                CoachStage1Pending.conv_id == cid,
+                CoachStage1Pending.user_id == uid,
+            )
+        )
+        await session.execute(
+            delete(CoachConversation).where(
+                CoachConversation.id == cid,
+                CoachConversation.user_id == uid,
+            )
+        )
         return True
 
 
-def list_messages(
+async def list_messages(
     user_id: int,
     conv_id: str,
     *,
@@ -143,51 +230,66 @@ def list_messages(
     limit: int = 100,
     oldest_first: bool = False,
     exclude_private: bool = False,
+    include_extra: bool = False,
 ) -> list[dict[str, Any]]:
-    """按 seq 升序读取单会话消息。"""
-    path = _jsonl_path(user_id, conv_id)
-    if not path.exists():
-        return []
-    count = max(1, min(limit, 500))
-    conv = get_conversation(user_id, conv_id) or {}
-    legacy_private = int(conv.get("legacyPrivateUntil") or 0)
-    items = []
-    for line in _lines(path, reverse=not oldest_first):
-        try:
-            obj = json.loads(line)
-        except ValueError:
-            continue
-        seq = int(obj.get("seq") or 0)
-        if seq <= after_seq:
-            if not oldest_first:
-                break
-            continue
-        if exclude_private and obj.get("incognito", seq <= legacy_private):
-            continue
-        items.append(obj)
-        if len(items) >= count:
-            break
+    """按 seq 升序读取单会话消息；默认 include_extra=False 仅查窄热表，绝不 JOIN coach_message_extra。"""
+    uid = validate_user_id(user_id)
+    cid = validate_conv_id(conv_id)
+    count = max(1, min(int(limit), 500))
+
+    async with session_scope() as session:
+        legacy_private = 0
+        if exclude_private:
+            val = (
+                await session.execute(
+                    select(CoachConversation.legacy_private_until).where(
+                        CoachConversation.id == cid,
+                        CoachConversation.user_id == uid,
+                    )
+                )
+            ).scalar_one_or_none()
+            legacy_private = int(val or 0)
+
+        filters = [
+            CoachMessage.user_id == uid,
+            CoachMessage.conv_id == cid,
+            CoachMessage.seq > int(after_seq),
+        ]
+        if exclude_private:
+            filters.append(CoachMessage.incognito == 0)
+            if legacy_private > 0:
+                filters.append(CoachMessage.seq > legacy_private)
+
+        order_col = CoachMessage.seq.asc() if oldest_first else CoachMessage.seq.desc()
+
+        if include_extra:
+            stmt = (
+                select(CoachMessage, CoachMessageExtra)
+                .outerjoin(CoachMessageExtra, CoachMessageExtra.message_id == CoachMessage.id)
+                .where(*filters)
+                .order_by(order_col)
+                .limit(count)
+            )
+            pairs = (await session.execute(stmt)).all()
+            items = [_msg_to_dict(m, ex) for m, ex in pairs]
+        else:
+            stmt = (
+                select(CoachMessage)
+                .where(*filters)
+                .order_by(order_col)
+                .limit(count)
+            )
+            msgs = (await session.execute(stmt)).scalars().all()
+            items = [_msg_to_dict(m, None) for m in msgs]
+
     return items if oldest_first else items[::-1]
 
 
-def _lines(path: Path, *, reverse: bool):
-    """尾页按块倒读，先拼接完整的行再解析 UTF-8。"""
-    with path.open("rb") as fh:
-        if not reverse:
-            yield from fh
-            return
-        pos = fh.seek(0, 2)
-        suffix = b""
-        while pos:
-            size = min(pos, 65536)
-            pos -= size
-            fh.seek(pos)
-            parts = (fh.read(size) + suffix).split(b"\n")
-            suffix = parts[0]
-            yield from reversed(parts[1:])
-        if suffix:
-            yield suffix
-
+def _normalize_client_message_id(raw: str | None) -> str | None:
+    if raw is None:
+        return None
+    cleaned = str(raw).strip()
+    return cleaned[:64] if cleaned else None
 
 
 async def append_message(
@@ -205,122 +307,158 @@ async def append_message(
     usage: dict[str, Any] | None = None,
     trace_id: str | None = None,
 ) -> dict[str, Any]:
-    """向单会话 JSONL 追加消息，并更新 index.json 计数与活跃时间。
+    """短事务向单会话追加消息（FOR UPDATE 锁父行分配 seq；支持重复 client_message_id 中断自愈）。"""
+    uid = validate_user_id(user_id)
+    cid = validate_conv_id(conv_id)
+    clean_cmid = _normalize_client_message_id(client_message_id)
+    has_extra = bool(steps or notices or action_cards or usage)
 
-    elapsed_ms：仅 assistant 消息使用，记录本轮从用户提问到回答落盘的端到端耗时，
-    供前端展示「已完成 5m47s」这类状态行。
-    usage：仅 assistant 消息使用，记录本轮 token 消耗。
-    """
-    clean_id = validate_conv_id(conv_id)
-    now = utcnow_iso()
-    async with user_lock(user_id):
-        rows = _load_index(user_id)
-        target: dict[str, Any] | None = None
-        for row in rows:
-            if row.get("id") == clean_id:
-                target = row
-                break
-        if target is None:
-            raise KeyError(f"会话不存在：{clean_id}")
+    is_incognito = False
+    reused = False
+    msg_dict: dict[str, Any]
 
-        if role == "user" and client_message_id:
-            for raw in _lines(_jsonl_path(user_id, clean_id), reverse=True) if _jsonl_path(user_id, clean_id).exists() else ():
-                if not raw.strip():
-                    continue
-                previous = json.loads(raw)
-                if previous.get("clientMessageId") == client_message_id:
-                    from .sandbox import ConversationBusyError
+    async with session_scope() as session:
+        conv = (
+            await session.execute(
+                select(CoachConversation)
+                .where(CoachConversation.id == cid, CoachConversation.user_id == uid)
+                .with_for_update()
+            )
+        ).scalar_one_or_none()
+        if conv is None:
+            raise KeyError(f"会话不存在：{cid}")
+
+        is_incognito = bool(conv.incognito)
+
+        # 重复 client_message_id 检测与流式中断自愈
+        if role == "user" and clean_cmid is not None:
+            existing = (
+                await session.execute(
+                    select(CoachMessage).where(
+                        CoachMessage.conv_id == cid,
+                        CoachMessage.user_id == uid,
+                        CoachMessage.client_message_id == clean_cmid,
+                    )
+                )
+            ).scalar_one_or_none()
+            if existing is not None:
+                has_reply = (
+                    await session.execute(
+                        select(CoachMessage.id)
+                        .where(
+                            CoachMessage.conv_id == cid,
+                            CoachMessage.user_id == uid,
+                            CoachMessage.role == "assistant",
+                            CoachMessage.seq > existing.seq,
+                        )
+                        .limit(1)
+                    )
+                ).scalar_one_or_none()
+                if has_reply is not None:
                     raise ConversationBusyError("该消息已收到，请刷新会话查看结果")
-        next_seq = int(target.get("lastSeq") or 0) + 1
-        msg = {
-            "id": next_seq,
-            "seq": next_seq,
-            "role": role,
-            "content": content,
-            "status": status,
-            "steps": steps or [],
-            "notices": notices or [],
-            "actionCards": action_cards or [],
-            "clientMessageId": client_message_id,
-            "incognito": bool(target.get("incognito")),
-            "elapsedMs": int(elapsed_ms) if elapsed_ms is not None else None,
-            "usage": usage or None,
-            "createdAt": now,
-        }
-        if trace_id is not None:
-            msg["traceId"] = trace_id
+                # 流式中断重发自愈：无后续 assistant 消息且当前已拿到生成锁 -> 复用原 user 消息续跑
+                reused = True
+                msg_dict = _msg_to_dict(existing, None)
 
-        path = _jsonl_path(user_id, clean_id)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with open(path, "a", encoding="utf-8", newline="\n") as fh:
-            fh.write(json.dumps(msg, ensure_ascii=False) + "\n")
+        if not reused:
+            next_seq = int(conv.last_seq or 0) + 1
+            msg_row = CoachMessage(
+                conv_id=cid,
+                user_id=uid,
+                seq=next_seq,
+                role=str(role)[:16],
+                content=content,
+                status=str(status or "completed")[:16],
+                client_message_id=clean_cmid,
+                incognito=1 if is_incognito else 0,
+                elapsed_ms=int(elapsed_ms) if elapsed_ms is not None else None,
+                trace_id=str(trace_id)[:64] if trace_id is not None else None,
+                feedback=None,
+                created_at=func.utc_timestamp(3),
+            )
+            session.add(msg_row)
+            try:
+                await session.flush()
+            except IntegrityError as exc:
+                raise ConversationBusyError("该消息已收到，请刷新会话查看结果") from exc
 
-        target["lastSeq"] = next_seq
-        target["messageCount"] = int(target.get("messageCount") or 0) + 1
-        target["lastMessageAt"] = now
-        if role == "user" and target.get("title") in ("新对话", "") and content.strip():
-            target["title"] = " ".join(content.strip().split())[:28]
-        is_incognito = bool(target.get("incognito"))
-        _save_index(user_id, rows)
-    if role == "user" and not is_incognito:
+            extra_row: CoachMessageExtra | None = None
+            if has_extra:
+                extra_row = CoachMessageExtra(
+                    message_id=msg_row.id,
+                    conv_id=cid,
+                    user_id=uid,
+                    steps=steps if steps else None,
+                    notices=notices if notices else None,
+                    action_cards=action_cards if action_cards else None,
+                    usage_json=usage if usage else None,
+                )
+                session.add(extra_row)
+
+            conv.last_seq = next_seq
+            conv.message_count = int(conv.message_count or 0) + 1
+            conv.last_message_at = func.utc_timestamp(3)
+            if role == "user" and conv.title in ("新对话", "") and content.strip():
+                conv.title = " ".join(content.strip().split())[:28]
+
+            await session.flush()
+            await session.refresh(msg_row)
+            msg_dict = _msg_to_dict(msg_row, extra_row)
+
+    if role == "user" and not is_incognito and not reused:
         from .lifecycle import mark_user_dirty
 
-        mark_user_dirty(user_id)
-    return msg
+        await mark_user_dirty(uid)
+
+    return msg_dict
 
 
 async def update_compaction(user_id: int, conv_id: str, summary: str, until_seq: int) -> None:
     """保存会话内 /compact 滚动折叠摘要（仅在超上下文预算时触发，保护 Prefix Cache）。"""
-    clean_id = validate_conv_id(conv_id)
-    async with user_lock(user_id):
-        rows = _load_index(user_id)
-        for row in rows:
-            if row.get("id") == clean_id:
-                row["compactSummary"] = (summary or "").strip()[:2400]
-                row["compactUntilSeq"] = int(until_seq)
-                _save_index(user_id, rows)
-                return
+    uid = validate_user_id(user_id)
+    cid = validate_conv_id(conv_id)
+    async with session_scope() as session:
+        await session.execute(
+            update(CoachConversation)
+            .where(CoachConversation.id == cid, CoachConversation.user_id == uid)
+            .values(
+                compact_summary=(summary or "").strip()[:2400],
+                compact_until_seq=int(until_seq),
+            )
+        )
 
 
 async def update_task_state(user_id: int, conv_id: str, task_state: dict[str, Any] | None) -> None:
-    """持久化会话级任务态（如活跃商城领域、候选商品有序列表与已选商品），用于多轮指代工具路由。"""
-    clean_id = validate_conv_id(conv_id)
-    async with user_lock(user_id):
-        rows = _load_index(user_id)
-        for row in rows:
-            if row.get("id") == clean_id:
-                if task_state:
-                    row["taskState"] = task_state
-                else:
-                    row.pop("taskState", None)
-                _save_index(user_id, rows)
-                return
+    """持久化会话级任务态（如活跃商城领域、候选商品有序列表与已选商品）。"""
+    uid = validate_user_id(user_id)
+    cid = validate_conv_id(conv_id)
+    async with session_scope() as session:
+        await session.execute(
+            update(CoachConversation)
+            .where(CoachConversation.id == cid, CoachConversation.user_id == uid)
+            .values(task_state=task_state if task_state else None)
+        )
 
 
-# ---------------------------------------------------------------------------
-# 消息反馈（点赞 / 踩）
-# ---------------------------------------------------------------------------
-# 反馈单独存一份 {conv_id}.feedback.json：{seq: "up" | "down"}。
-# 不回写 JSONL 主文件，避免为了改一个标记而重写整段会话历史。
-
-FEEDBACK_VALUES = ("up", "down")
-
-
-def _feedback_path(user_id: int, conv_id: str) -> Path:
-    clean_id = validate_conv_id(conv_id)
-    return safe_join(user_id, "conversations", f"{clean_id}.feedback.json")
-
-
-def get_feedback_map(user_id: int, conv_id: str) -> dict[str, str]:
-    """读取整段会话的反馈映射 {seq(str): rating}。"""
-    data = read_json(_feedback_path(user_id, conv_id), {})
-    if not isinstance(data, dict):
-        return {}
-    return {
-        str(key): str(value)
-        for key, value in data.items()
-        if str(value) in FEEDBACK_VALUES
-    }
+async def get_feedback_map(user_id: int, conv_id: str) -> dict[str, str]:
+    """读取整段会话的反馈映射 `{seq(str): rating}`（直读 coach_message.feedback）。"""
+    uid = validate_user_id(user_id)
+    cid = validate_conv_id(conv_id)
+    async with session_scope() as session:
+        rows = (
+            await session.execute(
+                select(CoachMessage.seq, CoachMessage.feedback).where(
+                    CoachMessage.conv_id == cid,
+                    CoachMessage.user_id == uid,
+                    CoachMessage.feedback.is_not(None),
+                )
+            )
+        ).all()
+        return {
+            str(int(seq)): str(fb)
+            for seq, fb in rows
+            if str(fb) in FEEDBACK_VALUES
+        }
 
 
 async def set_message_feedback(
@@ -329,28 +467,28 @@ async def set_message_feedback(
     seq: int,
     rating: str | None,
 ) -> dict[str, str]:
-    """给某条 assistant 消息打赞或踩；rating 传 None 表示取消反馈。
-
-    返回更新后的完整映射，便于前端直接对齐状态。
-    """
-    clean_id = validate_conv_id(conv_id)
+    """给某条 assistant 消息打赞或踩；rating=None 取消反馈。"""
+    uid = validate_user_id(user_id)
+    cid = validate_conv_id(conv_id)
     if rating is not None and rating not in FEEDBACK_VALUES:
         raise ValueError(f"非法的反馈类型：{rating!r}")
 
-    async with user_lock(user_id):
-        # 只允许对真实存在的 assistant 消息打反馈，防止写入脏数据
-        exists = any(
-            int(item.get("seq") or 0) == int(seq) and item.get("role") == "assistant"
-            for item in list_messages(user_id, clean_id, limit=500)
-        )
-        if not exists:
+    async with session_scope() as session:
+        row = (
+            await session.execute(
+                select(CoachMessage)
+                .where(
+                    CoachMessage.conv_id == cid,
+                    CoachMessage.user_id == uid,
+                    CoachMessage.seq == int(seq),
+                    CoachMessage.role == "assistant",
+                )
+                .with_for_update()
+            )
+        ).scalar_one_or_none()
+        if row is None:
             raise KeyError(f"消息不存在或不支持反馈：seq={seq}")
+        row.feedback = rating
+        await session.flush()
 
-        current = get_feedback_map(user_id, clean_id)
-        key = str(int(seq))
-        if rating is None:
-            current.pop(key, None)
-        else:
-            current[key] = rating
-        atomic_write_json(_feedback_path(user_id, clean_id), current)
-        return current
+    return await get_feedback_map(uid, cid)

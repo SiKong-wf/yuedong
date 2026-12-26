@@ -28,13 +28,13 @@ AUTO_COMPACT_RATIO = 0.85
 AUTO_COMPACT_MIN_MESSAGES = 10
 
 
-def should_auto_compact(user_id: int, conv: dict[str, Any]) -> bool:
+async def should_auto_compact(user_id: int, conv: dict[str, Any]) -> bool:
     """判断当前会话未折叠历史是否已逼近上下文预算，需要执行一次批量压缩。"""
     conv_id = str(conv.get("id") or "")
     if not conv_id:
         return False
     after_seq = max(int(conv.get("compactUntilSeq") or 0), int(conv.get("modeStartSeq") or 0))
-    msgs = list_messages(user_id, conv_id, after_seq=after_seq, limit=120, oldest_first=True)
+    msgs = await list_messages(user_id, conv_id, after_seq=after_seq, limit=120, oldest_first=True, include_extra=False)
     if len(msgs) < AUTO_COMPACT_MIN_MESSAGES:
         return False
     total_chars = sum(len(str(m.get("content") or "")) for m in msgs)
@@ -63,14 +63,14 @@ async def compact_conversation(
     keep_recent: int = 6,
 ) -> dict[str, Any]:
     """将某会话中较早的未折叠消息压缩进 compactSummary，并前推 compactUntilSeq。"""
-    conv = get_conversation(user_id, conv_id)
+    conv = await get_conversation(user_id, conv_id)
     if conv is None:
         raise KeyError("会话不存在")
 
     prev_summary = str(conv.get("compactSummary") or "").strip()
     prev_until = int(conv.get("compactUntilSeq") or 0)
     after_seq = max(prev_until, int(conv.get("modeStartSeq") or 0))
-    msgs = list_messages(user_id, conv_id, after_seq=after_seq, limit=200, oldest_first=True)
+    msgs = await list_messages(user_id, conv_id, after_seq=after_seq, limit=200, oldest_first=True, include_extra=False)
     kept = max(0, int(keep_recent))
     if len(msgs) <= kept:
         return {

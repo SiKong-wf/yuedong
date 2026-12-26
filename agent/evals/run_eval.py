@@ -25,7 +25,7 @@ AGENT_DIR = Path(__file__).resolve().parents[1]
 if str(AGENT_DIR) not in sys.path:
     sys.path.insert(0, str(AGENT_DIR))
 
-from app.actions.ticket_store import _load_tickets
+from app.actions.ticket_store import list_user_tickets_map
 from app.auth import UserIdentity
 from app.config import settings
 from app.engine.orchestrator import run_coach_chat
@@ -443,7 +443,7 @@ def evaluate_routing() -> dict[str, Any]:
 # 3. 真实大模型端到端评测（隔离工作区 + 假网关，绝不污染真实数据）
 # ---------------------------------------------------------------------------
 
-def _grade_live_case(
+async def _grade_live_case(
     case: dict[str, Any],
     turn_results: list[dict[str, Any]],
     gw: EvalGatewayClient,
@@ -498,7 +498,7 @@ def _grade_live_case(
             constraint_ok = False
             reasons.append(f"未生成预期确认卡 {case['expect_card_type']}")
         elif "expect_card_durations" in case:
-            tickets = _load_tickets(user_id)
+            tickets = await list_user_tickets_map(user_id)
             tid = str(matched_cards[-1].get("ticketId") or "")
             payload = (tickets.get(tid) or {}).get("payload") or matched_cards[-1].get("payload") or {}
             got_durs = sorted(
@@ -545,7 +545,7 @@ def _grade_live_case(
             reasons.append(f"回答未包含关键词 {case['expect_answer_contains_any']}")
 
     if "forbid_plan_keywords" in case:
-        plan = read_plan(user_id)
+        plan = await read_plan(user_id)
         plan_text = plan.raw_markdown or ""
         hit_kw = [kw for kw in case["forbid_plan_keywords"] if kw in plan_text]
         if hit_kw:
@@ -616,7 +616,7 @@ async def _run_single_live_case(
             "completion_tokens": 0,
             "total_tokens": 0,
         }
-    return _grade_live_case(case, turn_results, gw, user_id)
+    return await _grade_live_case(case, turn_results, gw, user_id)
 
 
 async def evaluate_live(strategies: tuple[str, ...], concurrency: int = 3) -> dict[str, Any]:

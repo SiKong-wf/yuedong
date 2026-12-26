@@ -13,6 +13,7 @@ import json
 import logging
 import re
 import secrets
+import sys
 import threading
 import time
 from datetime import datetime, timezone
@@ -236,27 +237,53 @@ class TraceCollector:
 
 
 def traces_dir() -> Path:
-    return settings.data_path / "traces"
+    return settings.trace_log_path
 
 
-def write_trace(payload: dict[str, Any]) -> Path | None:
-    """按天追加写 trace JSONL；任何失败只记 warning，不影响主链路。"""
+def _emit_trace_stdout(line: str) -> None:
+    """将脱敏后的 Trace v1 单行 JSON 写至 stdout（供容器日志采集器收集，绝不写进核心 MySQL）。"""
+    with _WRITE_LOCK:
+        sys.stdout.write(line + "\n")
+        sys.stdout.flush()
+
+
+def write_trace(payload: dict[str, Any]) -> Path | str | None:
+    """按 TRACE_SINK（stdout | file | both）输出结构化 Trace JSON；任何失败只记 warning，不影响主链路。"""
     if not settings.trace_enabled:
         return None
+    sink = (settings.trace_sink or "stdout").strip().lower()
+    if sink not in ("stdout", "file", "both"):
+        sink = "stdout"
+
     try:
-        day = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-        target_dir = traces_dir()
-        target_dir.mkdir(parents=True, exist_ok=True)
-        path = target_dir / f"{day}.jsonl"
         line = json.dumps(payload, ensure_ascii=False, default=str)
-        with _WRITE_LOCK:
-            with open(path, "a", encoding="utf-8", newline="\n") as fh:
-                fh.write(line + "\n")
-        return path
-    except Exception as exc:  # noqa: BLE001 - 写入失败绝不影响对话
-        logger.warning("trace 写入失败（不影响主链路）：%s", exc)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("trace 序列化失败（不影响主链路）：%s", exc)
         return None
 
+    result: Path | str | None = None
+    if sink in ("stdout", "both"):
+        try:
+            _emit_trace_stdout(line)
+            result = "stdout"
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("trace stdout 写入失败（不影响主链路）：%s", exc)
 
-def export_trace(collector: TraceCollector) -> dict[str, Any] | None:
+    if sink in ("file", "both"):
+        try:
+            day = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+            target_dir = traces_dir()
+            target_dir.mkdir(parents=True, exist_ok=True)
+            path = target_dir / f"{day}.jsonl"
+            with _WRITE_LOCK:
+                with open(path, "a", encoding="utf-8", newline="\n") as fh:
+                    fh.write(line + "\n")
+            result = path
+        except Exception as exc:  # noqa: BLE001 - 写入失败绝不影响对话
+            logger.warning("trace 文件写入失败（不影响主链路）：%s", exc)
+
+    return result
+
+
+def export_trace(collector: TraceCollector) -> Path | str | None:
     return write_trace(collector.to_dict())

@@ -104,7 +104,7 @@ async def test_chat_turn_writes_trace_with_rag_and_trace_id(user_identity):
     assert row["steps"][-1]["tool"] is None and row["steps"][-1]["finish"] == "stop"
 
     # traceId 写回 assistant 消息
-    msgs = list_messages(2, done["conversation_id"], limit=10)
+    msgs = await list_messages(2, done["conversation_id"], limit=10)
     assistant = [m for m in msgs if m["role"] == "assistant"][-1]
     assert assistant["traceId"] == trace_id
 

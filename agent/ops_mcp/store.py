@@ -1,12 +1,14 @@
-"""ops_mcp 只读数据访问层：加载 Trace v1、反馈映射、票据状态与统一返回外壳。
+"""ops_mcp 只读数据访问层：加载 Trace v1（独立日志目录）、反馈映射与票据状态（MySQL 8）及统一返回外壳。
 
-约束：不 import app.main（避免拉起 FastAPI 与后台 memory worker）；只读磁盘上的 traces/coach_data。
+约束：不 import app.main（避免拉起 FastAPI 与后台 memory worker）。
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
 import math
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -15,7 +17,25 @@ from app.config import settings
 
 
 def traces_dir() -> Path:
-    return settings.data_path / "traces"
+    return settings.trace_log_path
+
+
+def _run_async(coro: Any) -> Any:
+    """在同步 MCP 工具内安全执行异步持久层调用（兼容已有运行中事件循环）。"""
+    async def _wrapped():
+        from app.db.engine import close_db
+
+        try:
+            return await coro
+        finally:
+            await close_db()
+
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(_wrapped())
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        return pool.submit(asyncio.run, _wrapped()).result()
 
 
 def ok(
@@ -91,26 +111,28 @@ def load_traces(
 
 
 def feedback_map(user_id: int, conv_id: str) -> dict[str, str]:
-    path = (
-        settings.data_path
-        / "users"
-        / str(user_id)
-        / "conversations"
-        / f"{conv_id}.feedback.json"
-    )
+    """从 MySQL coach_message.feedback 读取整段会话反馈映射；非法 ID 或库不可达安全降级为空字典。"""
+    if not user_id or not conv_id:
+        return {}
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        from app.workspace.conv_store import get_feedback_map
+
+        data = _run_async(get_feedback_map(int(user_id), str(conv_id)))
         return data if isinstance(data, dict) else {}
-    except (OSError, ValueError):
+    except Exception:  # noqa: BLE001
         return {}
 
 
 def live_tickets(user_id: int) -> dict[str, dict[str, Any]]:
-    path = settings.data_path / "users" / str(user_id) / "_tickets.json"
+    """从 MySQL coach_action_ticket 读取用户近期票据实时状态；异常安全降级为空字典。"""
+    if not user_id:
+        return {}
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        from app.actions.ticket_store import list_user_tickets_map
+
+        data = _run_async(list_user_tickets_map(int(user_id)))
         return data if isinstance(data, dict) else {}
-    except (OSError, ValueError):
+    except Exception:  # noqa: BLE001
         return {}
 
 

@@ -1,17 +1,20 @@
-"""业务桥接层：PLAN.md 当前周期训练课表读写与后端真实打卡自动对账。"""
+"""业务桥接层：coach_plan 当前周期训练课表（MySQL 8）与后端真实打卡自动对账。
+
+严禁缓存进 Redis；每次读取实时渲染兼容旧 PLAN.md 的 Markdown 视图供上下文注入。
+"""
+
+from __future__ import annotations
 
 from datetime import datetime, timedelta
 from typing import Any
 
+from sqlalchemy import func, select
+from sqlalchemy.dialects.mysql import insert as mysql_insert
+
+from ..db.engine import fmt_utc_iso, parse_utc_date, session_scope
+from ..db.models import CoachPlan
 from .models import PlanData, PlanItem
-from .sandbox import (
-    atomic_write_text,
-    parse_frontmatter,
-    render_frontmatter,
-    safe_join,
-    user_lock,
-    utcnow_iso,
-)
+from .sandbox import render_frontmatter, utcnow_iso, validate_user_id
 
 DAY_ORDER = {
     "Mon": 1, "周一": 1, "星期一": 1,
@@ -26,26 +29,10 @@ DAY_ORDER = {
 DAY_LABELS = {1: "周一", 2: "周二", 3: "周三", 4: "周四", 5: "周五", 6: "周六", 7: "周日"}
 
 
-def _plan_path(user_id: int):
-    return safe_join(user_id, "PLAN.md")
-
-
 def current_week_monday(now: datetime | None = None) -> str:
     dt = now or datetime.now()
     monday = dt - timedelta(days=dt.weekday())
     return monday.strftime("%Y-%m-%d")
-
-
-def _legacy_notes(body: str, count: int) -> str:
-    lines = body.splitlines()
-    if not lines or not lines[0].startswith("# "):
-        return body
-    start = 1
-    if len(lines) > start and lines[start].startswith("周期目标："):
-        start += 1
-    if len(lines) > start and not lines[start]:
-        start += 1
-    return "\n".join(lines[start+count:]).strip()
 
 
 async def fetch_records(client, token: str, begin: datetime, end: datetime) -> dict:
@@ -89,15 +76,40 @@ def _parse_optional_positive_int(raw: Any) -> int | None:
     return val if val > 0 else None
 
 
-def read_plan(user_id: int) -> PlanData:
-    """读取并解析用户当前 PLAN.md；无课表时返回空对象。"""
-    path = _plan_path(user_id)
-    if not path.exists():
-        return PlanData()
-    raw = path.read_text(encoding="utf-8")
-    meta, body = parse_frontmatter(raw)
+def _render_plan_markdown(plan: PlanData) -> str:
+    meta: dict[str, Any] = {
+        "title": plan.title,
+        "week_of": plan.week_of,
+        "goal": plan.goal,
+        "notes": plan.notes,
+        "updated_at": plan.updated_at or utcnow_iso(),
+        "items": [
+            {
+                "day": item.day,
+                "sport": item.sport,
+                **({"user_sport_id": item.user_sport_id} if item.user_sport_id is not None else {}),
+                "target_min": item.target_min,
+                **({"note": item.note} if item.note else {}),
+            }
+            for item in plan.items
+        ],
+    }
+    body_lines = [f"# {plan.title}"]
+    if plan.goal:
+        body_lines.append(f"周期目标：{plan.goal}")
+    body_lines.append("")
+    for item in plan.items:
+        suffix = f"（{item.note}）" if item.note else ""
+        body_lines.append(f"- {item.day}：{item.sport} {item.target_min} 分钟{suffix}")
+    if plan.notes:
+        body_lines.append("")
+        body_lines.append(plan.notes)
+    return render_frontmatter(meta, "\n".join(body_lines))
+
+
+def _parse_plan_items(raw_items: Any, *, clamp_max: int | None = None) -> list[PlanItem]:
     items: list[PlanItem] = []
-    for raw_item in meta.get("items") or []:
+    for raw_item in raw_items or []:
         if not isinstance(raw_item, dict):
             continue
         sport = str(raw_item.get("sport") or "").strip()
@@ -107,6 +119,8 @@ def read_plan(user_id: int) -> PlanData:
             target_min = max(1, int(raw_item.get("target_min") or raw_item.get("targetMin") or 30))
         except (TypeError, ValueError):
             target_min = 30
+        if clamp_max is not None:
+            target_min = min(target_min, clamp_max)
         user_sport_id = _parse_optional_positive_int(
             raw_item.get("user_sport_id") if raw_item.get("user_sport_id") is not None else raw_item.get("userSportId")
         )
@@ -119,15 +133,32 @@ def read_plan(user_id: int) -> PlanData:
                 user_sport_id=user_sport_id,
             )
         )
-    return PlanData(
-        title=str(meta.get("title") or "").strip(),
-        week_of=str(meta.get("week_of") or "").strip(),
-        goal=str(meta.get("goal") or "").strip(),
-        items=items,
-        notes=str(meta.get("notes", _legacy_notes(body, len(items)))),
-        updated_at=str(meta.get("updated_at") or "").strip(),
-        raw_markdown=raw,
+    return items
+
+
+def _row_to_plan(row: CoachPlan | None) -> PlanData:
+    if row is None:
+        return PlanData()
+    plan = PlanData(
+        title=str(row.title or "").strip(),
+        week_of=row.week_of.isoformat() if row.week_of else "",
+        goal=str(row.goal or "").strip(),
+        items=_parse_plan_items(row.items),
+        notes=str(row.notes or ""),
+        updated_at=fmt_utc_iso(row.updated_at),
     )
+    plan.raw_markdown = _render_plan_markdown(plan)
+    return plan
+
+
+async def read_plan(user_id: int) -> PlanData:
+    """直读 MySQL coach_plan 并实时渲染 Markdown 视图；无课表时返回空对象。"""
+    uid = validate_user_id(user_id)
+    async with session_scope() as session:
+        row = (
+            await session.execute(select(CoachPlan).where(CoachPlan.user_id == uid))
+        ).scalar_one_or_none()
+        return _row_to_plan(row)
 
 
 async def save_plan(
@@ -139,71 +170,48 @@ async def save_plan(
     notes: str = "",
     week_of: str | None = None,
 ) -> PlanData:
-    """原子保存 PLAN.md。"""
-    async with user_lock(user_id):
-        now_iso = utcnow_iso()
-        clean_items: list[PlanItem] = []
-        for raw_item in items or []:
-            if not isinstance(raw_item, dict):
-                continue
-            sport = str(raw_item.get("sport") or "").strip()
-            if not sport:
-                continue
-            try:
-                target_min = max(1, min(int(raw_item.get("target_min") or raw_item.get("targetMin") or 30), 360))
-            except (TypeError, ValueError):
-                target_min = 30
-            user_sport_id = _parse_optional_positive_int(
-                raw_item.get("user_sport_id") if raw_item.get("user_sport_id") is not None else raw_item.get("userSportId")
-            )
-            clean_items.append(
-                PlanItem(
-                    day=str(raw_item.get("day") or "").strip() or "灵活",
-                    sport=sport,
-                    target_min=target_min,
-                    note=str(raw_item.get("note") or "").strip(),
-                    user_sport_id=user_sport_id,
-                )
-            )
-        plan = PlanData(
-            title=(title or "我的周训练课表").strip(),
-            week_of=(week_of or current_week_monday()).strip(),
-            goal=(goal or "").strip(),
-            items=clean_items,
-            notes=(notes or "").strip(),
-            updated_at=now_iso,
-        )
-        meta: dict[str, Any] = {
-            "title": plan.title,
-            "week_of": plan.week_of,
-            "goal": plan.goal,
-            "notes": plan.notes,
-            "updated_at": plan.updated_at,
-            "items": [
-                {
-                    "day": item.day,
-                    "sport": item.sport,
-                    **({"user_sport_id": item.user_sport_id} if item.user_sport_id is not None else {}),
-                    "target_min": item.target_min,
-                    **({"note": item.note} if item.note else {}),
-                }
-                for item in plan.items
-            ],
+    """短事务 upsert coach_plan（UTC_TIMESTAMP(3)）。"""
+    uid = validate_user_id(user_id)
+    clean_items = _parse_plan_items(items, clamp_max=360)
+    clean_title = (title or "我的周训练课表").strip()[:120]
+    clean_week_str = (week_of or current_week_monday()).strip()
+    clean_week_date = parse_utc_date(clean_week_str) or parse_utc_date(current_week_monday())
+    clean_goal = (goal or "").strip()[:500]
+    clean_notes = (notes or "").strip()
+    items_json = [
+        {
+            "day": item.day,
+            "sport": item.sport,
+            **({"user_sport_id": item.user_sport_id} if item.user_sport_id is not None else {}),
+            "target_min": item.target_min,
+            **({"note": item.note} if item.note else {}),
         }
-        body_lines = [f"# {plan.title}"]
-        if plan.goal:
-            body_lines.append(f"周期目标：{plan.goal}")
-        body_lines.append("")
-        for item in plan.items:
-            suffix = f"（{item.note}）" if item.note else ""
-            body_lines.append(f"- {item.day}：{item.sport} {item.target_min} 分钟{suffix}")
-        if plan.notes:
-            body_lines.append("")
-            body_lines.append(plan.notes)
-        rendered = render_frontmatter(meta, "\n".join(body_lines))
-        atomic_write_text(_plan_path(user_id), rendered)
-        plan.raw_markdown = rendered
-        return plan
+        for item in clean_items
+    ]
+
+    async with session_scope() as session:
+        stmt = mysql_insert(CoachPlan).values(
+            user_id=uid,
+            week_of=clean_week_date,
+            title=clean_title,
+            goal=clean_goal,
+            notes=clean_notes,
+            items=items_json,
+            updated_at=func.utc_timestamp(3),
+        )
+        stmt = stmt.on_duplicate_key_update(
+            week_of=stmt.inserted.week_of,
+            title=stmt.inserted.title,
+            goal=stmt.inserted.goal,
+            notes=stmt.inserted["notes"],
+            items=stmt.inserted["items"],
+            updated_at=func.utc_timestamp(3),
+        )
+        await session.execute(stmt)
+        row = (
+            await session.execute(select(CoachPlan).where(CoachPlan.user_id == uid))
+        ).scalar_one()
+        return _row_to_plan(row)
 
 
 def _parse_submit_dt(raw: Any) -> datetime | None:
@@ -230,7 +238,7 @@ def reconcile_plan_with_records(
     records: list[dict[str, Any]],
     now: datetime | None = None,
 ) -> dict[str, Any]:
-    """用确定性代码将本周真实运动记录与 PLAN.md 逐项对账（ID 优先 + 名称严格等值两轮核销）。"""
+    """用确定性代码将本周真实运动记录与课表逐项对账（ID 优先 + 名称严格等值两轮核销）。"""
     ref_now = now or datetime.now()
     week_start = week_start_for(plan, ref_now)
     week_end = week_start + timedelta(days=7)
@@ -246,7 +254,6 @@ def reconcile_plan_with_records(
             continue
         week_records.append(rec)
 
-    # 提取本周打卡分钟数池，记录 userSportId 与运动名称供两轮精确核销
     remaining_minutes: list[dict[str, Any]] = [
         {
             "userSportId": _parse_optional_positive_int(rec.get("userSportId")),

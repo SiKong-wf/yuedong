@@ -1,26 +1,53 @@
-"""后台两阶段闲置记忆整理流水线（借鉴 OpenAI Codex Map-Reduce 思路）。
+"""后台两阶段闲置记忆整理流水线（MySQL 8 + Redis 7 分布式多实例协调版）。
 
-- 不在用户聊天时盲目每轮抽取；
-- 后台协程定期巡检闲置 >= memory_idle_minutes 且非无痕、有足够新对话的会话：
-  Stage 1（单会话整段提取）：读水位之后完整对话 -> 提炼隐式偏好/体感候选 + 健康信号 + 1 句会话简述；
-  Stage 2（用户级串行整合）：持用户锁对比已有目录 -> 脏检查无变化直接跳过 -> 增量 add/update/retire 并重建目录；
-- 同时执行过期与久未用笔记的优雅淡出（移入 retired/）。
+架构要点：
+1. 增量脏队列走 Redis `dirty_users` ZSET + `dirty_ver:{uid}` Lua 无竞态收尾，配合每 30 分钟 MySQL 扫漏兜底防 Redis 重启丢队列；
+2. 后台 Worker 抢锁（`worker:lock:{uid}` NX EX 70）与配额（`quota:{s1|s2}:{uid}:{yyyyMMdd}`）遇 Redis 故障严格 Fail-Closed；
+3. Stage 2 原子 CAS：`INSERT IGNORE` + `UPDATE coach_user_meta SET notes_revision = notes_revision + 1 WHERE user_id = ? AND notes_revision = :expected_rev`（0 行直接 ROLLBACK），LLM 调用全程零 DB 连接占用；
+4. Stage 2 连续失败 3 次移入独立死信表 `coach_stage1_failed`（无 `(user_id, conv_id)` 唯一键，不锁死该会话后续提取）；
+5. 每日低峰淘汰使用 `idx_status_expires` 与覆盖索引 `idx_status_user`（`HAVING COUNT(*) > 30`）按单用户小事务执行，并同步分批清 >7 天终态票据与 >30 天拒绝记录。
 """
+
+from __future__ import annotations
 
 import asyncio
 import json
 import logging
 import re
-import threading
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
 from typing import Any
 
+from sqlalchemy import delete, func, select, text, update
+from sqlalchemy.dialects.mysql import insert as mysql_insert
+
+from ..actions.ticket_store import cleanup_expired_tickets
 from ..config import settings
+from ..db.engine import session_scope
+from ..db.models import (
+    CoachConversation,
+    CoachNote,
+    CoachStage1Failed,
+    CoachStage1Pending,
+    CoachUserMeta,
+)
+from ..db.redis_client import (
+    RedisUnavailableError,
+    acquire_daily_sweep_lock,
+    acquire_worker_lock,
+    enqueue_dirty_user,
+    finalize_dirty_user,
+    get_dirty_user_ver,
+    get_dirty_users_map,
+    get_ready_dirty_users,
+    release_daily_sweep_lock,
+    release_worker_lock,
+)
 from ..engine.hooks import validate_note_content
 from .conv_store import get_conversation, list_conversations, list_messages
 from .health_store import add_proposal, read_health
 from .memory_store import (
+    cleanup_expired_rejected_notes,
+    ensure_user_meta,
     get_daily_consolidate_count,
     get_daily_extract_count,
     get_extract_watermark,
@@ -31,202 +58,18 @@ from .memory_store import (
     make_slug,
     read_index,
     record_session_summary,
-    retire_note,
+    retire_note_in_session,
     retire_stale_notes,
-    save_note,
+    save_note_in_session,
     search_notes,
     set_extract_watermark,
 )
 from .models import ALLOWED_NOTE_TYPES
-from .sandbox import atomic_write_json, read_json, safe_join, utcnow, utcnow_iso
+from .sandbox import utcnow, validate_user_id
 
 logger = logging.getLogger(__name__)
 
 MAX_STAGE2_ATTEMPTS = 3
-_STATE_LOCK = threading.Lock()
-_dirty_epoch: dict[int, int] = {}
-
-
-def _lifecycle_state_path() -> Path:
-    return settings.data_path / "_lifecycle_state.json"
-
-
-def _load_lifecycle_state() -> dict[str, Any]:
-    raw = read_json(_lifecycle_state_path(), {})
-    if not isinstance(raw, dict):
-        raw = {}
-    users = raw.get("users")
-    clean_users: dict[str, float] = {}
-    if isinstance(users, dict):
-        for k, v in users.items():
-            if str(k).isdigit():
-                try:
-                    clean_users[str(int(k))] = float(v)
-                except (TypeError, ValueError):
-                    pass
-    return {
-        "users": clean_users,
-        "lastStaleSweepAt": raw.get("lastStaleSweepAt"),
-    }
-
-
-def _save_lifecycle_state(state: dict[str, Any]) -> None:
-    atomic_write_json(_lifecycle_state_path(), state)
-
-
-def mark_user_dirty(
-    user_id: int,
-    *,
-    ready_at: float | None = None,
-    bump_epoch: bool = True,
-) -> None:
-    """将活跃用户登记到增量脏集（_lifecycle_state.json），避免后台巡检全量扫盘。
-
-    同一用户连发多条消息时若已存在更早的触发时间，仅递增内存 epoch 防并发漏醒，零额外磁盘写。
-    """
-    uid = int(user_id)
-    if uid <= 0:
-        return
-    uid_key = str(uid)
-    target_ts = float(
-        ready_at
-        if ready_at is not None
-        else (utcnow().timestamp() + max(1, settings.memory_idle_minutes) * 60.0)
-    )
-    with _STATE_LOCK:
-        if bump_epoch:
-            _dirty_epoch[uid] = _dirty_epoch.get(uid, 0) + 1
-        state = _load_lifecycle_state()
-        users = state["users"]
-        existing = users.get(uid_key)
-        if existing is not None and float(existing) <= target_ts:
-            return
-        users[uid_key] = target_ts
-        _save_lifecycle_state(state)
-
-
-def get_dirty_users() -> dict[int, float]:
-    """返回当前脏集中的 {user_id: ready_at_timestamp}（用于监控与测试）。"""
-    with _STATE_LOCK:
-        state = _load_lifecycle_state()
-        return {int(k): float(v) for k, v in state["users"].items()}
-
-
-def _bootstrap_dirty_users_if_needed(now: datetime) -> dict[str, Any]:
-    """首次升级缺少 _lifecycle_state.json 时，按目录活跃度一次性初始化脏集。"""
-    with _STATE_LOCK:
-        state_path = _lifecycle_state_path()
-        if state_path.exists():
-            return _load_lifecycle_state()
-
-        users_map: dict[str, float] = {}
-        users_dir = settings.data_path / "users"
-        cutoff_ts = (now - timedelta(days=30)).timestamp()
-        idle_sec = max(1, settings.memory_idle_minutes) * 60.0
-        if users_dir.exists():
-            for entry in sorted(users_dir.iterdir()):
-                if not entry.is_dir() or not entry.name.isdigit():
-                    continue
-                uid = int(entry.name)
-                stage1_dir = entry / "_stage1"
-                if stage1_dir.exists() and any(stage1_dir.glob("*.json")):
-                    users_map[str(uid)] = 0.0
-                    continue
-                idx_file = entry / "conversations" / "index.json"
-                if not idx_file.exists():
-                    continue
-                try:
-                    if idx_file.stat().st_mtime < cutoff_ts:
-                        continue
-                except OSError:
-                    continue
-                earliest: float | None = None
-                for conv in list_conversations(uid, limit=50):
-                    if conv.get("incognito"):
-                        continue
-                    conv_id = str(conv.get("id") or "")
-                    if int(conv.get("lastSeq") or 0) <= get_extract_watermark(uid, conv_id):
-                        continue
-                    last_dt = _parse_iso(conv.get("lastMessageAt"))
-                    if last_dt is None or (now - last_dt) > timedelta(days=30):
-                        continue
-                    ready_ts = last_dt.timestamp() + idle_sec
-                    if earliest is None or ready_ts < earliest:
-                        earliest = ready_ts
-                if earliest is not None:
-                    users_map[str(uid)] = earliest
-
-        state = {"users": users_map, "lastStaleSweepAt": None}
-        _save_lifecycle_state(state)
-        return state
-
-
-def _compute_next_dirty_ready_ts(user_id: int, now: datetime) -> float | None:
-    """计算该用户本轮整理后是否仍需留在脏集；返回 None 表示已全部处理完毕可移出。"""
-    today_str = now.strftime("%Y-%m-%d")
-    daily_limit = max(1, int(settings.memory_daily_max_extractions_per_user))
-
-    stage1_dir = safe_join(user_id, "_stage1")
-    if stage1_dir.exists() and any(stage1_dir.glob("*.json")):
-        if get_daily_consolidate_count(user_id, today_str) >= daily_limit:
-            return now.timestamp() + 3600.0
-        return now.timestamp()
-
-    idle_delta_req = timedelta(minutes=settings.memory_idle_minutes)
-    earliest: float | None = None
-    extract_quota_hit = get_daily_extract_count(user_id, today_str) >= daily_limit
-    for conv in list_conversations(user_id, limit=50):
-        if conv.get("incognito"):
-            continue
-        last_dt = _parse_iso(conv.get("lastMessageAt"))
-        if last_dt is None or (now - last_dt) > timedelta(days=30):
-            continue
-        conv_id = str(conv.get("id") or "")
-        watermark = get_extract_watermark(user_id, conv_id)
-        if int(conv.get("lastSeq") or 0) <= watermark:
-            continue
-        msgs = list_messages(user_id, conv_id, after_seq=watermark, limit=100, exclude_private=True)
-        user_turns = sum(1 for m in msgs if m.get("role") == "user")
-        if not (user_turns >= settings.memory_min_new_user_turns or bool(watermark and msgs)):
-            continue
-        if (now - last_dt) < idle_delta_req:
-            ready_ts = (last_dt + idle_delta_req).timestamp()
-        elif extract_quota_hit:
-            ready_ts = now.timestamp() + 3600.0
-        else:
-            ready_ts = now.timestamp()
-        if earliest is None or ready_ts < earliest:
-            earliest = ready_ts
-    return earliest
-
-
-def _finalize_dirty_user(
-    user_id: int,
-    *,
-    epoch_before: int,
-    now: datetime,
-    failed: bool,
-) -> None:
-    """本轮单用户执行完毕后无竞态更新脏集（若执行途中收到新消息则保留并顺延）。"""
-    uid_key = str(int(user_id))
-    next_ts: float | None = None
-    if failed:
-        next_ts = now.timestamp()
-    else:
-        next_ts = _compute_next_dirty_ready_ts(user_id, now)
-
-    with _STATE_LOCK:
-        state = _load_lifecycle_state()
-        users = state["users"]
-        if _dirty_epoch.get(user_id, 0) != epoch_before:
-            # 整理期间有新消息到达，确保不丢失唤醒
-            fresh_ready = now.timestamp() + max(1, settings.memory_idle_minutes) * 60.0
-            users[uid_key] = min(next_ts, fresh_ready) if next_ts is not None else fresh_ready
-        elif next_ts is not None:
-            users[uid_key] = next_ts
-        else:
-            users.pop(uid_key, None)
-        _save_lifecycle_state(state)
 
 STAGE1_SYSTEM = """你是悦动 AI 运动教练的后台记忆提取员（Stage 1）。
 请阅读用户一段已经结束的对话，只提炼“后端业务数据库查不到、但未来多轮对话有价值”的稳定信息。
@@ -268,17 +111,87 @@ STAGE2_SYSTEM = """你是悦动 AI 运动教练的记忆整合员（Stage 2）�
 {"ops":[{"op":"add|update|retire","slug":"update/retire时必填已有slug","type":"profile|feedback|goal|episode","title":"...","hook":"...","body":"...","why":"...","how_to_apply":"...","expires":null}]}"""
 
 
+async def mark_user_dirty(
+    user_id: int,
+    *,
+    ready_at: float | None = None,
+    bump_epoch: bool = True,
+) -> None:
+    """将活跃用户登记到 Redis 增量脏队列（Fail-Open；Redis 故障由每 30 分钟 MySQL 扫漏兜底）。"""
+    uid = int(user_id)
+    if uid <= 0:
+        return
+    target_ts = float(
+        ready_at
+        if ready_at is not None
+        else (utcnow().timestamp() + max(1, settings.memory_idle_minutes) * 60.0)
+    )
+    await enqueue_dirty_user(uid, target_ts, bump_ver=bump_epoch)
+
+
+async def get_dirty_users() -> dict[int, float]:
+    """返回当前 Redis 脏队列映射 `{user_id: ready_at_timestamp}`（用于监控与测试）。"""
+    return await get_dirty_users_map()
+
+
+async def run_mysql_dirty_reconcile(*, now: datetime | None = None) -> int:
+    """每 30 分钟 MySQL 扫漏兜底：防 Redis 重启/淘汰丢脏队列。
+
+    1) `coach_stage1_pending` 所有待整合用户立刻入队（ready_at=0）；
+    2) `coach_conversation` 中非无痕、近 30 天内活跃且 `last_seq > extract_watermark` 的用户按闲置时间回补入队。
+    """
+    ref_now = now or utcnow()
+    idle_sec = max(1, int(settings.memory_idle_minutes)) * 60.0
+    cutoff_naive = (ref_now - timedelta(days=30)).astimezone(timezone.utc).replace(tzinfo=None)
+    reconciled: dict[int, float] = {}
+
+    async with session_scope() as session:
+        pending_uids = (
+            await session.execute(select(CoachStage1Pending.user_id).distinct())
+        ).scalars().all()
+        for uid in pending_uids:
+            reconciled[int(uid)] = 0.0
+
+        conv_rows = (
+            await session.execute(
+                select(
+                    CoachConversation.user_id,
+                    func.min(CoachConversation.last_message_at),
+                )
+                .where(
+                    CoachConversation.incognito == 0,
+                    CoachConversation.last_message_at >= cutoff_naive,
+                    CoachConversation.last_seq > CoachConversation.extract_watermark,
+                )
+                .group_by(CoachConversation.user_id)
+            )
+        ).all()
+        for uid, earliest_dt in conv_rows:
+            uid_int = int(uid)
+            if uid_int in reconciled:
+                continue
+            if earliest_dt is not None:
+                ts = earliest_dt.replace(tzinfo=timezone.utc).timestamp() + idle_sec
+                reconciled[uid_int] = ts
+
+    enqueued = 0
+    for uid, ready_ts in reconciled.items():
+        if await enqueue_dirty_user(uid, ready_ts, bump_ver=False):
+            enqueued += 1
+    return enqueued
+
+
 def _parse_json_obj(raw: str) -> dict[str, Any]:
-    text = (raw or "").strip()
-    if text.startswith("```"):
-        text = re.sub(r"^```[a-zA-Z]*\s*", "", text)
-        text = re.sub(r"\s*```$", "", text)
-    start = text.find("{")
-    end = text.rfind("}")
+    text_val = (raw or "").strip()
+    if text_val.startswith("```"):
+        text_val = re.sub(r"^```[a-zA-Z]*\s*", "", text_val)
+        text_val = re.sub(r"\s*```$", "", text_val)
+    start = text_val.find("{")
+    end = text_val.rfind("}")
     if start < 0 or end < start:
         return {}
     try:
-        data = json.loads(text[start : end + 1])
+        data = json.loads(text_val[start : end + 1])
         return data if isinstance(data, dict) else {}
     except ValueError:
         return {}
@@ -336,7 +249,7 @@ def _has_health_signal_content(sig: Any) -> bool:
 
 
 def _is_noop_health_signal(sig: dict[str, Any], health: Any) -> bool:
-    """若信号仅涉及基础画像/器械且相对当前 HEALTH.md 无任何净变化，跳过冗余提案。"""
+    """若信号仅涉及基础画像/器械且相对当前健康档案无任何净变化，跳过冗余提案。"""
     has_condition_fields = bool(
         str(sig.get("part") or "").strip()
         or str(sig.get("description") or "").strip()
@@ -357,7 +270,7 @@ def _is_noop_health_signal(sig: dict[str, Any], health: Any) -> bool:
     return not (basic_changed or add_changed or rem_changed)
 
 
-def _is_conversation_eligible(user_id: int, conv: dict[str, Any], now: datetime) -> bool:
+async def _is_conversation_eligible(user_id: int, conv: dict[str, Any], now: datetime) -> bool:
     """Codex 风格多道门槛：跳过无痕、活跃中、太老、新消息不足的会话。"""
     if conv.get("incognito"):
         return False
@@ -371,13 +284,60 @@ def _is_conversation_eligible(user_id: int, conv: dict[str, Any], now: datetime)
         return False
 
     conv_id = str(conv.get("id") or "")
-    watermark = get_extract_watermark(user_id, conv_id)
+    watermark = int(conv.get("extractWatermark") or 0)
     last_seq = int(conv.get("lastSeq") or 0)
     if last_seq <= watermark:
         return False
-    msgs = list_messages(user_id, conv_id, after_seq=watermark, limit=100, exclude_private=True)
+    msgs = await list_messages(user_id, conv_id, after_seq=watermark, limit=100, exclude_private=True)
     user_turns = sum(1 for m in msgs if m.get("role") == "user")
     return user_turns >= settings.memory_min_new_user_turns or bool(watermark and msgs)
+
+
+async def _compute_next_dirty_ready_ts(user_id: int, now: datetime) -> float | None:
+    """计算该用户本轮整理后是否仍需留在脏集；返回 None 表示已全部处理完毕可移出。"""
+    today_str = now.strftime("%Y-%m-%d")
+    daily_limit = max(1, int(settings.memory_daily_max_extractions_per_user))
+
+    async with session_scope() as session:
+        has_pending = (
+            await session.execute(
+                select(CoachStage1Pending.id)
+                .where(CoachStage1Pending.user_id == user_id)
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+
+    if has_pending is not None:
+        if await get_daily_consolidate_count(user_id, today_str) >= daily_limit:
+            return now.timestamp() + 3600.0
+        return now.timestamp()
+
+    idle_delta_req = timedelta(minutes=settings.memory_idle_minutes)
+    earliest: float | None = None
+    extract_quota_hit = await get_daily_extract_count(user_id, today_str) >= daily_limit
+    for conv in await list_conversations(user_id, limit=50):
+        if conv.get("incognito"):
+            continue
+        last_dt = _parse_iso(conv.get("lastMessageAt"))
+        if last_dt is None or (now - last_dt) > timedelta(days=30):
+            continue
+        conv_id = str(conv.get("id") or "")
+        watermark = int(conv.get("extractWatermark") or 0)
+        if int(conv.get("lastSeq") or 0) <= watermark:
+            continue
+        msgs = await list_messages(user_id, conv_id, after_seq=watermark, limit=100, exclude_private=True)
+        user_turns = sum(1 for m in msgs if m.get("role") == "user")
+        if not (user_turns >= settings.memory_min_new_user_turns or bool(watermark and msgs)):
+            continue
+        if (now - last_dt) < idle_delta_req:
+            ready_ts = (last_dt + idle_delta_req).timestamp()
+        elif extract_quota_hit:
+            ready_ts = now.timestamp() + 3600.0
+        else:
+            ready_ts = now.timestamp()
+        if earliest is None or ready_ts < earliest:
+            earliest = ready_ts
+    return earliest
 
 
 def _format_rejected_block(rejected: list[dict[str, Any]]) -> str:
@@ -393,7 +353,7 @@ def _format_rejected_block(rejected: list[dict[str, Any]]) -> str:
     return "\n".join(lines)
 
 
-def _collect_related_notes_block(
+async def _collect_related_notes_block(
     user_id: int,
     candidates: list[dict[str, Any]],
     *,
@@ -413,7 +373,7 @@ def _collect_related_notes_block(
         )
         if not query:
             continue
-        for hit in search_notes(user_id, query, include_retired=False, limit=3):
+        for hit in await search_notes(user_id, query, include_retired=False, limit=3):
             slug = str(hit.get("slug") or "").strip()
             if slug and slug not in picked:
                 picked[slug] = hit
@@ -442,31 +402,55 @@ def _collect_related_notes_block(
     return "\n\n".join(blocks)
 
 
-def _mark_stage1_failure(user_id: int, files: list[Path], reason: str) -> None:
-    """记录 Stage 2 瞬时失败重试次数；连续失败超限后移入 _stage1_failed/ 隔离毒丸防止无限重试。"""
-    for f in files:
-        if not f.exists():
-            continue
-        payload = read_json(f, {})
-        if not isinstance(payload, dict):
-            payload = {"rawCorrupted": True}
-        attempts = int(payload.get("stage2Attempts") or 0) + 1
-        payload["stage2Attempts"] = attempts
-        payload["lastError"] = str(reason or "unknown")[:200]
-        payload["lastFailedAt"] = utcnow_iso()
-        if attempts >= MAX_STAGE2_ATTEMPTS:
-            failed_path = safe_join(user_id, "_stage1_failed", f.name)
-            atomic_write_json(failed_path, payload)
-            f.unlink(missing_ok=True)
-            logger.warning(
-                "Stage2 连续失败 %s 次，已隔离毒丸文件 user=%s file=%s reason=%s",
-                attempts,
-                user_id,
-                f.name,
-                payload["lastError"],
+async def _mark_stage1_failure(user_id: int, pending_ids: list[int], reason: str) -> None:
+    """记录 Stage 2 瞬时失败重试次数；达 3 次后移入 coach_stage1_failed（无唯一键）并删 pending。"""
+    if not pending_ids:
+        return
+    uid = validate_user_id(user_id)
+    clean_err = str(reason or "unknown")[:255]
+    async with session_scope() as session:
+        rows = (
+            await session.execute(
+                select(CoachStage1Pending)
+                .where(
+                    CoachStage1Pending.user_id == uid,
+                    CoachStage1Pending.id.in_(pending_ids),
+                )
+                .with_for_update()
             )
-        else:
-            atomic_write_json(f, payload)
+        ).scalars().all()
+        for row in rows:
+            next_attempts = int(row.attempts or 0) + 1
+            if next_attempts >= MAX_STAGE2_ATTEMPTS:
+                await session.execute(
+                    mysql_insert(CoachStage1Failed).values(
+                        user_id=uid,
+                        conv_id=row.conv_id,
+                        until_seq=int(row.until_seq or 0),
+                        candidates=row.candidates if isinstance(row.candidates, list) else [],
+                        attempts=next_attempts,
+                        last_error=clean_err,
+                        failed_at=func.utc_timestamp(3),
+                    )
+                )
+                await session.execute(
+                    delete(CoachStage1Pending).where(
+                        CoachStage1Pending.id == row.id,
+                        CoachStage1Pending.user_id == uid,
+                    )
+                )
+                logger.warning(
+                    "Stage2 连续失败 %s 次，已隔离毒丸至 coach_stage1_failed user=%s conv=%s reason=%s",
+                    next_attempts,
+                    uid,
+                    row.conv_id,
+                    clean_err,
+                )
+            else:
+                row.attempts = next_attempts
+                row.last_error = clean_err
+                row.updated_at = func.utc_timestamp(3)
+        await session.flush()
 
 
 async def extract_session_stage1(
@@ -475,19 +459,44 @@ async def extract_session_stage1(
     *,
     llm_caller=_call_json_llm,
 ) -> dict[str, Any] | None:
-    """Stage 1：读取水位之后完整对话（过滤工具原始 JSON），产出候选并暂存 _stage1/。"""
-    watermark = get_extract_watermark(user_id, conv_id)
-    conv = get_conversation(user_id, conv_id)
-    stage1_path = safe_join(user_id, "_stage1", f"{conv_id}.json")
-    if not conv or conv.get("incognito") or stage1_path.exists():
+    """Stage 1：读取水位之后完整对话（过滤工具原始 JSON），产出候选并暂存 coach_stage1_pending。"""
+    uid = validate_user_id(user_id)
+    conv = await get_conversation(uid, conv_id)
+    if not conv or conv.get("incognito"):
         return None
+    watermark = await get_extract_watermark(uid, conv_id)
+
+    async with session_scope() as session:
+        existing_pending = (
+            await session.execute(
+                select(CoachStage1Pending.id).where(
+                    CoachStage1Pending.user_id == uid,
+                    CoachStage1Pending.conv_id == conv_id,
+                )
+            )
+        ).scalar_one_or_none()
+    if existing_pending is not None:
+        return None
+
     today_str = utcnow().strftime("%Y-%m-%d")
     daily_limit = max(1, int(settings.memory_daily_max_extractions_per_user))
-    if get_daily_extract_count(user_id, today_str) >= daily_limit:
-        logger.info("后台记忆抽取达到当日配额上限 user=%s limit=%s", user_id, daily_limit)
+    try:
+        if await get_daily_extract_count(uid, today_str) >= daily_limit:
+            logger.info("后台记忆抽取达到当日配额上限 user=%s limit=%s", uid, daily_limit)
+            return None
+    except RedisUnavailableError as exc:
+        logger.warning("Redis 配额不可用，Stage 1 Fail-Closed 跳过 user=%s err=%s", uid, exc)
         return None
-    msgs = list_messages(user_id, conv_id, after_seq=watermark, limit=60,
-                         oldest_first=True, exclude_private=True)
+
+    msgs = await list_messages(
+        uid,
+        conv_id,
+        after_seq=watermark,
+        limit=60,
+        oldest_first=True,
+        exclude_private=True,
+        include_extra=True,
+    )
     if not msgs:
         return None
 
@@ -507,38 +516,59 @@ async def extract_session_stage1(
     if not transcript_lines:
         return None
 
-    health = read_health(user_id)
-    rejected_block = _format_rejected_block(get_recent_rejected_notes(user_id))
+    health = await read_health(uid)
+    rejected_block = _format_rejected_block(await get_recent_rejected_notes(uid))
     prompt_parts = [f"已有健康档案摘要：\n{health.raw_markdown[:800] or '（空）'}"]
     if rejected_block:
         prompt_parts.append(rejected_block)
     prompt_parts.append("本次待提取对话：\n" + "\n".join(transcript_lines))
     prompt = "\n\n".join(prompt_parts)
+
+    # 零 DB 连接占用期间调 LLM
     data = await llm_caller(STAGE1_SYSTEM, prompt, 1200)
     max_seq = int(msgs[-1].get("seq") or watermark)
     if not isinstance(data.get("candidates"), list) or not all(isinstance(c, dict) for c in data["candidates"]):
         return None
     if not isinstance(data.get("health_signals", []), list):
         return None
-    latest = get_conversation(user_id, conv_id)
+    latest = await get_conversation(uid, conv_id)
     if not latest or latest.get("incognito"):
         return None
 
     summary = str(data.get("session_summary") or "").strip()
     if summary:
-        await record_session_summary(user_id, conv_id, summary)
+        await record_session_summary(uid, conv_id, summary)
 
-    # 健康与条件信号绝不直接改 HEALTH.md，仅写入待确认提案（无净变化则跳过）
     for sig in (data.get("health_signals") or [])[:3]:
         if _has_health_signal_content(sig) and not _is_noop_health_signal(sig, health):
-            await add_proposal(user_id, sig, source=f"stage1:{conv_id}")
+            await add_proposal(uid, sig, source=f"stage1:{conv_id}")
 
     candidates = [c for c in (data.get("candidates") or []) if isinstance(c, dict)]
     if candidates:
-        atomic_write_json(stage1_path, {"conversationId": conv_id, "until": max_seq, "candidates": candidates})
-        mark_user_dirty(user_id, ready_at=0.0, bump_epoch=False)
-    await set_extract_watermark(user_id, conv_id, max_seq)
-    await increment_daily_extract_count(user_id, today_str)
+        async with session_scope() as session:
+            stmt = mysql_insert(CoachStage1Pending).values(
+                user_id=uid,
+                conv_id=conv_id,
+                until_seq=max_seq,
+                candidates=candidates,
+                attempts=0,
+                last_error="",
+                updated_at=func.utc_timestamp(3),
+            )
+            stmt = stmt.on_duplicate_key_update(
+                until_seq=stmt.inserted.until_seq,
+                candidates=stmt.inserted.candidates,
+                attempts=0,
+                last_error="",
+                updated_at=func.utc_timestamp(3),
+            )
+            await session.execute(stmt)
+        await mark_user_dirty(uid, ready_at=0.0, bump_epoch=False)
+    await set_extract_watermark(uid, conv_id, max_seq)
+    try:
+        await increment_daily_extract_count(uid, today_str)
+    except RedisUnavailableError:
+        pass
     return {"candidates": candidates, "session_summary": summary}
 
 
@@ -547,44 +577,60 @@ async def consolidate_user_stage2(
     *,
     llm_caller=_call_json_llm,
 ) -> int:
-    """Stage 2：收集 _stage1 候选，脏检查无新候选则直接退出，否则增量整合并重建目录。"""
-    stage1_dir = safe_join(user_id, "_stage1")
-    if not stage1_dir.exists():
-        return 0
-    files = sorted(stage1_dir.glob("*.json"))
-    if not files:
+    """Stage 2：收集 coach_stage1_pending -> 零 DB 连接调 LLM -> 原子 CAS 单事务落盘与清理。"""
+    uid = validate_user_id(user_id)
+    async with session_scope() as session:
+        pending_rows = (
+            await session.execute(
+                select(CoachStage1Pending)
+                .where(CoachStage1Pending.user_id == uid)
+                .order_by(CoachStage1Pending.id.asc())
+            )
+        ).scalars().all()
+    if not pending_rows:
         return 0
 
     today_str = utcnow().strftime("%Y-%m-%d")
     daily_limit = max(1, int(settings.memory_daily_max_extractions_per_user))
-    if get_daily_consolidate_count(user_id, today_str) >= daily_limit:
-        logger.info("后台记忆 Stage2 达到当日配额上限 user=%s limit=%s", user_id, daily_limit)
+    try:
+        if await get_daily_consolidate_count(uid, today_str) >= daily_limit:
+            logger.info("后台记忆 Stage2 达到当日配额上限 user=%s limit=%s", uid, daily_limit)
+            return 0
+    except RedisUnavailableError as exc:
+        logger.warning("Redis 配额不可用，Stage 2 Fail-Closed 跳过 user=%s err=%s", uid, exc)
         return 0
 
-    valid_files: list[Path] = []
+    valid_ids: list[int] = []
+    invalid_ids: list[int] = []
     all_candidates: list[dict[str, Any]] = []
-    for f in files:
-        payload = read_json(f, {})
-        if not isinstance(payload, dict) or not isinstance(payload.get("candidates"), list):
-            _mark_stage1_failure(user_id, [f], "invalid_stage1_payload")
+    for row in pending_rows:
+        if not isinstance(row.candidates, list):
+            invalid_ids.append(row.id)
             continue
-        valid_files.append(f)
-        for c in payload.get("candidates") or []:
+        valid_ids.append(row.id)
+        for c in row.candidates:
             if isinstance(c, dict):
                 all_candidates.append(c)
 
-    if not valid_files:
+    if invalid_ids:
+        await _mark_stage1_failure(uid, invalid_ids, "invalid_stage1_payload")
+    if not valid_ids:
         return 0
 
     if not all_candidates:
-        for f in valid_files:
-            f.unlink(missing_ok=True)
+        async with session_scope() as session:
+            await session.execute(
+                delete(CoachStage1Pending).where(
+                    CoachStage1Pending.user_id == uid,
+                    CoachStage1Pending.id.in_(valid_ids),
+                )
+            )
         return 0
 
-    rev_before = get_notes_revision(user_id)
-    current_index = read_index(user_id)
-    related_block = _collect_related_notes_block(user_id, all_candidates)
-    rejected = get_recent_rejected_notes(user_id)
+    rev_before = await get_notes_revision(uid)
+    current_index = await read_index(uid)
+    related_block = await _collect_related_notes_block(uid, all_candidates)
+    rejected = await get_recent_rejected_notes(uid)
     rejected_block = _format_rejected_block(rejected)
 
     prompt_parts = [f"当前目录页 MEMORY.md：\n{current_index}"]
@@ -597,103 +643,121 @@ async def consolidate_user_stage2(
     )
     prompt = "\n\n".join(prompt_parts)
 
+    # 零 DB 连接占用期间调 LLM
     try:
         result = await llm_caller(STAGE2_SYSTEM, prompt, 1200)
     except Exception as exc:  # noqa: BLE001
-        logger.warning("Stage2 LLM 调用失败 user=%s err=%s", user_id, exc)
-        _mark_stage1_failure(user_id, valid_files, f"llm_error: {exc}")
+        logger.warning("Stage2 LLM 调用失败 user=%s err=%s", uid, exc)
+        await _mark_stage1_failure(uid, valid_ids, f"llm_error: {exc}")
         return 0
     finally:
-        await increment_daily_consolidate_count(user_id, today_str)
+        try:
+            await increment_daily_consolidate_count(uid, today_str)
+        except RedisUnavailableError:
+            pass
 
     ops = result.get("ops") if isinstance(result, dict) else None
     if not isinstance(ops, list) or not all(
         isinstance(op, dict) and op.get("op") in {"add", "update", "retire"} for op in ops
     ):
-        _mark_stage1_failure(user_id, valid_files, "invalid_ops_schema")
-        return 0
-
-    # 乐观并发控制：若 Stage 2 调 LLM 期间用户通过快通道或前端抽屉修改了手记，放弃本轮陈旧合并
-    expected_rev = rev_before
-    if get_notes_revision(user_id) != expected_rev:
-        logger.info(
-            "Stage2 检测到并发手记修改（revision %s -> %s），放弃陈旧合并等待下轮重试 user=%s",
-            expected_rev,
-            get_notes_revision(user_id),
-            user_id,
-        )
+        await _mark_stage1_failure(uid, valid_ids, "invalid_ops_schema")
         return 0
 
     rejected_slugs = {str(r.get("slug") or "").strip().lower() for r in rejected if r.get("slug")}
     rejected_titles = {str(r.get("title") or "").strip().lower() for r in rejected if r.get("title")}
 
+    # 单短事务原子 CAS：INSERT IGNORE + UPDATE notes_revision = notes_revision + 1 WHERE notes_revision = :expected_rev
     applied = 0
     try:
-        for op in ops:
-            if get_notes_revision(user_id) != expected_rev:
-                logger.info("Stage2 落盘途中检测到外部修改，停止应用剩余陈旧操作 user=%s", user_id)
-                return applied
-
-            action = str(op.get("op") or "").lower()
-            if action == "retire":
-                slug = str(op.get("slug") or "").strip()
-                if not slug:
-                    continue
-                if await retire_note(user_id, slug, record_rejection=False):
-                    applied += 1
-                    expected_rev = get_notes_revision(user_id)
-                else:
-                    logger.info("Stage2 跳过不存在的 retire slug user=%s slug=%s", user_id, slug)
-            elif action in ("add", "update"):
-                note_type = str(op.get("type") or "profile").lower()
-                if note_type not in ALLOWED_NOTE_TYPES:
-                    logger.info("Stage2 跳过非法笔记类型 user=%s type=%s", user_id, note_type)
-                    continue
-                title = str(op.get("title") or "").strip()
-                body = str(op.get("body") or "").strip()
-                why = str(op.get("why") or "").strip()
-                how = str(op.get("how_to_apply") or "").strip()
-                raw_slug = str(op.get("slug") or "").strip() or None
-                err = validate_note_content(note_type, title, body, why, how)
-                if err:
-                    logger.info("Stage2 跳过违规候选 user=%s reason=%s", user_id, err)
-                    continue
-                if action == "add":
-                    candidate_slug = make_slug(note_type, title, raw_slug)
-                    if (
-                        candidate_slug in rejected_slugs
-                        or (raw_slug and raw_slug.lower() in rejected_slugs)
-                        or title.lower() in rejected_titles
-                    ):
-                        logger.info(
-                            "Stage2 拦截近期已撤销/删除记忆复活 user=%s slug=%s title=%s",
-                            user_id,
-                            candidate_slug,
-                            title,
-                        )
-                        continue
-                await save_note(
-                    user_id,
-                    note_type=note_type,
-                    title=title,
-                    hook=str(op.get("hook") or "").strip(),
-                    body=body,
-                    why=why,
-                    how_to_apply=how,
-                    slug=raw_slug,
-                    expires=str(op.get("expires") or "").strip() or None,
-                    clear_rejection=False,
+        async with session_scope() as session:
+            await ensure_user_meta(session, uid)
+            cas_res = await session.execute(
+                update(CoachUserMeta)
+                .where(
+                    CoachUserMeta.user_id == uid,
+                    CoachUserMeta.notes_revision == rev_before,
                 )
-                applied += 1
-                expected_rev = get_notes_revision(user_id)
-    except Exception as exc:  # noqa: BLE001
-        logger.exception("Stage2 落盘异常 user=%s", user_id)
-        _mark_stage1_failure(user_id, valid_files, f"apply_error: {exc}")
-        return applied
+                .values(
+                    notes_revision=CoachUserMeta.notes_revision + 1,
+                    updated_at=func.utc_timestamp(3),
+                )
+            )
+            if int(cas_res.rowcount or 0) == 0:
+                await session.rollback()
+                logger.info(
+                    "Stage2 原子 CAS 检测到并发手记修改（expected_rev=%s），回滚并保留 pending 等待下轮重试 user=%s",
+                    rev_before,
+                    uid,
+                )
+                return 0
 
-    # 确定性跳过（Hook 2 拦截 / 不存在的 slug / 已撤销拦截）均视为已消费，正常清理 _stage1 防止死循环
-    for f in valid_files:
-        f.unlink(missing_ok=True)
+            for op in ops:
+                action = str(op.get("op") or "").lower()
+                if action == "retire":
+                    slug = str(op.get("slug") or "").strip()
+                    if not slug:
+                        continue
+                    if await retire_note_in_session(
+                        session, uid, slug, record_rejection=False, bump_revision=False
+                    ):
+                        applied += 1
+                    else:
+                        logger.info("Stage2 跳过不存在的 retire slug user=%s slug=%s", uid, slug)
+                elif action in ("add", "update"):
+                    note_type = str(op.get("type") or "profile").lower()
+                    if note_type not in ALLOWED_NOTE_TYPES:
+                        logger.info("Stage2 跳过非法笔记类型 user=%s type=%s", uid, note_type)
+                        continue
+                    title = str(op.get("title") or "").strip()
+                    body = str(op.get("body") or "").strip()
+                    why = str(op.get("why") or "").strip()
+                    how = str(op.get("how_to_apply") or "").strip()
+                    raw_slug = str(op.get("slug") or "").strip() or None
+                    err = validate_note_content(note_type, title, body, why, how)
+                    if err:
+                        logger.info("Stage2 跳过违规候选 user=%s reason=%s", uid, err)
+                        continue
+                    if action == "add":
+                        candidate_slug = make_slug(note_type, title, raw_slug)
+                        if (
+                            candidate_slug in rejected_slugs
+                            or (raw_slug and raw_slug.lower() in rejected_slugs)
+                            or title.lower() in rejected_titles
+                        ):
+                            logger.info(
+                                "Stage2 拦截近期已撤销/删除记忆复活 user=%s slug=%s title=%s",
+                                uid,
+                                candidate_slug,
+                                title,
+                            )
+                            continue
+                    await save_note_in_session(
+                        session,
+                        uid,
+                        note_type=note_type,
+                        title=title,
+                        hook=str(op.get("hook") or "").strip(),
+                        body=body,
+                        why=why,
+                        how_to_apply=how,
+                        slug=raw_slug,
+                        expires=str(op.get("expires") or "").strip() or None,
+                        clear_rejection=False,
+                        bump_revision=False,
+                    )
+                    applied += 1
+
+            await session.execute(
+                delete(CoachStage1Pending).where(
+                    CoachStage1Pending.user_id == uid,
+                    CoachStage1Pending.id.in_(valid_ids),
+                )
+            )
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("Stage2 落盘异常 user=%s", uid)
+        await _mark_stage1_failure(uid, valid_ids, f"apply_error: {exc}")
+        return 0
+
     return applied
 
 
@@ -703,16 +767,16 @@ async def _run_user_lifecycle_pass(
     *,
     llm_caller=_call_json_llm,
 ) -> tuple[int, int, int]:
-    """单用户串行执行：闲置会话 Stage 1 提取 → 用户级 Stage 2 增量整合 → 过期/冷门淡出。"""
+    """单用户串行执行：闲置会话 Stage 1 提取 → 用户级 Stage 2 原子 CAS 整合 → 过期/冷门淡出。"""
     extracted = 0
-    convs = list_conversations(user_id, limit=50)
+    convs = await list_conversations(user_id, limit=50)
     for conv in convs:
-        if _is_conversation_eligible(user_id, conv, now):
+        if await _is_conversation_eligible(user_id, conv, now):
             res = await extract_session_stage1(user_id, conv["id"], llm_caller=llm_caller)
             if res is not None:
                 extracted += 1
     consolidated = await consolidate_user_stage2(user_id, llm_caller=llm_caller)
-    retired = len(await retire_stale_notes(user_id))
+    retired = len(await retire_stale_notes(user_id, now=now))
     return extracted, consolidated, retired
 
 
@@ -723,19 +787,15 @@ async def run_lifecycle_pass(
     llm_caller=_call_json_llm,
     now: datetime | None = None,
 ) -> dict[str, int]:
-    """增量脏集巡检：仅处理已到闲置触发时间的活跃用户（O(活跃脏用户数)），不再全量扫盘。"""
-    users_dir = settings.data_path / "users"
-    if not users_dir.exists():
-        return {"scannedUsers": 0, "extracted": 0, "consolidated": 0, "retired": 0}
-
+    """增量脏集巡检：Redis Fail-Closed + 有界并发 + 单用户分布式锁（NX EX 70）+ 60s 超时熔断。"""
     ref_now = now or utcnow()
     ref_ts = ref_now.timestamp()
-    state = _bootstrap_dirty_users_if_needed(ref_now)
-    ready_user_ids = sorted(
-        int(uid_str)
-        for uid_str, ready_ts in state["users"].items()
-        if float(ready_ts) <= ref_ts and (users_dir / uid_str).is_dir()
-    )
+    try:
+        ready_user_ids = await get_ready_dirty_users(ref_ts, limit=500)
+    except RedisUnavailableError as exc:
+        logger.warning("Redis 不可用，后台增量巡检 Fail-Closed 跳过：%s", exc)
+        return {"scannedUsers": 0, "extracted": 0, "consolidated": 0, "retired": 0}
+
     if not ready_user_ids:
         return {"scannedUsers": 0, "extracted": 0, "consolidated": 0, "retired": 0}
 
@@ -744,39 +804,66 @@ async def run_lifecycle_pass(
         0.01,
         float(user_timeout if user_timeout is not None else settings.memory_user_pass_timeout_seconds),
     )
+    lock_ttl = max(70, int(timeout_sec) + 10)
     sem = asyncio.Semaphore(concurrency)
 
-    async def _guarded_user_pass(uid: int) -> tuple[int, int, int]:
+    async def _guarded_user_pass(uid: int) -> tuple[int, int, int, int]:
         async with sem:
-            epoch_before = _dirty_epoch.get(uid, 0)
+            try:
+                lock_token = await acquire_worker_lock(uid, ttl=lock_ttl)
+            except RedisUnavailableError as exc:
+                logger.warning("Redis 抢锁失败（Fail-Closed）user=%s err=%s", uid, exc)
+                return (0, 0, 0, 0)
+            if lock_token is None:
+                return (0, 0, 0, 0)
+
             failed = False
             cancelled = False
             try:
-                return await asyncio.wait_for(
+                ver_before = await get_dirty_user_ver(uid)
+            except RedisUnavailableError:
+                await release_worker_lock(uid, lock_token)
+                return (0, 0, 0, 0)
+
+            try:
+                ext, cons, ret = await asyncio.wait_for(
                     _run_user_lifecycle_pass(uid, ref_now, llm_caller=llm_caller),
                     timeout=timeout_sec,
                 )
+                return (1, ext, cons, ret)
             except asyncio.TimeoutError:
                 failed = True
                 logger.warning("后台记忆巡检单用户超时熔断 user=%s timeout=%ss", uid, timeout_sec)
-                return (0, 0, 0)
+                return (1, 0, 0, 0)
             except asyncio.CancelledError:
                 cancelled = True
                 raise
             except Exception:
                 failed = True
                 logger.exception("后台记忆生命周期巡检异常 user=%s", uid)
-                return (0, 0, 0)
+                return (1, 0, 0, 0)
             finally:
-                if not cancelled:
-                    _finalize_dirty_user(uid, epoch_before=epoch_before, now=ref_now, failed=failed)
+                try:
+                    if not cancelled:
+                        next_ts = ref_now.timestamp() if failed else await _compute_next_dirty_ready_ts(uid, ref_now)
+                        fresh_ready = ref_now.timestamp() + max(1, settings.memory_idle_minutes) * 60.0
+                        await finalize_dirty_user(
+                            uid,
+                            ver_before=ver_before,
+                            next_ts=next_ts,
+                            fresh_ready_ts=fresh_ready,
+                        )
+                except RedisUnavailableError:
+                    pass
+                finally:
+                    await release_worker_lock(uid, lock_token)
 
     results = await asyncio.gather(*(_guarded_user_pass(uid) for uid in ready_user_ids))
     return {
-        "scannedUsers": len(ready_user_ids),
-        "extracted": sum(r[0] for r in results),
-        "consolidated": sum(r[1] for r in results),
-        "retired": sum(r[2] for r in results),
+        "scannedUsers": sum(r[0] for r in results),
+        "extracted": sum(r[1] for r in results),
+        "consolidated": sum(r[2] for r in results),
+        "retired": sum(r[3] for r in results),
     }
 
 
@@ -785,68 +872,112 @@ async def run_daily_stale_sweep(
     batch_size: int = 100,
     pause_seconds: float = 0.05,
     now: datetime | None = None,
+    use_distributed_lock: bool = True,
 ) -> dict[str, int]:
-    """每日低峰分批冷扫：为长期未上线沉默用户清理过期与超 45 天冷门笔记，批次间主动让出事件循环。"""
-    users_dir = settings.data_path / "users"
-    ref_now = now or utcnow()
-    if not users_dir.exists():
-        return {"scannedUsers": 0, "retired": 0}
+    """每日低峰分批淘汰与清理（索引筛选候选用户 + 单用户小事务 + 终态票据/过期拒绝记录分批清理）。"""
+    lock_token: str | None = None
+    if use_distributed_lock:
+        try:
+            lock_token = await acquire_daily_sweep_lock(ttl=3600)
+        except RedisUnavailableError as exc:
+            logger.warning("Redis 不可用，每日冷扫 Fail-Closed 跳过：%s", exc)
+            return {"scannedUsers": 0, "retired": 0, "cleanedTickets": 0, "cleanedRejected": 0}
+        if lock_token is None:
+            return {"scannedUsers": 0, "retired": 0, "cleanedTickets": 0, "cleanedRejected": 0}
 
-    user_ids = [
-        int(entry.name)
-        for entry in sorted(users_dir.iterdir())
-        if entry.is_dir() and entry.name.isdigit()
-    ]
-    step = max(1, int(batch_size))
-    scanned = 0
-    retired = 0
-    for start in range(0, len(user_ids), step):
-        batch = user_ids[start : start + step]
-        for uid in batch:
-            notes_dir = users_dir / str(uid) / "notes"
-            if not notes_dir.exists() or not any(notes_dir.glob("*.md")):
-                continue
-            scanned += 1
-            try:
-                retired += len(await retire_stale_notes(uid))
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                logger.exception("每日冷门记忆淡出扫描异常 user=%s", uid)
-        if start + step < len(user_ids) and pause_seconds > 0:
-            await asyncio.sleep(pause_seconds)
+    try:
+        ref_now = now or utcnow()
+        ref_date = ref_now.astimezone(timezone.utc).date() if ref_now.tzinfo else ref_now.date()
+        max_lines = max(5, int(settings.memory_index_max_lines))
 
-    with _STATE_LOCK:
-        state = _load_lifecycle_state()
-        state["lastStaleSweepAt"] = ref_now.isoformat().replace("+00:00", "Z")
-        _save_lifecycle_state(state)
-    return {"scannedUsers": scanned, "retired": retired}
+        async with session_scope() as session:
+            # 1. 到期活跃手记候选用户（走 idx_status_expires）
+            expired_uids = (
+                await session.execute(
+                    select(CoachNote.user_id)
+                    .distinct()
+                    .where(
+                        CoachNote.status == "active",
+                        CoachNote.expires_at.is_not(None),
+                        CoachNote.expires_at < ref_date,
+                    )
+                )
+            ).scalars().all()
 
+            # 2. 超 30 条活跃手记候选用户（走覆盖索引 idx_status_user）
+            overflow_uids = (
+                await session.execute(
+                    select(CoachNote.user_id)
+                    .where(CoachNote.status == "active")
+                    .group_by(CoachNote.user_id)
+                    .having(func.count(CoachNote.id) > max_lines)
+                )
+            ).scalars().all()
 
-def _is_stale_sweep_due(now: datetime) -> bool:
-    interval = max(300, int(settings.memory_stale_sweep_interval_seconds))
-    with _STATE_LOCK:
-        state = _load_lifecycle_state()
-    last_dt = _parse_iso(state.get("lastStaleSweepAt"))
-    if last_dt is None:
-        return True
-    return (now - last_dt).total_seconds() >= interval
+        candidate_ids = sorted({int(u) for u in expired_uids} | {int(u) for u in overflow_uids})
+        step = max(1, int(batch_size))
+        scanned = 0
+        retired = 0
+
+        for start in range(0, len(candidate_ids), step):
+            batch = candidate_ids[start : start + step]
+            for uid in batch:
+                scanned += 1
+                try:
+                    retired += len(await retire_stale_notes(uid, now=ref_now))
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    logger.exception("每日冷门记忆淡出单用户异常 user=%s", uid)
+            if start + step < len(candidate_ids) and pause_seconds > 0:
+                await asyncio.sleep(pause_seconds)
+
+        cleaned_tickets = await cleanup_expired_tickets(batch_size=500, retention_days=7)
+        cleaned_rejected = await cleanup_expired_rejected_notes(batch_size=500, retention_days=30)
+        return {
+            "scannedUsers": scanned,
+            "retired": retired,
+            "cleanedTickets": cleaned_tickets,
+            "cleanedRejected": cleaned_rejected,
+        }
+    finally:
+        if lock_token is not None:
+            await release_daily_sweep_lock(lock_token)
 
 
 async def lifecycle_worker_loop() -> None:
-    """随 FastAPI lifespan 启动的轻量后台协程：高频增量脏集巡检 + 每日低峰冷扫。"""
-    interval = max(30, settings.memory_scan_interval_seconds)
-    logger.info("coach memory lifecycle worker started (interval=%ss)", interval)
+    """随 FastAPI lifespan 启动的后台协程：高频脏队列巡检 + 30 分钟 MySQL 扫漏 + 每日低峰冷扫。"""
+    interval = max(30, int(settings.memory_scan_interval_seconds))
+    reconcile_interval = max(60, int(settings.memory_dirty_reconcile_interval_seconds))
+    stale_interval = max(300, int(settings.memory_stale_sweep_interval_seconds))
+    last_reconcile_ts = 0.0
+    last_stale_ts = 0.0
+    logger.info(
+        "coach memory lifecycle worker started (scan=%ss, reconcile=%ss, stale=%ss)",
+        interval,
+        reconcile_interval,
+        stale_interval,
+    )
     while True:
         await asyncio.sleep(interval)
         try:
             now = utcnow()
+            now_ts = now.timestamp()
+
+            if now_ts - last_reconcile_ts >= reconcile_interval:
+                reconciled = await run_mysql_dirty_reconcile(now=now)
+                last_reconcile_ts = now_ts
+                if reconciled:
+                    logger.info("memory mysql dirty reconcile enqueued=%s", reconciled)
+
             stats = await run_lifecycle_pass(now=now)
             if stats.get("extracted") or stats.get("consolidated") or stats.get("retired"):
                 logger.info("memory lifecycle pass stats=%s", stats)
-            if _is_stale_sweep_due(now):
+
+            if now_ts - last_stale_ts >= stale_interval:
                 sweep_stats = await run_daily_stale_sweep(now=now)
-                if sweep_stats.get("retired"):
+                last_stale_ts = now_ts
+                if sweep_stats.get("retired") or sweep_stats.get("cleanedTickets"):
                     logger.info("memory daily stale sweep stats=%s", sweep_stats)
         except asyncio.CancelledError:
             raise

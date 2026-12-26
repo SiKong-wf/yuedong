@@ -22,9 +22,9 @@ async def tool_read_note(identity: UserIdentity, slug: str) -> dict[str, Any]:
     return {"found": True, "note": entry.to_dict()}
 
 
-def tool_search_notes(identity: UserIdentity, query: str) -> dict[str, Any]:
+async def tool_search_notes(identity: UserIdentity, query: str) -> dict[str, Any]:
     """L0 读：跨活跃与已淡出手记按关键词检索。"""
-    results = search_notes(identity.user_id, query, include_retired=True, limit=8)
+    results = await search_notes(identity.user_id, query, include_retired=True, limit=8)
     return {"count": len(results), "notes": results}
 
 
@@ -97,7 +97,7 @@ async def tool_update_plan(
     raw_items = [item for item in (items or []) if isinstance(item, dict)]
 
     # 门禁 1（最高优先）：伤病红线硬拦截，避免出现“先问要不要新增禁用动作”的顺序倒挂
-    health = read_health(identity.user_id)
+    health = await read_health(identity.user_id)
     violation = check_plan_against_health(raw_items, notes, health)
     if violation is not None:
         # 不写盘！把结构化违规报告退回给模型，驱动模型当轮自动替换动作并重调 update_plan

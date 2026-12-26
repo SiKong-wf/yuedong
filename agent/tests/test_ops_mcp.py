@@ -240,20 +240,20 @@ async def test_workspace_inspect_and_memory_retire_dry_run_then_backup():
     assert ws["data"]["memory"]["active_notes_count"] >= 1
     assert "conversations" not in ws["data"]
 
-    # dry_run=True 只预览不改动文件
+    # dry_run=True 只预览不改动库中状态
     dry = memory_retire_note(2, note.slug, dry_run=True, reason="误记清理")
     assert dry["ok"] is True and dry["data"]["dry_run"] is True
-    active_file = settings.data_path / "users" / "2" / "notes" / f"{note.slug}.md"
-    assert active_file.exists()
+    from app.workspace.memory_store import read_note as read_note_db
+    still_active = await read_note_db(2, note.slug, track_usage=False)
+    assert still_active is not None and still_active.status == "active"
 
-    # dry_run=False 写前备份到 retired/.backup/ 并移入 retired/
+    # dry_run=False 记录写前快照并将 coach_note 置为 retired
     done = memory_retire_note(2, note.slug, dry_run=False, reason="误记清理")
     assert done["ok"] is True and done["data"]["executed"] is True
-    assert not active_file.exists()
-    retired_file = settings.data_path / "users" / "2" / "retired" / f"{note.slug}.md"
-    assert retired_file.exists()
-    backups = list((settings.data_path / "users" / "2" / "retired" / ".backup").glob(f"{note.slug}.*.md"))
-    assert len(backups) == 1
+    assert done["data"]["retired_exists"] is True
+    assert done["data"]["backup_snapshot"]["slug"] == note.slug
+    after = await read_note_db(2, note.slug, track_usage=False)
+    assert after is not None and after.status == "retired"
 
     audit_file = audit_log_path()
     assert audit_file.exists()

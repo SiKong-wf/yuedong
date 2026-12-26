@@ -273,7 +273,7 @@ async def test_conversation_compact_manual_http_and_auto_threshold(user_identity
     comp_out = await run_coach_chat(user_identity, "/compact", conversation_id=cid, llm_client=FakeCompactLLM())
     assert comp_out["compacted"] is True
     assert comp_out["folded_count"] == 8
-    updated = get_conversation(user_identity.user_id, cid)
+    updated = await get_conversation(user_identity.user_id, cid)
     assert updated is not None and updated["compactUntilSeq"] == 8
     assert "压缩摘要" in updated["compactSummary"]
 
@@ -284,7 +284,7 @@ async def test_conversation_compact_manual_http_and_auto_threshold(user_identity
     monkeypatch.setattr(settings, "chat_max_context_chars", 2400)
     auto_out = await run_coach_chat(user_identity, "总结下接下来怎么练", conversation_id=cid, llm_client=FakeCompactLLM())
     assert any(n.get("kind") == "context_compacted" for n in auto_out["notices"])
-    updated2 = get_conversation(user_identity.user_id, cid)
+    updated2 = await get_conversation(user_identity.user_id, cid)
     assert updated2 is not None and updated2["compactUntilSeq"] > 8
 
     # 3. HTTP 接口 POST /agent/conversations/{id}/compact

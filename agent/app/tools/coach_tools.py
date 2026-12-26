@@ -65,7 +65,7 @@ async def get_coach_snapshot(
     token = identity.token
     days = max(1, min(int(days or 7), 90))
     now = datetime.now()
-    plan = read_plan(identity.user_id)
+    plan = await read_plan(identity.user_id)
     start = week_start_for(plan, now)
     begin = (now - timedelta(days=days - 1)).replace(hour=0, minute=0, second=0, microsecond=0)
 
@@ -402,7 +402,7 @@ _HEALTH_GUARD_SOURCES = frozenset({
 })
 
 
-def search_knowledge(
+async def search_knowledge(
     query: str,
     limit: int = 3,
     mode: str | None = None,
@@ -425,7 +425,7 @@ def search_knowledge(
         if any(isinstance(c, dict) and c.get("source") in _HEALTH_GUARD_SOURCES for c in chunks):
             from ..workspace.health_store import read_health
 
-            health = read_health(user_id)
+            health = await read_health(user_id)
             forbidden = health.all_forbidden_actions()
             if forbidden:
                 result["userHealthGuard"] = {

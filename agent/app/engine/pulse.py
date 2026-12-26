@@ -10,6 +10,7 @@ from typing import Any
 
 from ..actions.ticket_store import list_pending_tickets
 from ..auth import UserIdentity
+from ..db.redis_client import get_pulse_cache, set_pulse_cache
 from ..gateway_client import GatewayClient, gateway_client
 from ..tools.coach_tools import _extract_today_sport_points, _next_sign_milestone
 from ..workspace.health_store import list_proposals, read_health
@@ -32,11 +33,22 @@ async def build_coach_pulse(
     identity: UserIdentity,
     gw: GatewayClient | None = None,
     now: datetime | None = None,
+    *,
+    force: bool = False,
 ) -> dict[str, Any]:
-    """构建零 Token 动态欢迎页数据：状态摘要 + 智能胶囊 + 待处理提案/确认卡数。"""
+    """构建零 Token 动态欢迎页数据：状态摘要 + 智能胶囊 + 待处理提案/确认卡数。
+
+    Redis `yuedong:coach:pulse:{uid}` 仅做 3 秒 TTL 防连点缓存；传 `force=True`（?force=1）绕过读并刷新缓存；
+    Redis 异常时 Fail-Open 直接实时计算。
+    """
+    if not force:
+        cached = await get_pulse_cache(identity.user_id)
+        if cached is not None:
+            return cached
+
     client = gw or gateway_client
     ref_now = now or datetime.now()
-    plan = read_plan(identity.user_id)
+    plan = await read_plan(identity.user_id)
 
     results = await asyncio.gather(
         client.get("/api/points/today", identity.token),
@@ -63,9 +75,11 @@ async def build_coach_pulse(
 
     records = rec_page.get("list") if isinstance(rec_page.get("list"), list) else []
     plan_progress = reconcile_plan_with_records(plan, records, now=ref_now)
-    health = read_health(identity.user_id)
-    pending_proposals = list_proposals(identity.user_id, only_pending=True)
-    pending_tickets = list_pending_tickets(identity.user_id)
+    health, pending_proposals, pending_tickets = await asyncio.gather(
+        read_health(identity.user_id),
+        list_proposals(identity.user_id, only_pending=True),
+        list_pending_tickets(identity.user_id),
+    )
     unpaid_orders = unpaid_page.get("list") if isinstance(unpaid_page.get("list"), list) else []
 
     capsules: list[dict[str, str]] = []
@@ -151,7 +165,7 @@ async def build_coach_pulse(
 
     display_name = str(me_info.get("nickname") or "").strip() or identity.username or "运动伙伴"
 
-    return {
+    payload = {
         "greeting": f"你好，{display_name}",
         "todaySportPoints": sport_pts,
         "dailyCap": daily_cap,
@@ -166,3 +180,5 @@ async def build_coach_pulse(
         "pendingTickets": len(pending_tickets),
         "capsules": capsules[:5],
     }
+    await set_pulse_cache(identity.user_id, payload)
+    return payload

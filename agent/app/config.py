@@ -1,6 +1,7 @@
 """集中配置：从 agent/.env 读取，兼容旧环境变量名。"""
 
 from pathlib import Path
+from urllib.parse import quote_plus
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -27,7 +28,28 @@ class Settings(BaseSettings):
     gateway_max_connections: int = 200
     gateway_max_keepalive_connections: int = 50
 
-    # 文件记忆与静态知识路径
+    # MySQL 8 无状态存储配置（独立库 yuedong_coach，刻意不继承旧 .env 中的 MYSQL_DATABASE=yuedong_agent）
+    coach_mysql_url: str = ""
+    mysql_host: str = "127.0.0.1"
+    mysql_port: int = 3306
+    mysql_user: str = "root"
+    mysql_password: str = ""
+    coach_mysql_database: str = "yuedong_coach"
+    mysql_pool_size: int = 10
+    mysql_max_overflow: int = 20
+    mysql_pool_recycle: int = 1800
+    mysql_pool_timeout: float = 10.0
+
+    # Redis 7 协调层配置（仅用于锁/脏队列/配额/3s 脉搏防连点，严禁缓存 health/plan/note）
+    coach_redis_url: str = ""
+    redis_host: str = "127.0.0.1"
+    redis_port: int = 6379
+    redis_password: str = ""
+    redis_db: int = 0
+    redis_key_prefix: str = "yuedong:coach"
+    redis_socket_timeout: float = 2.0
+
+    # 静态知识路径与遗留数据/日志路径（agent/knowledge/*.md 继续随代码打包做纯内存混合 RAG）
     data_dir: str = "coach_data"
     knowledge_dir: str = "knowledge"
     # RAG P0：去词典诚实基线实测 hybrid_rerank(无概念词典) 最优（68 题 R@1 92.6%），故默认用 hybrid_rerank
@@ -49,8 +71,10 @@ class Settings(BaseSettings):
     rag_api_timeout_sec: float = 4.0
     rag_cache_dir: str = "rag_cache"
 
-    # Trace v1 配置
+    # Trace v1 配置（默认 stdout 脱盘结构化 JSON，可选 file/both 写独立日志目录，绝不写核心 MySQL）
     trace_enabled: bool = True
+    trace_sink: str = "stdout"  # stdout | file | both
+    trace_log_dir: str = ""
     trace_max_preview_chars: int = 200
 
     # 对话与工具循环控制
@@ -68,16 +92,47 @@ class Settings(BaseSettings):
     memory_retire_unused_days: int = 45
     memory_worker_enabled: bool = True
     memory_scan_interval_seconds: int = 300
+    memory_dirty_reconcile_interval_seconds: int = 1800
     memory_stale_sweep_interval_seconds: int = 86400
     memory_worker_max_concurrency: int = 4
     memory_user_pass_timeout_seconds: float = 60.0
     memory_daily_max_extractions_per_user: int = 10
     action_ticket_ttl_seconds: int = 900
+    pulse_cache_ttl_seconds: int = 3
+
+    # 优雅停机排水配置：draining=True -> /agent/health 返 503 -> 预摘流宽限期 -> 等在途 SSE 收尾 -> 关池
+    shutdown_pre_drain_seconds: float = 20.0
+    shutdown_stream_drain_timeout_seconds: float = 60.0
+
+    @property
+    def resolved_mysql_url(self) -> str:
+        if self.coach_mysql_url.strip():
+            return self.coach_mysql_url.strip()
+        user = quote_plus(self.mysql_user)
+        pwd = quote_plus(self.mysql_password)
+        auth = f"{user}:{pwd}" if self.mysql_password else user
+        return f"mysql+aiomysql://{auth}@{self.mysql_host}:{self.mysql_port}/{self.coach_mysql_database}?charset=utf8mb4"
+
+    @property
+    def resolved_redis_url(self) -> str:
+        if self.coach_redis_url.strip():
+            return self.coach_redis_url.strip()
+        if self.redis_password:
+            pwd = quote_plus(self.redis_password)
+            return f"redis://:{pwd}@{self.redis_host}:{self.redis_port}/{self.redis_db}"
+        return f"redis://{self.redis_host}:{self.redis_port}/{self.redis_db}"
 
     @property
     def data_path(self) -> Path:
         path = Path(self.data_dir)
         return path if path.is_absolute() else BASE_DIR / path
+
+    @property
+    def trace_log_path(self) -> Path:
+        if self.trace_log_dir.strip():
+            path = Path(self.trace_log_dir.strip())
+            return path if path.is_absolute() else BASE_DIR / path
+        return self.data_path / "traces"
 
     @property
     def knowledge_path(self) -> Path:

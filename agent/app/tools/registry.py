@@ -408,7 +408,7 @@ async def dispatch_tool(
             )
         elif name == "search_knowledge":
             _rag_start = time.perf_counter()
-            data = search_knowledge(
+            data = await search_knowledge(
                 str(args.get("query") or ""),
                 user_id=identity.user_id,
                 incognito=incognito,
@@ -419,7 +419,7 @@ async def dispatch_tool(
         elif name == "read_note":
             data = await tool_read_note(identity, str(args.get("slug") or ""))
         elif name == "search_notes":
-            data = tool_search_notes(identity, str(args.get("query") or ""))
+            data = await tool_search_notes(identity, str(args.get("query") or ""))
         elif name == "save_note":
             data, notice = await tool_save_note(
                 identity,

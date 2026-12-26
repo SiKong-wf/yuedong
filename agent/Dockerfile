@@ -7,13 +7,15 @@ COPY pyproject.toml uv.lock ./
 RUN uv sync --frozen --no-dev --no-install-project --no-cache
 ENV PATH="/app/.venv/bin:$PATH" TZ=Asia/Shanghai
 
+COPY alembic.ini ./
+COPY alembic ./alembic
 COPY app ./app
 COPY knowledge ./knowledge
 
-ENV DATA_DIR=/data/coach_data \
-    KNOWLEDGE_DIR=/app/knowledge \
+ENV KNOWLEDGE_DIR=/app/knowledge \
+    TRACE_SINK=stdout \
     PYTHONUNBUFFERED=1
 
 EXPOSE 8090
 
-CMD ["python", "-m", "uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8090"]
+CMD ["python", "-m", "app.server"]

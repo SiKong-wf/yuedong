@@ -100,7 +100,7 @@ async def test_orchestrator_persists_candidates_and_injects_tail_hint(user_ident
     r1 = await run_coach_chat(user_identity, "帮我看一下跑鞋", llm_client=llm, gw=gw)
     conv_id = r1["conversation_id"]
 
-    conv = get_conversation(user_identity.user_id, conv_id)
+    conv = await get_conversation(user_identity.user_id, conv_id)
     assert conv is not None
     assert conv["taskState"]["activeDomain"] == "shop"
     assert [c["productId"] for c in conv["taskState"]["candidates"]] == [101, 102]
@@ -114,9 +114,9 @@ async def test_orchestrator_persists_candidates_and_injects_tail_hint(user_ident
     assert "productId=102" in turn2_req["messages"][-1]["content"]
 
 
-def test_hybrid_rag_outperforms_legacy_bigram_and_returns_citations():
+async def test_hybrid_rag_outperforms_legacy_bigram_and_returns_citations():
     """验证混合 RAG 返回结构化引用来源，并在口语同义改写查询上显著优于旧字符匹配。"""
-    res = search_knowledge("打球把脚崴了肿起来能不能马上热敷揉一揉", limit=3, mode="hybrid_rerank")
+    res = await search_knowledge("打球把脚崴了肿起来能不能马上热敷揉一揉", limit=3, mode="hybrid_rerank")
     assert res["mode"] == "hybrid_rerank"
     assert len(res["chunks"]) >= 1
     top = res["chunks"][0]

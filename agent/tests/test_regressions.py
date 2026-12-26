@@ -1,5 +1,8 @@
 import pytest
+from sqlalchemy import select
 from app.actions.ticket_store import create_ticket, confirm_or_cancel_ticket
+from app.db.engine import session_scope
+from app.db.models import CoachStage1Pending
 from app.gateway_client import GatewayError
 from app.tools.coach_tools import get_coach_snapshot, get_leaderboard_gap
 from app.tools.registry import dispatch_tool
@@ -8,7 +11,6 @@ from app.workspace.conv_store import append_message, create_conversation, set_in
 from app.workspace.lifecycle import extract_session_stage1, consolidate_user_stage2
 from app.workspace.memory_store import get_extract_watermark
 from app.workspace.plan_store import save_plan, read_plan
-from app.workspace.sandbox import safe_join
 from conftest import FakeGatewayClient
 
 async def test_retry_after_partial_write(user_identity):
@@ -61,7 +63,7 @@ async def test_memory_batch_keeps_start(user_identity):
         captured.append(prompt)
         return {"candidates":[],"health_signals":[],"session_summary":"hello"}
     await extract_session_stage1(uid,cid,llm_caller=extract)
-    assert "turn-0" in captured[0] or get_extract_watermark(uid,cid) < 1
+    assert "turn-0" in captured[0] or await get_extract_watermark(uid,cid) < 1
 
 async def test_empty_result_keeps_pending_batch(user_identity):
     uid = user_identity.user_id
@@ -73,14 +75,23 @@ async def test_empty_result_keeps_pending_batch(user_identity):
         return {}
     await extract_session_stage1(uid,cid,llm_caller=extract)
     await consolidate_user_stage2(uid,llm_caller=invalid)
-    assert safe_join(uid, "_stage1", f"{cid}.json").exists()
+    async with session_scope() as session:
+        pending = (
+            await session.execute(
+                select(CoachStage1Pending).where(
+                    CoachStage1Pending.user_id == uid,
+                    CoachStage1Pending.conv_id == cid,
+                )
+            )
+        ).scalar_one_or_none()
+    assert pending is not None
 
 async def test_plan_notes_round_trip(user_identity):
     uid = user_identity.user_id
     await save_plan(uid, title="Track", notes="example", items=[{"sport":"run","day":"Mon"}])
-    first = read_plan(uid)
+    first = await read_plan(uid)
     await save_plan(uid, title="Track", notes=first.notes, items=[{"sport":"run","day":"Mon"}])
-    assert read_plan(uid).notes == "example"
+    assert (await read_plan(uid)).notes == "example"
 
 async def test_gap_unranked(user_identity):
     gw = FakeGatewayClient({("GET", "/api/boards/total"): {"myRank":0,"myPoints":0,"list":[{"rank":1,"points":20}]}})
