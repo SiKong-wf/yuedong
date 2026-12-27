@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from app.config import settings
@@ -13,10 +14,11 @@ from app.rag.retriever import get_retriever
 
 
 def _sample_trace(trace_id: str, **overrides) -> dict:
+    recent_iso = (datetime.now(timezone.utc) - timedelta(hours=1)).replace(microsecond=0).isoformat().replace("+00:00", "Z")
     row = {
         "schema_ver": 1,
         "trace_id": trace_id,
-        "created_at": "2026-12-20T02:00:00Z",
+        "created_at": recent_iso,
         "user_id": 2,
         "conv_id": "conv-1",
         "user_seq": 1,
@@ -48,7 +50,8 @@ def _sample_trace(trace_id: str, **overrides) -> dict:
 def _write_traces(rows: list[dict]) -> None:
     tdir = settings.data_path / "traces"
     tdir.mkdir(parents=True, exist_ok=True)
-    with open(tdir / "2026-12-20.jsonl", "w", encoding="utf-8") as fh:
+    day = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    with open(tdir / f"{day}.jsonl", "w", encoding="utf-8") as fh:
         for row in rows:
             fh.write(json.dumps(row, ensure_ascii=False) + "\n")
 
@@ -84,7 +87,11 @@ def test_quality_report_and_search_filters():
         "tr_refuse",
         rag=[{"query": "写爬虫", "mode": "hybrid_rerank", "backend": "none", "should_refuse": True, "confidence": 0.12, "threshold": 0.34, "hits": []}],
     )
-    _write_traces([slow, blocked, refused])
+    stale = _sample_trace(
+        "tr_stale_out_of_window",
+        created_at=(datetime.now(timezone.utc) - timedelta(days=10)).replace(microsecond=0).isoformat().replace("+00:00", "Z"),
+    )
+    _write_traces([slow, blocked, refused, stale])
 
     rep = coach_quality_report(days=7)
     assert rep["ok"] is True
