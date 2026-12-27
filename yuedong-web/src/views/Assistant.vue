@@ -30,7 +30,7 @@
         <el-tooltip content="开启后本会话不读取也不写入你的个人健康档案、课表与手记，适合帮亲友咨询" placement="bottom">
           <el-switch
             v-model="incognitoMode"
-            :disabled="loading || loadingMessages || switchingMode || compacting"
+            :disabled="loading || loadingMessages || switchingMode || compacting || pendingQueue.length > 0"
             size="small"
             inline-prompt
             active-text="无痕"
@@ -254,6 +254,45 @@
               </div>
             </div>
           </div>
+
+          <!-- 本地 FIFO 排队中的待发消息：上一轮生成期间允许继续提问 -->
+          <div v-for="(item, qi) in pendingQueue" :key="item.id" class="message-row user is-queued">
+            <div class="msg-body">
+              <div class="queue-meta">
+                <span :class="['queue-pill', { 'is-paused': queuePaused }]">
+                  {{ queuePaused ? `已暂停排队 · 第 ${qi + 1} 位` : `排队中 · 第 ${qi + 1} 位` }}
+                </span>
+                <template v-if="editingQueueId !== item.id">
+                  <button
+                    v-if="queuePaused && !loading && qi === 0"
+                    type="button"
+                    class="queue-op is-primary"
+                    @click="resumePendingQueue"
+                  >
+                    继续发送
+                  </button>
+                  <button type="button" class="queue-op" @click="startEditQueued(item)">编辑</button>
+                  <button type="button" class="queue-op is-danger" @click="cancelQueued(item.id)">取消</button>
+                </template>
+              </div>
+              <div class="bubble queued-bubble">
+                <template v-if="editingQueueId === item.id">
+                  <el-input
+                    v-model="editingQueueText"
+                    type="textarea"
+                    :rows="2"
+                    resize="none"
+                    @keyup.ctrl.enter="saveEditQueued(item.id)"
+                  />
+                  <div class="queue-edit-actions">
+                    <el-button size="small" type="success" @click="saveEditQueued(item.id)">保存</el-button>
+                    <el-button size="small" @click="cancelEditQueued">放弃</el-button>
+                  </div>
+                </template>
+                <div v-else class="bubble-content" v-html="renderMarkdown(item.text)"></div>
+              </div>
+            </div>
+          </div>
         </div>
 
         <div class="composer">
@@ -265,10 +304,19 @@
             placeholder="试试说：刚夜跑了 40 分钟帮我打卡 / 这周怎么冲进前十 / 膝盖不舒服推荐款护膝"
             @keyup.ctrl.enter="send"
           />
-          <el-button type="success" :loading="loading" @click="send">发送</el-button>
+          <div class="composer-actions">
+            <el-button v-if="loading" type="danger" plain @click="stopCurrentGeneration">停止</el-button>
+            <el-button
+              type="success"
+              :disabled="!input.trim() || switchingMode || loadingMessages || compacting"
+              @click="send"
+            >
+              {{ sendButtonLabel }}
+            </el-button>
+          </div>
         </div>
         <div class="hint">
-          Ctrl + Enter 发送 · 打卡/删记录/下单/改伤病红线均会弹出确认卡，经你点击后才会生效。
+          Ctrl + Enter 发送 · 上一轮回复中可继续提问并自动显示「排队中」（支持编辑或取消）；敏感操作均会弹出确认卡。
         </div>
       </div>
     </div>
@@ -495,6 +543,18 @@ let viewVersion = 0
 const switchingMode = ref(false)
 const compacting = ref(false)
 
+// 本地 FIFO 排队队列：上一轮锁未释放/流式生成中继续提问时进入排队，按序派发
+const MAX_PENDING_QUEUE = 5
+const pendingQueue = ref([])
+const queuePaused = ref(false)
+const editingQueueId = ref(null)
+const editingQueueText = ref('')
+
+const sendButtonLabel = computed(() => {
+  if (!loading.value) return '发送'
+  return pendingQueue.value.length > 0 ? `加入排队 (${pendingQueue.value.length})` : '加入排队'
+})
+
 const activeConv = computed(() => conversations.value.find((c) => c.id === activeId.value) || null)
 const activeCompactUntilSeq = computed(() => Number(activeConv.value?.compactUntilSeq || 0))
 const canCompact = computed(
@@ -502,6 +562,7 @@ const canCompact = computed(
     Boolean(activeId.value) &&
     messages.value.length > 4 &&
     !loading.value &&
+    pendingQueue.value.length === 0 &&
     !loadingMessages.value &&
     !switchingMode.value &&
     !compacting.value
@@ -574,6 +635,7 @@ function statusLabel(msg, index) {
     const tool = activeToolName.value ? ` · ${activeToolName.value}` : ''
     return `思考中 ${formatDuration(liveElapsedMs.value) || '0s'}${tool}`
   }
+  if (msg.status === 'timeout') return '已超时'
   if (msg.status === 'error') return '生成失败'
   if (msg.status === 'aborted') return '已中断'
   const duration = formatDuration(msg.elapsedMs)
@@ -684,7 +746,14 @@ async function loadConversations() {
   }
 }
 
-function abortStream() {
+function clearPendingQueue() {
+  pendingQueue.value = []
+  queuePaused.value = false
+  editingQueueId.value = null
+  editingQueueText.value = ''
+}
+
+function abortStream({ clearQueue = true } = {}) {
   viewVersion++
   if (controller) {
     controller.abort()
@@ -693,6 +762,64 @@ function abortStream() {
   stopElapsedTimer()
   loading.value = false
   activeToolName.value = ''
+  if (clearQueue) {
+    clearPendingQueue()
+  }
+}
+
+function stopCurrentGeneration() {
+  if (!loading.value) return
+  const lastMsg = messages.value[messages.value.length - 1]
+  abortStream({ clearQueue: false })
+  if (lastMsg && lastMsg.role === 'assistant' && !lastMsg.status) {
+    lastMsg.status = 'aborted'
+    if (!lastMsg.content) lastMsg.content = '（本次回答已中断）'
+  }
+  if (pendingQueue.value.length > 0) {
+    queuePaused.value = true
+    ElMessage.info('已停止当前回复，排队中的消息已暂停，可点击「继续发送」或取消')
+  }
+}
+
+function startEditQueued(item) {
+  editingQueueId.value = item.id
+  editingQueueText.value = item.text
+}
+
+function cancelEditQueued() {
+  editingQueueId.value = null
+  editingQueueText.value = ''
+}
+
+function saveEditQueued(id) {
+  const cleaned = editingQueueText.value.trim()
+  if (!cleaned) {
+    ElMessage.warning('排队消息内容不能为空')
+    return
+  }
+  const target = pendingQueue.value.find((q) => q.id === id)
+  if (target) target.text = cleaned
+  cancelEditQueued()
+}
+
+function cancelQueued(id) {
+  pendingQueue.value = pendingQueue.value.filter((q) => q.id !== id)
+  if (editingQueueId.value === id) cancelEditQueued()
+  if (!pendingQueue.value.length) queuePaused.value = false
+}
+
+function resumePendingQueue() {
+  if (loading.value || !pendingQueue.value.length) return
+  queuePaused.value = false
+  drainNextQueued()
+}
+
+function drainNextQueued() {
+  if (loading.value || queuePaused.value || !pendingQueue.value.length) return
+  const nextItem = pendingQueue.value.shift()
+  if (!nextItem) return
+  if (editingQueueId.value === nextItem.id) cancelEditQueued()
+  dispatchMessage(nextItem.text, nextItem.clientMessageId)
 }
 
 function newChat(incognito = false) {
@@ -832,11 +959,36 @@ function ask(promptText) {
 
 async function send() {
   const text = input.value.trim()
-  if (!text || loading.value || switchingMode.value || loadingMessages.value || compacting.value) return
-  const version = viewVersion
+  if (!text || switchingMode.value || loadingMessages.value || compacting.value) return
+
+  // 上一轮尚未结束（锁未释放）时，进入前端 FIFO 排队队列并展示「排队中」
+  if (loading.value) {
+    if (pendingQueue.value.length >= MAX_PENDING_QUEUE) {
+      ElMessage.warning(`最多同时排队 ${MAX_PENDING_QUEUE} 条消息，请稍候再发送`)
+      return
+    }
+    const cmid = crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}-${Math.random().toString(16).slice(2, 8)}`
+    pendingQueue.value.push({
+      id: cmid,
+      text,
+      clientMessageId: cmid,
+      createdAt: new Date().toISOString()
+    })
+    queuePaused.value = false
+    input.value = ''
+    await scrollBottom()
+    return
+  }
+
   input.value = ''
+  await dispatchMessage(text)
+}
+
+async function dispatchMessage(text, presetClientMessageId = null) {
+  const version = viewVersion
   loading.value = true
   activeToolName.value = ''
+  let hitConversationBusy = false
 
   messages.value.push({ role: 'user', content: text, createdAt: new Date().toISOString() })
   const assistantMsg = {
@@ -858,6 +1010,7 @@ async function send() {
 
   if (version !== viewVersion) return
   controller = new AbortController()
+  const clientMessageId = presetClientMessageId || (crypto.randomUUID ? crypto.randomUUID() : String(Date.now()))
   try {
     const response = await agentFetch('/agent/chat/stream', {
       method: 'POST',
@@ -867,7 +1020,7 @@ async function send() {
         message: text,
         conversation_id: activeId.value,
         incognito: incognitoMode.value,
-        client_message_id: crypto.randomUUID ? crypto.randomUUID() : String(Date.now())
+        client_message_id: clientMessageId
       })
     })
     if (!response.ok || !response.body) {
@@ -878,7 +1031,9 @@ async function send() {
       } catch {
         // 非 JSON 错误响应时保留默认 HTTP 状态提示
       }
-      throw new Error(detail)
+      const httpErr = new Error(detail)
+      if (response.status === 409) httpErr.code = 'CONVERSATION_BUSY'
+      throw httpErr
     }
 
     const reader = response.body.getReader()
@@ -937,19 +1092,35 @@ async function send() {
           if (data.conversation_id) activeId.value = data.conversation_id
           await scrollBottom()
         } else if (eventName === 'error') {
-          throw new Error(data.message || '教练回答出错')
+          const streamErr = new Error(data.message || '教练回答出错')
+          if (data.code) streamErr.code = data.code
+          throw streamErr
         }
       }
     }
     await Promise.all([loadConversations(), loadPulse()])
   } catch (e) {
     if (version !== viewVersion) return
-    if (e.name !== 'AbortError') {
+    if (e.name === 'AbortError') {
+      reactiveAssistant.status = 'aborted'
+    } else if (e.code === 'TURN_TIMEOUT') {
+      const tip = e.message || '本轮回复已超时，请稍后重试。'
+      reactiveAssistant.content = reactiveAssistant.content
+        ? `${reactiveAssistant.content}\n\n（${tip}）`
+        : tip
+      reactiveAssistant.status = 'timeout'
+      ElMessage.warning(tip)
+    } else if (e.code === 'CONVERSATION_BUSY') {
+      hitConversationBusy = true
+      const busyTip = '当前会话正在其他窗口生成回复，请稍后再试'
+      reactiveAssistant.content = reactiveAssistant.content || busyTip
+      reactiveAssistant.status = 'error'
+      if (pendingQueue.value.length > 0) queuePaused.value = true
+      ElMessage.warning(busyTip)
+    } else {
       reactiveAssistant.content = reactiveAssistant.content || `调用失败：${e.message}`
       reactiveAssistant.status = 'error'
       ElMessage.error(e.message)
-    } else {
-      reactiveAssistant.status = 'aborted'
     }
   } finally {
     if (version === viewVersion) {
@@ -957,6 +1128,12 @@ async function send() {
       loading.value = false
       activeToolName.value = ''
       controller = null
+      if (!hitConversationBusy && !queuePaused.value && pendingQueue.value.length > 0) {
+        await nextTick()
+        if (version === viewVersion && !loading.value && !queuePaused.value) {
+          drainNextQueued()
+        }
+      }
     }
   }
 }
@@ -1822,9 +1999,77 @@ onMounted(() => {
   flex: 1;
 }
 
-.composer .el-button {
-  align-self: flex-end;
+.composer-actions {
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+}
+
+.composer-actions .el-button {
   min-height: 46px;
+}
+
+.message-row.user.is-queued {
+  margin-bottom: 18px;
+}
+
+.queue-meta {
+  display: flex;
+  justify-content: flex-end;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 5px;
+}
+
+.queue-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--color-accent-soft);
+  color: var(--color-accent-dark);
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+.queue-pill.is-paused {
+  background: #f1f5f9;
+  color: #475569;
+}
+
+.queue-op {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--color-muted);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.queue-op:hover {
+  color: var(--color-primary);
+}
+
+.queue-op.is-primary {
+  color: var(--color-primary);
+  font-weight: 600;
+}
+
+.queue-op.is-danger:hover {
+  color: #dc2626;
+}
+
+.message-row.user .bubble.queued-bubble {
+  background: var(--color-primary-soft);
+  color: var(--color-primary-deep);
+  border: 1px dashed var(--color-border-strong);
+}
+
+.queue-edit-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 6px;
+  margin-top: 8px;
 }
 
 .hint {
