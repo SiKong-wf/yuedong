@@ -51,6 +51,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * 数据会残留。这里改为每个用例前后按固定 userId 精确清理；使用独立 userId 与 2099 年日期避免污染真实统计。
  */
 @SpringBootTest(properties = {
+        "spring.cloud.nacos.discovery.enabled=false",
         // 让「日上限」断言可预测：20 条记录抢 10 分
         "yuedong.points.sport.daily-cap=10",
         // 测试期间不消费真实队列，避免把线上消息吃掉

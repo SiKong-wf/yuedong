@@ -1,0 +1,31 @@
+name: web-ci
+
+on:
+  push:
+    paths:
+      - "yuedong-web/**"
+      - ".github/workflows/web-ci.yml"
+  pull_request:
+    paths:
+      - "yuedong-web/**"
+      - ".github/workflows/web-ci.yml"
+
+jobs:
+  test-and-build:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: yuedong-web
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: yuedong-web/package-lock.json
+      - name: Install dependencies
+        run: npm ci
+      - name: Tests
+        run: npm test
+      - name: Build
+        run: npm run build

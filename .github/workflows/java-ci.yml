@@ -1,0 +1,89 @@
+name: java-ci
+
+on:
+  push:
+    paths:
+      - "pom.xml"
+      - "yuedong-common/**"
+      - "yuedong-api/**"
+      - "yuedong-gateway/**"
+      - "yuedong-user/**"
+      - "yuedong-sport/**"
+      - "yuedong-points/**"
+      - "yuedong-product/**"
+      - "docs/sql/yuedong-schema.sql"
+      - ".github/workflows/java-ci.yml"
+  pull_request:
+    paths:
+      - "pom.xml"
+      - "yuedong-common/**"
+      - "yuedong-api/**"
+      - "yuedong-gateway/**"
+      - "yuedong-user/**"
+      - "yuedong-sport/**"
+      - "yuedong-points/**"
+      - "yuedong-product/**"
+      - "docs/sql/yuedong-schema.sql"
+      - ".github/workflows/java-ci.yml"
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      mysql:
+        image: mysql:8.0
+        env:
+          MYSQL_ALLOW_EMPTY_PASSWORD: "yes"
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -u root --silent"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=30
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd="redis-cli ping"
+          --health-interval=5s
+          --health-timeout=3s
+          --health-retries=10
+      rabbitmq:
+        image: rabbitmq:3-alpine
+        ports:
+          - 5672:5672
+        options: >-
+          --health-cmd="rabbitmq-diagnostics -q ping"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: maven
+      - name: Initialize MySQL schemas
+        run: |
+          command -v mysql >/dev/null || (sudo apt-get update -qq && sudo apt-get install -y -qq mysql-client)
+          mysql -h 127.0.0.1 -P 3306 -u root --default-character-set=utf8mb4 < docs/sql/yuedong-schema.sql
+      - name: Test all modules
+        env:
+          MYSQL_HOST: 127.0.0.1
+          MYSQL_PORT: "3306"
+          MYSQL_USERNAME: root
+          MYSQL_PASSWORD: ""
+          REDIS_HOST: 127.0.0.1
+          REDIS_PORT: "6379"
+          REDIS_PASSWORD: ""
+          RABBITMQ_HOST: 127.0.0.1
+          RABBITMQ_PORT: "5672"
+          RABBITMQ_USERNAME: guest
+          RABBITMQ_PASSWORD: guest
+          YD_INTEGRATION: "true"
+          YD_REDIS_INTEGRATION: "true"
+          YUEDONG_PURCHASE_TOKEN_SECRET: ${{ secrets.CI_PURCHASE_TOKEN_SECRET || 'ci-ephemeral-purchase-token-secret-2026' }}
+        run: mvn -B test -Dspring.cloud.nacos.discovery.enabled=false
