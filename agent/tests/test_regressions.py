@@ -53,6 +53,111 @@ async def test_switch_to_normal_does_not_reprocess_old_turns(user_identity):
     await extract_session_stage1(uid,cid,llm_caller=extract)
     assert "private-one" not in captured[0]
 
+
+async def test_normal_incognito_normal_preserves_normal_context_and_isolates_private(user_identity):
+    from app.engine.context_builder import build_messages
+    from app.workspace.conv_store import get_conversation
+
+    uid = user_identity.user_id
+    cid = (await create_conversation(uid, incognito=False))["id"]
+    await append_message(uid, cid, role="user", content="normal-before-1")
+    await append_message(uid, cid, role="assistant", content="normal-before-2")
+
+    # 切入无痕：只看本次无痕消息，屏蔽先前普通消息
+    conv_inc1 = await set_incognito(uid, cid, True)
+    assert conv_inc1 is not None
+    await append_message(uid, cid, role="user", content="secret-round1-u")
+    await append_message(uid, cid, role="assistant", content="secret-round1-a")
+    msgs_inc1 = await build_messages(uid, conv_inc1, "secret-round1-next")
+    joined_inc1 = "\n".join(m["content"] for m in msgs_inc1)
+    assert "secret-round1-u" in joined_inc1
+    assert "secret-round1-a" in joined_inc1
+    assert "normal-before-1" not in joined_inc1
+    assert "normal-before-2" not in joined_inc1
+
+    # 切回普通：保留先前普通消息，挖掉中间无痕消息
+    conv_norm = await set_incognito(uid, cid, False)
+    assert conv_norm is not None
+    await append_message(uid, cid, role="user", content="normal-after-1")
+    msgs_norm = await build_messages(uid, conv_norm, "normal-after-1")
+    joined_norm = "\n".join(m["content"] for m in msgs_norm)
+    assert "normal-before-1" in joined_norm
+    assert "normal-before-2" in joined_norm
+    assert "normal-after-1" in joined_norm
+    assert "secret-round1-u" not in joined_norm
+    assert "secret-round1-a" not in joined_norm
+
+    # 再次切入无痕：屏蔽普通消息以及上一次无痕消息
+    conv_inc2 = await set_incognito(uid, cid, True)
+    assert conv_inc2 is not None
+    await append_message(uid, cid, role="user", content="secret-round2-u")
+    msgs_inc2 = await build_messages(uid, conv_inc2, "secret-round2-u")
+    joined_inc2 = "\n".join(m["content"] for m in msgs_inc2)
+    assert "secret-round2-u" in joined_inc2
+    assert "secret-round1-u" not in joined_inc2
+    assert "normal-before-1" not in joined_inc2
+    assert "normal-after-1" not in joined_inc2
+
+    # 切回普通后后台记忆提取：保留前后全部普通消息，精准排除所有无痕消息
+    await set_incognito(uid, cid, False)
+    captured = []
+
+    async def extract(system, prompt, size):
+        captured.append(prompt)
+        return {"candidates": [], "health_signals": [], "session_summary": "ok"}
+
+    await extract_session_stage1(uid, cid, llm_caller=extract)
+    assert len(captured) == 1
+    assert "normal-before-1" in captured[0]
+    assert "normal-after-1" in captured[0]
+    assert "secret-round1-u" not in captured[0]
+    assert "secret-round2-u" not in captured[0]
+    conv_latest = await get_conversation(uid, cid)
+    assert conv_latest is not None and "legacyPrivateUntil" not in conv_latest
+
+
+async def test_compact_skips_incognito_and_preserves_summary_across_toggle(user_identity):
+    from app.engine.compactor import compact_conversation, should_auto_compact
+    from app.engine.context_builder import build_messages
+    from app.workspace.conv_store import get_conversation
+
+    uid = user_identity.user_id
+    cid = (await create_conversation(uid, incognito=False))["id"]
+    for i in range(6):
+        role = "user" if i % 2 == 0 else "assistant"
+        await append_message(uid, cid, role=role, content=f"普通训练记录-{i}")
+
+    res1 = await compact_conversation(uid, cid, keep_recent=2)
+    assert res1["compacted"] is True
+    assert res1["compactUntilSeq"] == 4
+
+    # 切入无痕：不暴露普通摘要、禁止落盘压缩
+    conv_inc = await set_incognito(uid, cid, True)
+    assert conv_inc is not None
+    assert await should_auto_compact(uid, conv_inc) is False
+    for i in range(6):
+        role = "user" if i % 2 == 0 else "assistant"
+        await append_message(uid, cid, role=role, content=f"无痕隐私内容-{i}")
+    res_inc = await compact_conversation(uid, cid, keep_recent=2)
+    assert res_inc["compacted"] is False
+    msgs_inc = await build_messages(uid, conv_inc, "无痕继续问")
+    joined_inc = "\n".join(m["content"] for m in msgs_inc)
+    assert "普通训练记录" not in joined_inc
+
+    # 切回普通：原摘要完好保留，后续压缩仅折叠普通消息、绝不混入无痕内容
+    conv_norm = await set_incognito(uid, cid, False)
+    assert conv_norm is not None
+    assert conv_norm["compactUntilSeq"] == 4
+    assert "普通训练记录-0" in conv_norm["compactSummary"]
+    for i in range(4):
+        role = "user" if i % 2 == 0 else "assistant"
+        await append_message(uid, cid, role=role, content=f"后续普通记录-{i}")
+    res2 = await compact_conversation(uid, cid, keep_recent=2)
+    assert res2["compacted"] is True
+    assert "无痕隐私内容" not in res2["summary"]
+    conv_after = await get_conversation(uid, cid)
+    assert conv_after is not None and "无痕隐私内容" not in conv_after["compactSummary"]
+
 async def test_memory_batch_keeps_start(user_identity):
     uid = user_identity.user_id
     cid = (await create_conversation(uid))["id"]

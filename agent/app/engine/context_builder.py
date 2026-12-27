@@ -108,18 +108,20 @@ async def build_messages(
 
     compact_summary = str(conv.get("compactSummary") or "").strip()
     compact_until = int(conv.get("compactUntilSeq") or 0)
-    if compact_summary:
+    if not incognito and compact_summary:
         messages.append({
             "role": "system",
             "content": f"以下是本会话较早内容的压缩摘要（覆盖至第 {compact_until} 条消息）：\n{compact_summary}",
         })
 
-    # 读取未折叠且属于当前模式（普通/无痕）之后的历史消息（热路径绝不 JOIN coach_message_extra）
+    # 普通模式按 incognito=0 过滤（切回普通后仍衔接先前普通消息）；无痕模式仅取本次无痕段 (seq > modeStartSeq 且 incognito=1)
     history_rows = await list_messages(
         user_id,
         str(conv["id"]),
-        after_seq=max(compact_until, int(conv.get("modeStartSeq") or 0)),
+        after_seq=int(conv.get("modeStartSeq") or 0) if incognito else compact_until,
         limit=settings.chat_recent_messages,
+        exclude_private=not incognito,
+        only_private=incognito,
         include_extra=False,
     )
     recent: list[dict[str, Any]] = []

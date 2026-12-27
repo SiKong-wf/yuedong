@@ -769,3 +769,110 @@ async def test_idempotent_legacy_data_migration_script(tmp_path: Path):
             )
         ).scalar_one()
         assert msg1.client_message_id is None
+
+
+async def test_gen_lock_default_ttl_is_200_matching_180s_turn_timeout():
+    """默认总超时 180s + 善后 5s + 会话锁 TTL 200s（留 20s 善后缓冲）。"""
+    assert settings.chat_turn_timeout_seconds == 180.0
+    assert settings.chat_gen_lock_ttl_seconds == 200
+    assert settings.chat_persist_timeout_seconds == 5.0
+
+    uid = 509
+    cid = "112233445566"
+    async with conversation_generation_guard(uid, cid):
+        ttl = await get_redis().ttl(f"{settings.redis_key_prefix}:gen:{uid}:{cid}")
+        assert 185 <= ttl <= 200
+    assert await get_redis().get(f"{settings.redis_key_prefix}:gen:{uid}:{cid}") is None
+
+
+async def test_stream_turn_timeout_aborts_loop_persists_timeout_and_releases_lock(
+    user_identity: UserIdentity,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """超过单轮总超时立即打断循环、推送 TURN_TIMEOUT 错误、落盘 status=timeout 并立刻释放锁。"""
+    monkeypatch.setattr(settings, "chat_turn_timeout_seconds", 0.15)
+    conv = await create_conversation(user_identity.user_id, title="总超时测试")
+    cid = conv["id"]
+
+    class SlowLLM:
+        class _Completions:
+            async def create(self, **kwargs):
+                await asyncio.sleep(1.5)
+                return make_stream_chunks(text="不该走到这里")
+
+        chat = SimpleNamespace(completions=_Completions())
+
+    events = [
+        ev
+        async for ev in stream_coach_chat(
+            user_identity,
+            "帮我算一个超慢的问题",
+            conversation_id=cid,
+            llm_client=SlowLLM(),
+        )
+    ]
+    err_events = [e for e in events if e["event"] == "error"]
+    assert len(err_events) == 1
+    assert err_events[0]["data"]["code"] == "TURN_TIMEOUT"
+    assert "超时" in err_events[0]["data"]["message"]
+
+    msgs = await list_messages(user_identity.user_id, cid, limit=10)
+    assert len(msgs) == 2
+    assert msgs[-1]["role"] == "assistant"
+    assert msgs[-1]["status"] == "timeout"
+
+    # 锁已彻底释放，立刻可以重新进入同一会话
+    async with conversation_generation_guard(user_identity.user_id, cid):
+        pass
+
+
+async def test_failure_persist_timeout_aborts_cleanup_and_still_releases_lock(
+    user_identity: UserIdentity,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """善后写库本身卡死时受 5s 超时止损保护：放弃写库、推送超时事件并立刻释放锁。"""
+    import app.engine.orchestrator as orch_mod
+
+    monkeypatch.setattr(settings, "chat_turn_timeout_seconds", 0.12)
+    monkeypatch.setattr(settings, "chat_persist_timeout_seconds", 0.12)
+    conv = await create_conversation(user_identity.user_id, title="善后超时测试")
+    cid = conv["id"]
+
+    orig_append = orch_mod.append_message
+
+    async def slow_assistant_append(*args, **kwargs):
+        if kwargs.get("role") == "assistant":
+            await asyncio.sleep(1.5)
+        return await orig_append(*args, **kwargs)
+
+    monkeypatch.setattr(orch_mod, "append_message", slow_assistant_append)
+
+    class SlowLLM:
+        class _Completions:
+            async def create(self, **kwargs):
+                await asyncio.sleep(1.5)
+                return make_stream_chunks(text="不会返回")
+
+        chat = SimpleNamespace(completions=_Completions())
+
+    loop = asyncio.get_running_loop()
+    t0 = loop.time()
+    events = [
+        ev
+        async for ev in stream_coach_chat(
+            user_identity,
+            "测试善后超时止损",
+            conversation_id=cid,
+            llm_client=SlowLLM(),
+        )
+    ]
+    elapsed = loop.time() - t0
+    assert elapsed < 1.0
+    err_events = [e for e in events if e["event"] == "error"]
+    assert len(err_events) == 1 and err_events[0]["data"]["code"] == "TURN_TIMEOUT"
+
+    # 善后写库超时被放弃，仅保留 user 行（支持 client_message_id 重发自愈），且锁已释放
+    msgs = await list_messages(user_identity.user_id, cid, limit=10)
+    assert len(msgs) == 1 and msgs[0]["role"] == "user"
+    async with conversation_generation_guard(user_identity.user_id, cid):
+        pass

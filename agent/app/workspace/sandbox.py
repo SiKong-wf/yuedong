@@ -1,4 +1,4 @@
-"""标识校验、分布式单会话生成锁（Redis NX EX 180 + Fail-Open）与 Markdown frontmatter 工具。"""
+"""标识校验、分布式单会话生成锁（Redis NX EX 200 + Fail-Open）与 Markdown frontmatter 工具。"""
 
 from __future__ import annotations
 
@@ -59,10 +59,15 @@ def validate_conv_id(conv_id: str) -> str:
 
 
 @asynccontextmanager
-async def conversation_generation_guard(user_id: int, conv_id: str, ttl: int = 180) -> AsyncIterator[None]:
-    """跨实例单会话生成锁：Redis `gen:{uid}:{cid}` (NX EX 180 + Lua 验值删锁)。
+async def conversation_generation_guard(
+    user_id: int,
+    conv_id: str,
+    ttl: int | None = None,
+) -> AsyncIterator[None]:
+    """跨实例单会话生成锁：Redis `gen:{uid}:{cid}` (NX EX 200 + Lua 验值删锁)。
 
     - 同会话防并发写乱，不同会话互不阻塞；
+    - 默认 TTL 200s（对应单轮对话 180s 硬总超时 + 20s 善后缓冲）；
     - Redis 不可用时 Fail-Open（降级到本进程 `_conv_busy_local` 防连点，绝不阻断前台聊天）。
     """
     uid = validate_user_id(user_id)

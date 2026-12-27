@@ -3,7 +3,7 @@
 设计目的：
 - 替代每轮 pop(0) 滑动丢弃，避免每轮改写历史前缀导致 DeepSeek Prefix KV Cache 失效；
 - 保留最近 keep_recent 条原文，将更早消息合并折叠为结构化摘要并前推 compactUntilSeq；
-- 严格遵守会话隔离：无痕会话仅做会话内压缩，绝不写入跨会话长期记忆。
+- 严格遵守会话隔离：无痕模式不落盘压缩摘要，普通模式压缩严格过滤 incognito=0 防止混入历史无痕内容。
 """
 
 from __future__ import annotations
@@ -31,10 +31,18 @@ AUTO_COMPACT_MIN_MESSAGES = 10
 async def should_auto_compact(user_id: int, conv: dict[str, Any]) -> bool:
     """判断当前会话未折叠历史是否已逼近上下文预算，需要执行一次批量压缩。"""
     conv_id = str(conv.get("id") or "")
-    if not conv_id:
+    if not conv_id or bool(conv.get("incognito")):
         return False
-    after_seq = max(int(conv.get("compactUntilSeq") or 0), int(conv.get("modeStartSeq") or 0))
-    msgs = await list_messages(user_id, conv_id, after_seq=after_seq, limit=120, oldest_first=True, include_extra=False)
+    after_seq = int(conv.get("compactUntilSeq") or 0)
+    msgs = await list_messages(
+        user_id,
+        conv_id,
+        after_seq=after_seq,
+        limit=120,
+        oldest_first=True,
+        exclude_private=True,
+        include_extra=False,
+    )
     if len(msgs) < AUTO_COMPACT_MIN_MESSAGES:
         return False
     total_chars = sum(len(str(m.get("content") or "")) for m in msgs)
@@ -69,8 +77,24 @@ async def compact_conversation(
 
     prev_summary = str(conv.get("compactSummary") or "").strip()
     prev_until = int(conv.get("compactUntilSeq") or 0)
-    after_seq = max(prev_until, int(conv.get("modeStartSeq") or 0))
-    msgs = await list_messages(user_id, conv_id, after_seq=after_seq, limit=200, oldest_first=True, include_extra=False)
+    if bool(conv.get("incognito")):
+        return {
+            "compacted": False,
+            "reason": "无痕模式不支持落盘上下文压缩摘要，关闭无痕后可对普通对话执行压缩",
+            "foldedCount": 0,
+            "keptCount": 0,
+            "compactUntilSeq": prev_until,
+            "summary": "",
+        }
+    msgs = await list_messages(
+        user_id,
+        conv_id,
+        after_seq=prev_until,
+        limit=200,
+        oldest_first=True,
+        exclude_private=True,
+        include_extra=False,
+    )
     kept = max(0, int(keep_recent))
     if len(msgs) <= kept:
         return {

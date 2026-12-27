@@ -268,9 +268,16 @@ async def propose_shop_action(
     seckill_id: int | None = None,
     order_id: int | None = None,
     estimated_pay_yuan: str = "",
+    gw: GatewayClient | None = None,
+    conv_id: str | None = None,
+    task_id: str | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any] | None]:
     """L2 敏感写：签发领券 / 下单 / 秒杀 / 模拟支付 / 取消订单确认卡。"""
     act = (action or "").strip().lower()
+    client = gw or gateway_client
+    task_meta: dict[str, Any] = {}
+    if conv_id and task_id:
+        task_meta = {"_convId": str(conv_id), "_taskId": str(task_id)}
 
     if act == "receive_coupon":
         if not coupon_id:
@@ -288,29 +295,60 @@ async def propose_shop_action(
     if act == "create_order":
         if not product_id:
             return {"error": "下单必须提供 product_id"}, None
+        qty = max(1, int(quantity or 1))
+        # 下单签发确认卡前必须实时复查商品价格与库存，绝不轻信 task_state 快照
+        try:
+            live_product = await client.get(f"/api/products/{int(product_id)}", identity.token)
+        except Exception as exc:  # noqa: BLE001
+            return {"error": f"实时核验商品 #{product_id} 失败，请稍后重试：{exc}"}, None
+        if not isinstance(live_product, dict) or not live_product.get("id"):
+            return {"error": f"商品 #{product_id} 已下架或不存在，请重新搜索商品"}, None
+
+        live_name = str(live_product.get("name") or product_name or f"商品 #{product_id}").strip()
+        raw_stock = live_product.get("stock")
+        if isinstance(raw_stock, (int, float)) and not isinstance(raw_stock, bool) and int(raw_stock) < qty:
+            return {
+                "error": f"商品「{live_name}」当前库存不足（剩余 {int(raw_stock)} 件，需要 {qty} 件），暂无法下单"
+            }, None
+
+        live_unit_fen = int(live_product.get("price") or 0)
+        live_total_fen = live_unit_fen * qty
+        live_total_yuan = _fmt_yuan(live_total_fen) if live_unit_fen > 0 else ""
+
         details = [
-            {"label": "商品", "value": product_name or f"商品 #{product_id}"},
-            {"label": "数量", "value": f"{max(1, int(quantity or 1))} 件"},
+            {"label": "商品", "value": live_name},
+            {"label": "数量", "value": f"{qty} 件"},
         ]
+        if live_total_yuan:
+            details.append({"label": "实时原价", "value": live_total_yuan})
         if user_coupon_id:
             details.append({"label": "使用优惠券", "value": f"用户券 #{user_coupon_id}"})
         elif coupon_id:
             details.append({"label": "自动先领券再用", "value": f"领券中心 #{coupon_id}"})
-        if estimated_pay_yuan:
-            details.append({"label": "预计实付", "value": estimated_pay_yuan})
+
+        if user_coupon_id or coupon_id:
+            pay_display = estimated_pay_yuan or live_total_yuan
+            if pay_display:
+                details.append({"label": "预计实付", "value": f"{pay_display}（以实时结算为准）"})
+        else:
+            pay_display = live_total_yuan or estimated_pay_yuan
+            if pay_display:
+                details.append({"label": "实时实付", "value": pay_display})
+
         card = await create_ticket(
             identity.user_id,
             action_type="order_create",
             title="确认创建装备订单",
-            summary=f"{product_name or f'商品 #{product_id}'} × {max(1, int(quantity or 1))}"
-            + (f"（预计实付 {estimated_pay_yuan}）" if estimated_pay_yuan else ""),
+            summary=f"{live_name} × {qty}"
+            + (f"（预计实付 {pay_display}）" if pay_display else ""),
             warning="下单将锁定库存并核销所选优惠券，待支付订单 30 分钟内未支付将自动关闭。",
             details=details,
             payload={
                 "productId": int(product_id),
-                "quantity": max(1, int(quantity or 1)),
+                "quantity": qty,
                 "userCouponId": int(user_coupon_id) if user_coupon_id else None,
                 "receiveCouponId": int(coupon_id) if coupon_id else None,
+                **task_meta,
             },
         )
         return {"ticketCreated": True, "card": card}, card
@@ -318,17 +356,18 @@ async def propose_shop_action(
     if act == "seckill":
         if not seckill_id:
             return {"error": "秒杀必须提供 seckill_id"}, None
+        qty = max(1, int(quantity or 1))
         card = await create_ticket(
             identity.user_id,
             action_type="seckill_order",
             title="确认参与限时秒杀",
-            summary=f"秒杀抢购：{product_name or f'活动 #{seckill_id}'} × {max(1, int(quantity or 1))}",
+            summary=f"秒杀抢购：{product_name or f'活动 #{seckill_id}'} × {qty}",
             warning="秒杀名额有限，点击确认后立即提交异步排队抢购。",
             details=[
                 {"label": "秒杀活动 ID", "value": str(seckill_id)},
-                {"label": "数量", "value": str(max(1, int(quantity or 1)))},
+                {"label": "数量", "value": str(qty)},
             ],
-            payload={"seckillId": int(seckill_id), "quantity": max(1, int(quantity or 1))},
+            payload={"seckillId": int(seckill_id), "quantity": qty, **task_meta},
         )
         return {"ticketCreated": True, "card": card}, card
 

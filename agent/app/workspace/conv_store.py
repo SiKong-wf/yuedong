@@ -32,7 +32,6 @@ def _conv_to_dict(row: CoachConversation) -> dict[str, Any]:
         "messageCount": int(row.message_count or 0),
         "lastSeq": int(row.last_seq or 0),
         "modeStartSeq": int(row.mode_start_seq or 0),
-        "legacyPrivateUntil": int(row.legacy_private_until or 0),
         "extractWatermark": int(row.extract_watermark or 0),
         "compactSummary": row.compact_summary or "",
         "compactUntilSeq": int(row.compact_until_seq or 0),
@@ -116,7 +115,6 @@ async def create_conversation(
                 message_count=0,
                 last_seq=0,
                 mode_start_seq=0,
-                legacy_private_until=0,
                 extract_watermark=0,
                 compact_summary="",
                 compact_until_seq=0,
@@ -171,10 +169,6 @@ async def set_incognito(user_id: int, conv_id: str, incognito: bool) -> dict[str
             return None
         if int(row.incognito) != target_val:
             row.mode_start_seq = int(row.last_seq or 0)
-            if int(row.incognito) == 1:
-                row.legacy_private_until = row.mode_start_seq
-            row.compact_summary = ""
-            row.compact_until_seq = 0
             row.task_state = None
         row.incognito = target_val
         await session.flush()
@@ -230,26 +224,17 @@ async def list_messages(
     limit: int = 100,
     oldest_first: bool = False,
     exclude_private: bool = False,
+    only_private: bool = False,
     include_extra: bool = False,
 ) -> list[dict[str, Any]]:
     """按 seq 升序读取单会话消息；默认 include_extra=False 仅查窄热表，绝不 JOIN coach_message_extra。"""
+    if exclude_private and only_private:
+        raise ValueError("exclude_private 与 only_private 不能同时为 True")
     uid = validate_user_id(user_id)
     cid = validate_conv_id(conv_id)
     count = max(1, min(int(limit), 500))
 
     async with session_scope() as session:
-        legacy_private = 0
-        if exclude_private:
-            val = (
-                await session.execute(
-                    select(CoachConversation.legacy_private_until).where(
-                        CoachConversation.id == cid,
-                        CoachConversation.user_id == uid,
-                    )
-                )
-            ).scalar_one_or_none()
-            legacy_private = int(val or 0)
-
         filters = [
             CoachMessage.user_id == uid,
             CoachMessage.conv_id == cid,
@@ -257,8 +242,8 @@ async def list_messages(
         ]
         if exclude_private:
             filters.append(CoachMessage.incognito == 0)
-            if legacy_private > 0:
-                filters.append(CoachMessage.seq > legacy_private)
+        elif only_private:
+            filters.append(CoachMessage.incognito == 1)
 
         order_col = CoachMessage.seq.asc() if oldest_first else CoachMessage.seq.desc()
 
@@ -438,6 +423,30 @@ async def update_task_state(user_id: int, conv_id: str, task_state: dict[str, An
             .where(CoachConversation.id == cid, CoachConversation.user_id == uid)
             .values(task_state=task_state if task_state else None)
         )
+
+
+async def clear_task_state_if_matches(user_id: int, conv_id: str, task_id: str) -> bool:
+    """按 taskId 条件清空会话 task_state（行锁校验），防止旧订单回调误删用户新开的任务态。"""
+    uid = validate_user_id(user_id)
+    cid = validate_conv_id(conv_id)
+    clean_tid = str(task_id or "").strip()
+    if not clean_tid:
+        return False
+    async with session_scope() as session:
+        row = (
+            await session.execute(
+                select(CoachConversation)
+                .where(CoachConversation.id == cid, CoachConversation.user_id == uid)
+                .with_for_update()
+            )
+        ).scalar_one_or_none()
+        if row is None or not isinstance(row.task_state, dict):
+            return False
+        if str(row.task_state.get("taskId") or "").strip() != clean_tid:
+            return False
+        row.task_state = None
+        await session.flush()
+        return True
 
 
 async def get_feedback_map(user_id: int, conv_id: str) -> dict[str, str]:

@@ -24,7 +24,7 @@ from ..config import settings
 from ..gateway_client import GatewayClient
 from ..observability.trace import TraceCollector, export_trace, mask_payload, mask_text
 from ..tools.registry import dispatch_tool, route_tools
-from ..tools.router import update_task_state_from_turn
+from ..tools.router import _new_task_id, sanitize_task_state, update_task_state_from_turn
 from ..workspace.conv_store import (
     append_message,
     create_conversation,
@@ -281,6 +281,8 @@ async def _execute_tool_calls(
     gw: GatewayClient | None,
     user_text: str,
     turn_sport_seconds: dict[str, int],
+    conv_id: str | None = None,
+    task_id: str | None = None,
 ) -> list[Any]:
     """同一轮全为只读 L0 工具时并发执行降延迟；涉及 L1/L2 写工具时严格串行防竞争。"""
     def _invoke(call: dict[str, Any], parsed_args: dict[str, Any]) -> Any:
@@ -292,6 +294,8 @@ async def _execute_tool_calls(
             gw=gw,
             user_message=user_text,
             turn_sport_seconds=turn_sport_seconds,
+            conv_id=conv_id,
+            task_id=task_id,
         )
 
     can_parallel = len(parsed_calls) >= 2 and all(
@@ -406,68 +410,18 @@ async def stream_coach_chat(
                 yield event
             return
 
-        user_msg = await append_message(
-            user_id,
-            conv_id,
-            role="user",
-            content=user_text,
-            client_message_id=client_message_id,
-        )
-        conv = await get_conversation(user_id, conv_id) or conv
-        trace = TraceCollector(
-            user_id=user_id,
-            conv_id=conv_id,
-            model=settings.deepseek_model,
-            incognito=is_incognito,
-            user_seq=int(user_msg.get("seq") or 0),
-        )
-        yield _start_event(conv_id, conv, is_incognito, user_msg["id"])
-
+        turn_timeout = max(0.05, float(settings.chat_turn_timeout_seconds))
+        timeout_label_sec = int(round(turn_timeout)) if turn_timeout >= 1 else round(turn_timeout, 2)
+        user_msg: dict[str, Any] | None = None
+        trace: TraceCollector | None = None
         notices: list[dict[str, Any]] = []
-        conv, comp_notice = await _maybe_auto_compact(user_id, conv, llm_client=llm_client)
-        if comp_notice is not None:
-            notices.append(comp_notice)
-            yield {"event": "notice", "data": comp_notice}
-
-        recent_history = await list_messages(
-            user_id,
-            conv_id,
-            after_seq=max(int(conv.get("compactUntilSeq") or 0), int(conv.get("modeStartSeq") or 0)),
-            limit=8,
-            include_extra=False,
-        )
-        route_decision = route_tools(
-            identity,
-            user_text,
-            incognito=is_incognito,
-            task_state=conv.get("taskState"),
-            history=recent_history,
-            current_seq=int(user_msg.get("seq") or 0),
-            strategy=routing_strategy,
-        )
-        tools = route_decision.tools
-        trace.set_route(
-            strategy=routing_strategy,
-            reason=route_decision.reason,
-            tools=[
-                (t.get("function") or {}).get("name") or t.get("name")
-                for t in tools
-                if isinstance(t, dict)
-            ],
-            shop_mounted=bool(route_decision.shop_mounted),
-        )
-        trace.set_context(history_msgs=len(recent_history))
-        messages = await build_messages(
-            user_id,
-            conv,
-            user_text,
-            extra_tail_hint=route_decision.context_hint,
-        )
-        client = llm_client or _default_llm_client()
-
+        recent_history: list[dict[str, Any]] = []
         steps: list[dict[str, Any]] = []
+        full_steps: list[dict[str, Any]] = []
         action_cards: list[dict[str, Any]] = []
         turn_sport_seconds: dict[str, int] = {}
+        active_task_id: str | None = None
+        preferred_task_id: str | None = None
         usage_total = _empty_usage()
         accumulated_text: list[str] = []
         first_token_ms: int | None = None
@@ -485,31 +439,40 @@ async def stream_coach_chat(
                 action_cards=action_cards,
                 elapsed_ms=elapsed_ms(),
                 usage=usage_total,
-                trace_id=trace.trace_id,
+                trace_id=trace.trace_id if trace is not None else None,
             )
             return await (asyncio.shield(save_coro) if shield else save_coro)
 
-        async def _finish_turn(answer: str, *, trace_status: str) -> dict[str, Any]:
+        async def _finish_turn(
+            answer: str,
+            *,
+            trace_status: str,
+            route_decision: Any,
+            tools_count: int,
+        ) -> dict[str, Any]:
             nonlocal saved_assistant
             assistant_msg = await _save_assistant(answer, status="completed")
             saved_assistant = True
-            _finalize_trace(
-                trace,
-                status=trace_status,
-                assistant_msg=assistant_msg,
-                history_msgs=len(recent_history),
-                usage=usage_total,
-                first_token_ms=first_token_ms,
-                elapsed_ms_val=int(assistant_msg.get("elapsedMs") or elapsed_ms()),
-            )
-            next_task_state = update_task_state_from_turn(
-                conv.get("taskState"),
-                user_message=user_text,
-                steps=steps,
-                current_seq=int(assistant_msg.get("seq") or 0),
-                resolved_candidate=route_decision.resolved_candidate,
-            )
-            await update_task_state(user_id, conv_id, next_task_state)
+            if trace is not None:
+                _finalize_trace(
+                    trace,
+                    status=trace_status,
+                    assistant_msg=assistant_msg,
+                    history_msgs=len(recent_history),
+                    usage=usage_total,
+                    first_token_ms=first_token_ms,
+                    elapsed_ms_val=int(assistant_msg.get("elapsedMs") or elapsed_ms()),
+                )
+            if not is_incognito:
+                next_task_state = update_task_state_from_turn(
+                    conv.get("taskState"),
+                    user_message=user_text,
+                    steps=full_steps,
+                    current_seq=int(assistant_msg.get("seq") or 0),
+                    resolved_candidate=route_decision.resolved_candidate,
+                    preferred_task_id=preferred_task_id,
+                )
+                await update_task_state(user_id, conv_id, next_task_state)
             return {
                 "event": "done",
                 "data": {
@@ -519,130 +482,268 @@ async def stream_coach_chat(
                     "action_cards": action_cards,
                     "usage": usage_total,
                     "conversation_id": conv_id,
-                    "user_message_id": user_msg["id"],
+                    "user_message_id": user_msg["id"] if user_msg is not None else None,
                     "assistant_message_id": assistant_msg["id"],
                     "elapsed_ms": assistant_msg.get("elapsedMs"),
                     "ttft_ms": first_token_ms,
                     "route_reason": route_decision.reason,
-                    "tools_count": len(tools),
+                    "tools_count": tools_count,
                     "shop_mounted": route_decision.shop_mounted,
-                    "trace_id": trace.trace_id,
+                    "trace_id": trace.trace_id if trace is not None else None,
                 },
             }
 
         async def _persist_failure(content: str, *, status: str, shield: bool = False) -> None:
-            if saved_assistant:
+            nonlocal saved_assistant
+            if saved_assistant or user_msg is None:
                 return
-            msg = await _save_assistant(content, status=status, shield=shield)
-            _finalize_trace(
-                trace,
-                status=status,
-                assistant_msg=msg,
-                history_msgs=len(recent_history),
-                usage=usage_total,
-                first_token_ms=first_token_ms,
-                elapsed_ms_val=elapsed_ms(),
-            )
+            persist_timeout = max(0.05, float(settings.chat_persist_timeout_seconds))
+            save_coro = _save_assistant(content, status=status)
+            msg: dict[str, Any] | None = None
+            try:
+                if shield:
+                    msg = await asyncio.shield(asyncio.wait_for(save_coro, timeout=persist_timeout))
+                else:
+                    msg = await asyncio.wait_for(save_coro, timeout=persist_timeout)
+                saved_assistant = True
+            except TimeoutError:
+                logger.error(
+                    "善后落盘超时（%.1fs），已放弃写库以保障及时释放锁 user=%s conv=%s status=%s",
+                    persist_timeout,
+                    user_id,
+                    conv_id,
+                    status,
+                )
+            except Exception as persist_exc:  # noqa: BLE001
+                logger.error(
+                    "善后落盘失败，已放弃写库以保障及时释放锁 user=%s conv=%s status=%s err=%s",
+                    user_id,
+                    conv_id,
+                    status,
+                    persist_exc,
+                )
+            if trace is not None:
+                _finalize_trace(
+                    trace,
+                    status=status,
+                    assistant_msg=msg,
+                    history_msgs=len(recent_history),
+                    usage=usage_total,
+                    first_token_ms=first_token_ms,
+                    elapsed_ms_val=elapsed_ms(),
+                )
 
         try:
-            for step_idx in range(max(1, settings.agent_max_steps)):
-                llm_started = time.perf_counter()
-                step_usage = _empty_usage()
-                step_ttft_ms: int | None = None
-                stream = await client.chat.completions.create(
+            async with asyncio.timeout(turn_timeout):
+                user_msg = await append_message(
+                    user_id,
+                    conv_id,
+                    role="user",
+                    content=user_text,
+                    client_message_id=client_message_id,
+                )
+                conv = await get_conversation(user_id, conv_id) or conv
+                trace = TraceCollector(
+                    user_id=user_id,
+                    conv_id=conv_id,
                     model=settings.deepseek_model,
-                    messages=messages,
-                    tools=tools,
-                    tool_choice="auto",
-                    temperature=0.25,
-                    stream=True,
-                    stream_options={"include_usage": True},
+                    incognito=is_incognito,
+                    user_seq=int(user_msg.get("seq") or 0),
                 )
+                yield _start_event(conv_id, conv, is_incognito, user_msg["id"])
 
-                turn_content: list[str] = []
-                tool_calls: dict[int, dict[str, Any]] = {}
+                conv, comp_notice = await _maybe_auto_compact(user_id, conv, llm_client=llm_client)
+                if comp_notice is not None:
+                    notices.append(comp_notice)
+                    yield {"event": "notice", "data": comp_notice}
 
-                async for chunk in stream:
-                    _accumulate_usage(getattr(chunk, "usage", None), usage_total, step_usage)
-                    if not getattr(chunk, "choices", None):
-                        continue
-                    delta = chunk.choices[0].delta
-                    if getattr(delta, "content", None):
-                        if first_token_ms is None:
-                            first_token_ms = elapsed_ms()
-                        if step_ttft_ms is None:
-                            step_ttft_ms = int((time.perf_counter() - llm_started) * 1000)
-                        turn_content.append(delta.content)
-                        accumulated_text.append(delta.content)
-                        yield {"event": "delta", "data": {"content": delta.content}}
-                    _accumulate_tool_call_deltas(tool_calls, getattr(delta, "tool_calls", None))
-
-                llm_ms = int((time.perf_counter() - llm_started) * 1000)
-
-                if not tool_calls:
-                    answer = "".join(accumulated_text).strip() or "暂时没有得到有效回答。"
-                    trace.record_step(
-                        llm_ms=llm_ms,
-                        finish="stop",
-                        usage=step_usage,
-                        tool=None,
-                        hook=None,
-                        step_ttft_ms=step_ttft_ms,
-                    )
-                    yield await _finish_turn(answer, trace_status="completed")
-                    return
-
-                parsed_calls, assistant_tool_msg = _prepare_tool_calls(
-                    tool_calls, step_idx, turn_content
+                recent_history = await list_messages(
+                    user_id,
+                    conv_id,
+                    after_seq=int(conv.get("modeStartSeq") or 0) if is_incognito else int(conv.get("compactUntilSeq") or 0),
+                    limit=8,
+                    exclude_private=not is_incognito,
+                    only_private=is_incognito,
+                    include_extra=False,
                 )
-                messages.append(assistant_tool_msg)
-                for call, parsed_args in parsed_calls:
-                    yield {"event": "tool", "data": {"tool": call["name"], "arguments": parsed_args}}
-
-                exec_results = await _execute_tool_calls(
-                    parsed_calls,
+                clean_conv_task_state = None if is_incognito else sanitize_task_state(conv.get("taskState"))
+                active_task_id = (
+                    str(clean_conv_task_state.get("taskId") or "").strip() or None
+                    if isinstance(clean_conv_task_state, dict)
+                    else None
+                )
+                route_decision = route_tools(
                     identity,
-                    is_incognito=is_incognito,
-                    gw=gw,
-                    user_text=user_text,
-                    turn_sport_seconds=turn_sport_seconds,
+                    user_text,
+                    incognito=is_incognito,
+                    task_state=clean_conv_task_state,
+                    history=recent_history,
+                    current_seq=int(user_msg.get("seq") or 0),
+                    strategy=routing_strategy,
                 )
+                tools = route_decision.tools
+                trace.set_route(
+                    strategy=routing_strategy,
+                    reason=route_decision.reason,
+                    tools=[
+                        (t.get("function") or {}).get("name") or t.get("name")
+                        for t in tools
+                        if isinstance(t, dict)
+                    ],
+                    shop_mounted=bool(route_decision.shop_mounted),
+                )
+                trace.set_context(history_msgs=len(recent_history))
+                messages = await build_messages(
+                    user_id,
+                    conv,
+                    user_text,
+                    extra_tail_hint=route_decision.context_hint,
+                )
+                client = llm_client or _default_llm_client()
 
-                for call_idx, ((call, parsed_args), exec_res) in enumerate(zip(parsed_calls, exec_results)):
-                    tool_name = call["name"]
-                    steps.append({
-                        "tool": tool_name,
-                        "arguments": parsed_args,
-                        "result": exec_res.output_json[:1200],
-                    })
-                    _record_tool_trace(
-                        trace,
-                        call_idx,
-                        tool_name,
-                        parsed_args,
-                        exec_res,
-                        llm_ms=llm_ms,
-                        step_usage=step_usage,
-                        step_ttft_ms=step_ttft_ms,
-                        is_incognito=is_incognito,
+                for step_idx in range(max(1, settings.agent_max_steps)):
+                    llm_started = time.perf_counter()
+                    step_usage = _empty_usage()
+                    step_ttft_ms: int | None = None
+                    stream = await client.chat.completions.create(
+                        model=settings.deepseek_model,
+                        messages=messages,
+                        tools=tools,
+                        tool_choice="auto",
+                        temperature=0.25,
+                        stream=True,
+                        stream_options={"include_usage": True},
                     )
-                    if exec_res.notice:
-                        notices.append(exec_res.notice)
-                        yield {"event": "notice", "data": exec_res.notice}
-                    if exec_res.action_card:
-                        action_cards.append(exec_res.action_card)
-                        yield {"event": "action_card", "data": exec_res.action_card}
-                    messages.append({
-                        "role": "tool",
-                        "tool_call_id": call["id"],
-                        "content": exec_res.output_json,
-                    })
 
-            fallback = (
-                "".join(accumulated_text).strip()
-                or "本次问题步骤较多，已达到单轮工具上限，请拆小一点再试。"
+                    turn_content: list[str] = []
+                    tool_calls: dict[int, dict[str, Any]] = {}
+
+                    async for chunk in stream:
+                        _accumulate_usage(getattr(chunk, "usage", None), usage_total, step_usage)
+                        if not getattr(chunk, "choices", None):
+                            continue
+                        delta = chunk.choices[0].delta
+                        if getattr(delta, "content", None):
+                            if first_token_ms is None:
+                                first_token_ms = elapsed_ms()
+                            if step_ttft_ms is None:
+                                step_ttft_ms = int((time.perf_counter() - llm_started) * 1000)
+                            turn_content.append(delta.content)
+                            accumulated_text.append(delta.content)
+                            yield {"event": "delta", "data": {"content": delta.content}}
+                        _accumulate_tool_call_deltas(tool_calls, getattr(delta, "tool_calls", None))
+
+                    llm_ms = int((time.perf_counter() - llm_started) * 1000)
+
+                    if not tool_calls:
+                        answer = "".join(accumulated_text).strip() or "暂时没有得到有效回答。"
+                        trace.record_step(
+                            llm_ms=llm_ms,
+                            finish="stop",
+                            usage=step_usage,
+                            tool=None,
+                            hook=None,
+                            step_ttft_ms=step_ttft_ms,
+                        )
+                        yield await _finish_turn(
+                            answer,
+                            trace_status="completed",
+                            route_decision=route_decision,
+                            tools_count=len(tools),
+                        )
+                        return
+
+                    parsed_calls, assistant_tool_msg = _prepare_tool_calls(
+                        tool_calls, step_idx, turn_content
+                    )
+                    messages.append(assistant_tool_msg)
+                    for call, parsed_args in parsed_calls:
+                        yield {"event": "tool", "data": {"tool": call["name"], "arguments": parsed_args}}
+
+                    exec_results = await _execute_tool_calls(
+                        parsed_calls,
+                        identity,
+                        is_incognito=is_incognito,
+                        gw=gw,
+                        user_text=user_text,
+                        turn_sport_seconds=turn_sport_seconds,
+                        conv_id=None if is_incognito else conv_id,
+                        task_id=None if is_incognito else (preferred_task_id or active_task_id),
+                    )
+
+                    for call_idx, ((call, parsed_args), exec_res) in enumerate(zip(parsed_calls, exec_results)):
+                        tool_name = call["name"]
+                        if not is_incognito and tool_name == "search_gear_and_deals" and exec_res.status == "ok":
+                            preferred_task_id = _new_task_id()
+                            active_task_id = preferred_task_id
+                        steps.append({
+                            "tool": tool_name,
+                            "arguments": parsed_args,
+                            "result": exec_res.output_json[:1200],
+                        })
+                        full_steps.append({
+                            "tool": tool_name,
+                            "arguments": parsed_args,
+                            "result": exec_res.output_json,
+                        })
+                        _record_tool_trace(
+                            trace,
+                            call_idx,
+                            tool_name,
+                            parsed_args,
+                            exec_res,
+                            llm_ms=llm_ms,
+                            step_usage=step_usage,
+                            step_ttft_ms=step_ttft_ms,
+                            is_incognito=is_incognito,
+                        )
+                        if exec_res.notice:
+                            notices.append(exec_res.notice)
+                            yield {"event": "notice", "data": exec_res.notice}
+                        if exec_res.action_card:
+                            action_cards.append(exec_res.action_card)
+                            yield {"event": "action_card", "data": exec_res.action_card}
+                        messages.append({
+                            "role": "tool",
+                            "tool_call_id": call["id"],
+                            "content": exec_res.output_json,
+                        })
+
+                fallback = (
+                    "".join(accumulated_text).strip()
+                    or "本次问题步骤较多，已达到单轮工具上限，请拆小一点再试。"
+                )
+                yield await _finish_turn(
+                    fallback,
+                    trace_status="max_steps",
+                    route_decision=route_decision,
+                    tools_count=len(tools),
+                )
+        except TimeoutError:
+            logger.warning(
+                "教练本轮对话超过总超时上限（%.1fs），已中止循环 user=%s conv=%s",
+                turn_timeout,
+                user_id,
+                conv_id,
             )
-            yield await _finish_turn(fallback, trace_status="max_steps")
+            timeout_msg = f"本轮回复已超过 {timeout_label_sec} 秒超时上限，已自动中止，请稍后重试。"
+            accumulated = "".join(accumulated_text).strip()
+            partial = (
+                f"{accumulated}\n\n（{timeout_msg}）"
+                if accumulated
+                else f"（{timeout_msg}）"
+            )
+            await _persist_failure(partial, status="timeout", shield=True)
+            yield {
+                "event": "error",
+                "data": {
+                    "message": timeout_msg,
+                    "code": "TURN_TIMEOUT",
+                    "timeout_seconds": timeout_label_sec,
+                },
+            }
+        except ConversationBusyError:
+            raise
         except asyncio.CancelledError:
             partial = "".join(accumulated_text).strip() or "（本次回答已中断）"
             await _persist_failure(partial, status="aborted", shield=True)

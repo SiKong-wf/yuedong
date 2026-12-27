@@ -158,11 +158,11 @@ async def ping_redis() -> bool:
 
 
 # ---------------------------------------------------------------------------
-# 1. 单会话生成锁（gen:{uid}:{cid}，NX EX 180 + Lua 验值删锁，Fail-Open）
+# 1. 单会话生成锁（gen:{uid}:{cid}，NX EX 200 + Lua 验值删锁，Fail-Open）
 # ---------------------------------------------------------------------------
 
 
-async def acquire_gen_lock(user_id: int, conv_id: str, ttl: int = 180) -> tuple[bool, str | None, bool]:
+async def acquire_gen_lock(user_id: int, conv_id: str, ttl: int | None = None) -> tuple[bool, str | None, bool]:
     """尝试获取单会话生成锁。
 
     返回 `(acquired, token, redis_ok)`：
@@ -172,8 +172,9 @@ async def acquire_gen_lock(user_id: int, conv_id: str, ttl: int = 180) -> tuple[
     """
     token = uuid.uuid4().hex
     key = _key("gen", int(user_id), conv_id)
+    effective_ttl = settings.chat_gen_lock_ttl_seconds if ttl is None else ttl
     try:
-        acquired = bool(await get_redis().set(key, token, nx=True, ex=max(30, int(ttl))))
+        acquired = bool(await get_redis().set(key, token, nx=True, ex=max(30, int(effective_ttl))))
         return (acquired, token if acquired else None, True)
     except (RedisError, OSError, TimeoutError) as exc:
         logger.warning("Redis 单会话生成锁不可用，触发 Fail-Open user=%s conv=%s err=%s", user_id, conv_id, exc)

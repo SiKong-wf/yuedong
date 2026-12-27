@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import uuid
 from datetime import timedelta
 from typing import Any
@@ -22,8 +23,11 @@ from ..config import settings
 from ..db.engine import fmt_utc_iso, session_scope
 from ..db.models import CoachActionTicket
 from ..gateway_client import GatewayClient, GatewayError, gateway_client
+from ..workspace.conv_store import clear_task_state_if_matches
 from ..workspace.health_store import apply_health_patch
 from ..workspace.sandbox import utcnow_naive, validate_user_id
+
+logger = logging.getLogger(__name__)
 
 
 def _row_to_public_card(row: CoachActionTicket) -> dict[str, Any]:
@@ -282,6 +286,7 @@ async def confirm_or_cancel_ticket(
         raise
 
     # 短事务 #2：按 attempt 围栏写入 succeeded 与最终 payload/result
+    final_card: dict[str, Any] = {"ticketId": tid, "status": "succeeded", "result": exec_result}
     async with session_scope() as fin_session:
         res = await fin_session.execute(
             update(CoachActionTicket)
@@ -301,8 +306,24 @@ async def confirm_or_cancel_ticket(
                     )
                 )
             ).scalar_one()
-            return _row_to_public_card(fin_row)
-    return {"ticketId": tid, "status": "succeeded", "result": exec_result}
+            final_card = _row_to_public_card(fin_row)
+
+    # 商城下单/秒杀成功后，按 taskId 条件清空原会话 task_state（不匹配时不误删新任务）
+    conv_ref = str(payload.get("_convId") or "").strip()
+    task_ref = str(payload.get("_taskId") or "").strip()
+    if action_type in ("order_create", "seckill_order") and conv_ref and task_ref:
+        try:
+            await clear_task_state_if_matches(uid, conv_ref, task_ref)
+        except Exception as clear_exc:  # noqa: BLE001 - 清便利贴失败绝不影响已成功订单
+            logger.warning(
+                "商城订单成功后清理 task_state 失败（已忽略）user=%s conv=%s task_id=%s err=%s",
+                uid,
+                conv_ref,
+                task_ref,
+                clear_exc,
+            )
+
+    return final_card
 
 
 async def cleanup_expired_tickets(*, batch_size: int = 500, retention_days: int = 7) -> int:

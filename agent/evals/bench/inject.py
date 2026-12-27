@@ -503,7 +503,6 @@ def inject_case(case: dict[str, Any], *, target_root: Path | None = None) -> Cas
                         message_count=seq,
                         last_seq=seq,
                         mode_start_seq=0,
-                        legacy_private_until=0,
                         extract_watermark=0,
                         compact_summary="",
                         compact_until_seq=0,

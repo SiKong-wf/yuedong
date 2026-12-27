@@ -190,7 +190,6 @@ class CoachConversation(Base):
     message_count: Mapped[int] = mapped_column(INTEGER, nullable=False, server_default=text("0"))
     last_seq: Mapped[int] = mapped_column(INTEGER, nullable=False, server_default=text("0"))
     mode_start_seq: Mapped[int] = mapped_column(INTEGER, nullable=False, server_default=text("0"))
-    legacy_private_until: Mapped[int] = mapped_column(INTEGER, nullable=False, server_default=text("0"))
     extract_watermark: Mapped[int] = mapped_column(INTEGER, nullable=False, server_default=text("0"))
     compact_summary: Mapped[str] = mapped_column(Text, nullable=False)
     compact_until_seq: Mapped[int] = mapped_column(INTEGER, nullable=False, server_default=text("0"))

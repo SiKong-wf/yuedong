@@ -1,14 +1,31 @@
 """测试多轮指代工具路由、会话任务态持久化、混合 RAG（BM25+语义向量+RRF+精排）与离线评测防退化。"""
 
 import json
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
+from app.actions.ticket_store import confirm_or_cancel_ticket
 from app.auth import UserIdentity
 from app.engine.orchestrator import run_coach_chat
 from app.rag.retriever import get_retriever
 from app.tools.coach_tools import search_knowledge
 from app.tools.registry import route_tools, select_tools
-from app.workspace.conv_store import get_conversation
+from app.tools.router import (
+    TASK_STATE_MAX_CANDIDATES,
+    TASK_STATE_SCHEMA_VERSION,
+    build_shop_context_hint,
+    is_shop_state_active,
+    sanitize_task_state,
+    update_task_state_from_turn,
+)
+from app.tools.shop_tools import propose_shop_action
+from app.workspace.conv_store import (
+    clear_task_state_if_matches,
+    create_conversation,
+    get_conversation,
+    set_incognito,
+    update_task_state,
+)
 from conftest import FakeGatewayClient, make_stream_chunks
 from evals.run_eval import evaluate_rag, evaluate_routing
 
@@ -132,3 +149,169 @@ async def test_hybrid_rag_outperforms_legacy_bigram_and_returns_citations():
     routing_eval = evaluate_routing()
     assert routing_eval["strategies"]["context"]["shop_recall"] == 1.0
     assert routing_eval["strategies"]["context"]["routing_accuracy"] > routing_eval["strategies"]["keyword"]["routing_accuracy"]
+
+
+def test_task_state_schema_version_malformed_and_time_ttl(user_identity: UserIdentity):
+    """验证版本号不兼容/脏 JSON 安静降级、30 分钟时间窗口过期、防呆提示与候选裁剪。"""
+    # 1. 版本号不兼容或脏结构 -> 安静返回 None，绝不抛错
+    assert sanitize_task_state({"v": 99, "activeDomain": "shop", "candidates": []}) is None
+    assert sanitize_task_state({"v": "bad", "activeDomain": "shop"}) is None
+    assert sanitize_task_state({"activeDomain": "shop", "updatedAtSeq": "not-a-num", "candidates": "broken"}) == {
+        "v": TASK_STATE_SCHEMA_VERSION,
+        "activeDomain": "shop",
+        "updatedAtSeq": 0,
+    }
+    decision_bad = route_tools(user_identity, "买第2个", task_state={"v": 2, "activeDomain": "shop"}, current_seq=4)
+    assert decision_bad.resolved_candidate is None
+
+    # 2. 超过 30 分钟未碰 -> 自动过期，不再挂载或注入提示
+    expired_at = (datetime.now(timezone.utc) - timedelta(minutes=35)).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+    stale_time_state = {
+        "v": TASK_STATE_SCHEMA_VERSION,
+        "taskId": "t_old12345",
+        "activeDomain": "shop",
+        "updatedAtSeq": 2,
+        "updatedAt": expired_at,
+        "candidates": [{"index": 1, "productId": 101, "name": "护膝", "priceYuan": "¥89.00"}],
+    }
+    assert is_shop_state_active(stale_time_state, current_seq=4) is False
+    assert build_shop_context_hint(stale_time_state, None, current_seq=4) == ""
+    assert (
+        update_task_state_from_turn(
+            stale_time_state,
+            user_message="今天天气不错",
+            steps=[],
+            current_seq=4,
+        )
+        is None
+    )
+
+    # 3. 候选裁剪（最多 8 条 + 名称截断）与防呆提示文案
+    many_products = [
+        {"productId": i, "name": f"超长护膝商品名{'X' * 100}-{i}", "priceYuan": "¥99.00", "stock": 5, "extraHuge": "A" * 500}
+        for i in range(1, 15)
+    ]
+    updated = update_task_state_from_turn(
+        None,
+        user_message="找护膝",
+        steps=[{"tool": "search_gear_and_deals", "arguments": {}, "result": json.dumps({"products": many_products})}],
+        current_seq=2,
+    )
+    assert updated is not None
+    assert updated["v"] == TASK_STATE_SCHEMA_VERSION
+    assert updated["taskId"].startswith("t_")
+    assert "updatedAt" in updated
+    assert len(updated["candidates"]) == TASK_STATE_MAX_CANDIDATES
+    assert all(len(c["name"]) <= 80 and "extraHuge" not in c for c in updated["candidates"])
+
+    hint = build_shop_context_hint(updated, updated["candidates"][0], current_seq=3)
+    assert "若已换话题请忽略" in hint
+    assert "实时价格库存为准" in hint
+
+
+async def test_propose_order_checks_live_price_and_stock(user_identity: UserIdentity):
+    """验证签发下单确认卡前实时核验商品价格与库存，绝不轻信 task_state 旧快照。"""
+    # 1. 库存不足 -> 拒绝签发确认卡
+    gw_oos = FakeGatewayClient({
+        ("GET", "/api/products/102"): {"id": 102, "name": "弹簧护膝", "price": 17900, "stock": 0},
+    })
+    res_oos, card_oos = await propose_shop_action(
+        user_identity,
+        action="create_order",
+        product_id=102,
+        product_name="旧名称护膝",
+        quantity=1,
+        estimated_pay_yuan="¥159.00",
+        gw=gw_oos,
+    )
+    assert card_oos is None
+    assert "库存不足" in res_oos["error"]
+
+    # 2. 涨价后按实时价展示，不再展示旧的 ¥159.00
+    gw_live = FakeGatewayClient({
+        ("GET", "/api/products/102"): {"id": 102, "name": "弹簧护膝（升级款）", "price": 17900, "stock": 12},
+    })
+    res_ok, card_ok = await propose_shop_action(
+        user_identity,
+        action="create_order",
+        product_id=102,
+        product_name="旧名称护膝",
+        quantity=1,
+        estimated_pay_yuan="¥159.00",
+        gw=gw_live,
+    )
+    assert card_ok is not None
+    assert "弹簧护膝（升级款）" in card_ok["summary"]
+    assert "¥179.00" in card_ok["summary"]
+    assert "¥159.00" not in card_ok["summary"]
+
+
+async def test_order_confirm_clears_matching_task_id_only_and_incognito_clears(user_identity: UserIdentity):
+    """验证下单成功仅清空匹配 taskId 的便利贴（不误删新任务），且切换无痕会清空 task_state。"""
+    conv = await create_conversation(user_identity.user_id, title="护膝选购")
+    conv_id = conv["id"]
+
+    # 1. 写入旧任务 t_knee0001 并生成绑定该 taskId 的下单卡
+    await update_task_state(
+        user_identity.user_id,
+        conv_id,
+        {
+            "v": 1,
+            "taskId": "t_knee0001",
+            "activeDomain": "shop",
+            "updatedAtSeq": 2,
+            "candidates": [{"index": 1, "productId": 102, "name": "弹簧护膝", "priceYuan": "¥159.00"}],
+        },
+    )
+    gw = FakeGatewayClient({
+        ("GET", "/api/products/102"): {"id": 102, "name": "弹簧护膝", "price": 15900, "stock": 10},
+        ("POST", "/api/orders"): {"id": 888, "orderNo": "ORD888"},
+    })
+    _, card_1 = await propose_shop_action(
+        user_identity,
+        action="create_order",
+        product_id=102,
+        quantity=1,
+        gw=gw,
+        conv_id=conv_id,
+        task_id="t_knee0001",
+    )
+    assert card_1 is not None
+
+    # 模拟并发：用户在付款确认前又新搜了跑鞋，生成了新 taskId = t_shoe0002
+    await update_task_state(
+        user_identity.user_id,
+        conv_id,
+        {
+            "v": 1,
+            "taskId": "t_shoe0002",
+            "activeDomain": "shop",
+            "updatedAtSeq": 4,
+            "candidates": [{"index": 1, "productId": 201, "name": "缓震跑鞋", "priceYuan": "¥399.00"}],
+        },
+    )
+
+    # 确认旧护膝订单 -> 成功，但绝不能误删新跑鞋便利贴 t_shoe0002
+    done_1 = await confirm_or_cancel_ticket(user_identity, card_1["ticketId"], gw=gw)
+    assert done_1["status"] == "succeeded"
+    conv_after_1 = await get_conversation(user_identity.user_id, conv_id)
+    assert conv_after_1 is not None
+    assert conv_after_1["taskState"]["taskId"] == "t_shoe0002"
+
+    # 2. taskId 匹配时 -> 下单成功自动清空便利贴
+    cleared = await clear_task_state_if_matches(user_identity.user_id, conv_id, "t_shoe0002")
+    assert cleared is True
+    conv_after_clear = await get_conversation(user_identity.user_id, conv_id)
+    assert conv_after_clear is not None
+    assert "taskState" not in conv_after_clear
+
+    # 3. 切换无痕模式时顺手清空 task_state
+    await update_task_state(
+        user_identity.user_id,
+        conv_id,
+        {"v": 1, "taskId": "t_temp0003", "activeDomain": "shop", "updatedAtSeq": 6},
+    )
+    await set_incognito(user_identity.user_id, conv_id, True)
+    conv_incog = await get_conversation(user_identity.user_id, conv_id)
+    assert conv_incog is not None
+    assert "taskState" not in conv_incog

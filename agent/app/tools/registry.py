@@ -37,6 +37,7 @@ from .router import (
     RouteDecision,
     SHOP_KEYWORD_PATTERN,
     build_shop_context_hint,
+    sanitize_task_state,
     should_mount_shop_tools,
 )
 from .shop_tools import (
@@ -284,9 +285,10 @@ def route_tools(
     if not incognito:
         tools.extend(MEMORY_TOOLS)
 
+    clean_task_state = sanitize_task_state(task_state)
     shop_mounted, reason, resolved = should_mount_shop_tools(
         user_message,
-        task_state=task_state,
+        task_state=clean_task_state,
         history=history,
         current_seq=current_seq,
         strategy=strategy,
@@ -296,8 +298,12 @@ def route_tools(
     if identity.is_admin:
         tools.extend(ADMIN_TOOLS)
 
-    context_hint = build_shop_context_hint(task_state, resolved) if shop_mounted else ""
-    candidates = list(task_state.get("candidates") or []) if isinstance(task_state, dict) else []
+    context_hint = (
+        build_shop_context_hint(clean_task_state, resolved, current_seq=current_seq)
+        if shop_mounted
+        else ""
+    )
+    candidates = list(clean_task_state.get("candidates") or []) if isinstance(clean_task_state, dict) else []
     return RouteDecision(
         tools=tools,
         shop_mounted=shop_mounted,
@@ -340,6 +346,8 @@ async def dispatch_tool(
     gw: GatewayClient | None = None,
     user_message: str = "",
     turn_sport_seconds: dict[str, int] | None = None,
+    conv_id: str | None = None,
+    task_id: str | None = None,
 ) -> ToolExecResult:
     """统一分发工具调用，把异常转换成结构化 JSON 回灌给模型。"""
     started = time.perf_counter()
@@ -484,6 +492,9 @@ async def dispatch_tool(
                 seckill_id=args.get("seckill_id"),
                 order_id=args.get("order_id"),
                 estimated_pay_yuan=str(args.get("estimated_pay_yuan") or ""),
+                gw=gw,
+                conv_id=conv_id,
+                task_id=task_id,
             )
         elif name == "admin_audit_overview":
             data = await admin_audit_overview(

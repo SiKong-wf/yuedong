@@ -81,6 +81,9 @@ class Settings(BaseSettings):
     agent_max_steps: int = 8
     request_timeout: float = 30.0
     gateway_timeout: float = 10.0
+    chat_turn_timeout_seconds: float = 180.0
+    chat_gen_lock_ttl_seconds: int = 200
+    chat_persist_timeout_seconds: float = 5.0
     chat_recent_messages: int = 24
     chat_max_context_chars: int = 16000
 
