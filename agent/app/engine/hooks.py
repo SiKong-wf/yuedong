@@ -325,3 +325,106 @@ def evaluate_sport_duration(minutes: float, today_sport_points: int = 0, daily_c
         "toNextTierSec": to_next_tier_sec,
         "tip": tip,
     }
+
+
+def validate_tool_result_recall(
+    ref_id: str,
+    record: dict[str, Any] | None,
+    *,
+    incognito: bool,
+    is_admin: bool,
+    compact_until_seq: int = 0,
+    mode_start_seq: int = 0,
+    tool_entry: Any | None = None,
+    current_notes_revision: int | None = None,
+) -> dict[str, Any] | None:
+    """第 2 层确定性 Pre-Read Hook：校验外置工具结果回查权限、白名单、活跃窗口、无痕隔离与手记一致性。
+
+    通过返回 None；拒绝返回含 blocked=True / rule / detail / error 的结构化拦截字典。
+    """
+    from ..workspace.tool_result_store import NOTE_RECALL_TOOLS, REF_ID_PATTERN, TOOL_RECALL_POLICY
+
+    clean_ref = (ref_id or "").strip()
+    if not REF_ID_PATTERN.match(clean_ref):
+        return {
+            "blocked": True,
+            "rule": "tool_result_invalid_ref",
+            "detail": f"非法存档句柄：{clean_ref[:40]}",
+            "error": "非法存档句柄格式，请仅使用队尾【可回查历史工具存档】中给出的 ref_id，或直接调用实时业务工具。",
+        }
+
+    if record is None:
+        return {
+            "blocked": True,
+            "rule": "tool_result_not_found",
+            "detail": f"未找到存档：{clean_ref}",
+            "error": "未找到对应的历史工具存档（可能已被压缩清理、不属于当前会话或属于实时账本工具），请直接重新调用对应业务工具查询。",
+        }
+
+    rec_incog = bool(record.get("incognito"))
+    rec_seq = int(record.get("messageSeq") or 0)
+    if rec_incog != bool(incognito):
+        return {
+            "blocked": True,
+            "rule": "tool_result_incognito_guard",
+            "detail": f"无痕隔离拦截：{clean_ref}",
+            "error": "无痕隔离拦截：禁止跨无痕/普通模式读取历史工具存档。",
+        }
+    if incognito and rec_seq <= int(mode_start_seq or 0):
+        return {
+            "blocked": True,
+            "rule": "tool_result_incognito_guard",
+            "detail": f"旧无痕段存档禁止回查：{clean_ref}",
+            "error": "该存档属于早先已结束的无痕段，已禁止访问，请重新调用业务工具。",
+        }
+    if not incognito and rec_seq <= int(compact_until_seq or 0):
+        return {
+            "blocked": True,
+            "rule": "tool_result_compacted",
+            "detail": f"消息已折叠压缩：{clean_ref} (seq={rec_seq} <= {compact_until_seq})",
+            "error": "该历史工具存档对应的消息已被上下文压缩清理，请重新调用对应业务工具获取最新数据。",
+        }
+
+    tool_name = str(record.get("tool") or "").strip()
+    if tool_name not in TOOL_RECALL_POLICY:
+        return {
+            "blocked": True,
+            "rule": "tool_result_policy_guard",
+            "detail": f"非白名单工具禁止回查：{tool_name}",
+            "error": f"工具 {tool_name} 属于强实时/非白名单工具，禁止读取历史快照，请重新调用实时工具。",
+        }
+
+    if tool_name != "get_tool_doc" and tool_entry is not None:
+        if not getattr(tool_entry, "enabled", True):
+            return {
+                "blocked": True,
+                "rule": "tool_result_permission_guard",
+                "detail": f"工具已停用：{tool_name}",
+                "error": f"工具 {tool_name} 当前已停用，禁止回查其历史结果。",
+            }
+        if getattr(tool_entry, "role_scope", "all") == "admin" and not is_admin:
+            return {
+                "blocked": True,
+                "rule": "tool_result_permission_guard",
+                "detail": f"无管理员权限：{tool_name}",
+                "error": "无管理员权限，禁止回查后台工具结果。",
+            }
+        if incognito and not getattr(tool_entry, "allow_incognito", True):
+            return {
+                "blocked": True,
+                "rule": "tool_result_permission_guard",
+                "detail": f"无痕模式禁止工具：{tool_name}",
+                "error": "无痕模式禁止读取个人档案与记忆类工具结果。",
+            }
+
+    if tool_name in NOTE_RECALL_TOOLS:
+        snap_rev = record.get("notesRevision")
+        if snap_rev is None or current_notes_revision is None or int(snap_rev) != int(current_notes_revision):
+            return {
+                "blocked": True,
+                "rule": "tool_result_stale_notes",
+                "detail": f"手记版本已变更：{snap_rev} != {current_notes_revision}",
+                "error": "用户手记此后已发生新增/修改/删除，旧快照已作废，请重新调用 read_note 或 search_notes 获取最新内容。",
+            }
+
+    return None

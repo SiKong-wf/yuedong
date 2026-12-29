@@ -9,27 +9,52 @@
 from __future__ import annotations
 
 import logging
+import re
 from typing import Any
 
 from ..config import settings
 from ..workspace.conv_store import get_conversation, list_messages, update_compaction
+from .context_builder import build_workspace_block, estimate_fixed_prefix_chars
 
 logger = logging.getLogger(__name__)
 
+_TOOL_REF_RE = re.compile(r"\btr_[a-f0-9]{10,16}\b")
+
 COMPACT_SYSTEM = """你是悦动 AI 运动教练的会话上下文压缩员。
-请将较早的对话记录与已有摘要合并成一份精炼的结构化摘要（不超过 900 字），供后续多轮对话衔接。
+请将较早的对话记录与已有摘要合并成一份精炼的结构化摘要（不超过 600 字），仅用于后续多轮对话的话题衔接。
+
 必须保留：
-1. 用户的核心运动目标、当前约束与偏好；
-2. 已经确认或讨论过的课表、商品候选（含商品名称/ID）与关键数字；
-3. 尚未完成或待确认的事项。
-严禁编造对话中未出现的数据（积分、排名、订单号、伤病等），直接输出简洁要点文本，不要加多余寒暄。"""
+1. 用户的核心运动目标、当前约束与偏好（如训练频次、时长偏好、装备需求与预算范围）；
+2. 讨论过的话题结论与尚未落盘的方案草案（只记意图与名称方向，不记工具明细）；
+3. 尚未完成或待用户确认的事项。
+
+严格禁止：
+- 禁止保留任何工具查询结果与易变实时业务数据（积分、排名、签到天数、商品价格/库存、秒杀状态、优惠券余额、订单支付状态）；
+- 禁止保留任何历史工具存档句柄（`tr_*`）及旧业务 ID（`productId / seckillId / orderId / recordId / userCouponId`），后续需要查询或操作时由教练重新调用工具；
+- 禁止照抄已落盘的 HEALTH.md / PLAN.md / MEMORY.md 正文（实时以工作区为准），禁止编造对话中未出现的数据。
+直接输出简洁要点文本，不要加多余寒暄。"""
 
 AUTO_COMPACT_RATIO = 0.85
 AUTO_COMPACT_MIN_MESSAGES = 10
+AUTO_COMPACT_MSG_HEADROOM = 4
+AUTO_COMPACT_MIN_CHAR_THRESHOLD = 1200
 
 
-async def should_auto_compact(user_id: int, conv: dict[str, Any]) -> bool:
-    """判断当前会话未折叠历史是否已逼近上下文预算，需要执行一次批量压缩。"""
+def auto_compact_message_limit() -> int:
+    """计算条数前置触发阈值：在逼近 chat_recent_messages SQL LIMIT 前先批量折叠。"""
+    return max(
+        AUTO_COMPACT_MIN_MESSAGES,
+        int(settings.chat_recent_messages) - AUTO_COMPACT_MSG_HEADROOM,
+    )
+
+
+async def should_auto_compact(
+    user_id: int,
+    conv: dict[str, Any],
+    *,
+    fixed_prefix_chars: int | None = None,
+) -> bool:
+    """判断当前会话未折叠历史是否已逼近条数上限或扣除固定前缀后的剩余上下文预算。"""
     conv_id = str(conv.get("id") or "")
     if not conv_id or bool(conv.get("incognito")):
         return False
@@ -45,21 +70,43 @@ async def should_auto_compact(user_id: int, conv: dict[str, Any]) -> bool:
     )
     if len(msgs) < AUTO_COMPACT_MIN_MESSAGES:
         return False
+
+    # 条件 1（条数前置墙）：在逼近 chat_recent_messages SQL LIMIT 前先批量折叠，防止短对话滑窗打穿 KV Cache
+    if len(msgs) >= auto_compact_message_limit():
+        return True
+
+    # 条件 2（动态剩余预算墙）：扣除 L1 规则/工具目录 + L2 工作区 + 已有摘要后按剩余预算 85% 触发，早于 pop(0)
+    if fixed_prefix_chars is None:
+        workspace_block = await build_workspace_block(user_id)
+        effective_fixed = estimate_fixed_prefix_chars(
+            incognito=False,
+            workspace_block=workspace_block,
+            compact_summary=str(conv.get("compactSummary") or ""),
+            compact_until=after_seq,
+        )
+    else:
+        effective_fixed = max(0, int(fixed_prefix_chars))
+
+    available_history_budget = max(0, int(settings.chat_max_context_chars) - effective_fixed)
+    threshold = max(
+        AUTO_COMPACT_MIN_CHAR_THRESHOLD,
+        int(available_history_budget * AUTO_COMPACT_RATIO),
+    )
     total_chars = sum(len(str(m.get("content") or "")) for m in msgs)
-    threshold = int(settings.chat_max_context_chars * AUTO_COMPACT_RATIO)
-    return total_chars >= max(2000, threshold)
+    return total_chars >= threshold
 
 
 def _extractive_fallback_summary(prev_summary: str, to_fold: list[dict[str, Any]]) -> str:
-    """无外部 LLM 可用时的确定性抽取兜底摘要（保证离线测试与弱网环境可用）。"""
+    """无外部 LLM 可用时的确定性抽取兜底摘要（保证离线测试与弱网环境可用，并清洗失效工具句柄）。"""
     lines: list[str] = []
     if prev_summary.strip():
-        lines.append(prev_summary.strip()[:500])
+        lines.append(_TOOL_REF_RE.sub("[已清理存档]", prev_summary.strip())[:500])
     for m in to_fold[-8:]:
         role = "用户" if m.get("role") == "user" else "教练"
         text = " ".join(str(m.get("content") or "").split())
         if text:
-            lines.append(f"- {role}：{text[:120]}")
+            clean_text = _TOOL_REF_RE.sub("[已清理存档]", text)
+            lines.append(f"- {role}：{clean_text[:120]}")
     return "\n".join(lines).strip()[:1600]
 
 
@@ -149,7 +196,7 @@ async def compact_conversation(
                     {"role": "user", "content": user_prompt},
                 ],
                 temperature=0.1,
-                max_tokens=800,
+                max_tokens=1000,
                 stream=False,
             )
             choices = getattr(resp, "choices", None) or []

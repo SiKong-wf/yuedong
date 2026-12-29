@@ -85,7 +85,12 @@ class Settings(BaseSettings):
     chat_gen_lock_ttl_seconds: int = 200
     chat_persist_timeout_seconds: float = 5.0
     chat_recent_messages: int = 24
-    chat_max_context_chars: int = 16000
+    chat_max_context_chars: int = 20000
+
+    # 工具结果外置存储与按需回查（跟随上下文窗口同生共死，不做按时间过期）
+    tool_recall_enabled: bool = True
+    tool_recall_max_payload_chars: int = 6000
+    tool_recall_max_index_items: int = 10
 
     # 记忆目录、后台闲置整理与淘汰配置
     memory_index_max_lines: int = 30

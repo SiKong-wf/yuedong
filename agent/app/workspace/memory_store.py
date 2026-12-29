@@ -42,7 +42,6 @@ async def ensure_user_meta(session: AsyncSession, user_id: int) -> None:
         .values(
             user_id=uid,
             notes_revision=0,
-            latest_session_summaries=[],
             updated_at=func.utc_timestamp(3),
         )
         .prefix_with("IGNORE")
@@ -779,43 +778,6 @@ async def retire_stale_notes(user_id: int, *, now: datetime | None = None) -> li
             await bump_notes_revision_in_session(session, uid)
 
         return retired_slugs
-
-
-async def get_recent_session_summaries(user_id: int, limit: int = 2) -> list[dict[str, str]]:
-    uid = validate_user_id(user_id)
-    async with session_scope() as session:
-        row = (
-            await session.execute(
-                select(CoachUserMeta.latest_session_summaries).where(CoachUserMeta.user_id == uid)
-            )
-        ).scalar_one_or_none()
-        if not isinstance(row, list):
-            return []
-        return row[-max(1, int(limit)) :]
-
-
-async def record_session_summary(user_id: int, conv_id: str, summary: str) -> None:
-    uid = validate_user_id(user_id)
-    clean = (summary or "").strip()[:160]
-    if not clean:
-        return
-    async with session_scope() as session:
-        await ensure_user_meta(session, uid)
-        row = (
-            await session.execute(
-                select(CoachUserMeta).where(CoachUserMeta.user_id == uid).with_for_update()
-            )
-        ).scalar_one()
-        existing = row.latest_session_summaries if isinstance(row.latest_session_summaries, list) else []
-        rows = [
-            item
-            for item in existing
-            if isinstance(item, dict) and item.get("conversationId") != conv_id
-        ]
-        rows.append({"conversationId": conv_id, "summary": clean, "updatedAt": utcnow_iso()})
-        row.latest_session_summaries = rows[-5:]
-        row.updated_at = func.utc_timestamp(3)
-        await session.flush()
 
 
 async def get_extract_watermark(user_id: int, conv_id: str) -> int:

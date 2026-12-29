@@ -1,79 +1,21 @@
-"""测试多轮指代工具路由、会话任务态持久化、混合 RAG（BM25+语义向量+RRF+精排）与离线评测防退化。"""
+"""测试数据库驱动的延迟工具目录、混合 RAG（BM25+语义向量+RRF+精排）与下单实时价格库存核验。"""
 
 import json
-from datetime import datetime, timedelta, timezone
+import re
 from types import SimpleNamespace
 
-from app.actions.ticket_store import confirm_or_cancel_ticket
 from app.auth import UserIdentity
 from app.engine.orchestrator import run_coach_chat
-from app.rag.retriever import get_retriever
 from app.tools.coach_tools import search_knowledge
-from app.tools.registry import route_tools, select_tools
-from app.tools.router import (
-    TASK_STATE_MAX_CANDIDATES,
-    TASK_STATE_SCHEMA_VERSION,
-    build_shop_context_hint,
-    is_shop_state_active,
-    sanitize_task_state,
-    update_task_state_from_turn,
-)
+from app.tools.registry import dispatch_tool, resolve_tools_for_turn
 from app.tools.shop_tools import propose_shop_action
-from app.workspace.conv_store import (
-    clear_task_state_if_matches,
-    create_conversation,
-    get_conversation,
-    set_incognito,
-    update_task_state,
-)
+from app.tools.tool_store import set_tool_enabled, upsert_tool_entry
 from conftest import FakeGatewayClient, make_stream_chunks
 from evals.run_eval import evaluate_rag, evaluate_routing
 
 
-def test_multiturn_shop_coreference_routing_and_topic_exit(user_identity: UserIdentity):
-    """验证多轮省略指代场景下的商城工具挂载与候选商品解析，以及切换话题后自动退出挂载。"""
-    task_state = {
-        "activeDomain": "shop",
-        "updatedAtSeq": 2,
-        "candidates": [
-            {"index": 1, "productId": 101, "name": "碳板竞速跑鞋", "priceYuan": "¥599.00"},
-            {"index": 2, "productId": 102, "name": "云感缓震慢跑鞋", "priceYuan": "¥299.00", "seckillId": 8801},
-        ],
-    }
-
-    # 旧版 keyword 策略在省略商品名时漏挂商城工具
-    legacy = route_tools(user_identity, "第二双还有大一码的吗", task_state=task_state, current_seq=3, strategy="keyword")
-    assert legacy.shop_mounted is False
-
-    # 新版 context 策略正确挂载商城工具并解析出第二双 productId=102
-    d1 = route_tools(user_identity, "第二双还有大一码的吗", task_state=task_state, current_seq=3, strategy="context")
-    assert d1.shop_mounted is True
-    assert d1.resolved_candidate is not None
-    assert d1.resolved_candidate["productId"] == 102
-    assert "productId=102" in d1.context_hint
-
-    d2 = route_tools(user_identity, "就要第二双，帮我用最省钱的方式拍下", task_state=task_state, current_seq=5, strategy="context")
-    assert d2.shop_mounted is True
-    assert d2.resolved_candidate is not None
-    assert d2.resolved_candidate["productId"] == 102
-
-    # 显式取消购买并切换到打卡话题 -> 不再挂载商城工具
-    d3 = route_tools(user_identity, "算了不买了，帮我记录今天跑步半小时", task_state=task_state, current_seq=7, strategy="context")
-    assert d3.shop_mounted is False
-
-
-def test_task_state_expires_after_idle_turns(user_identity: UserIdentity):
-    stale_state = {
-        "activeDomain": "shop",
-        "updatedAtSeq": 2,
-        "candidates": [{"index": 1, "productId": 101, "name": "跑鞋"}],
-    }
-    decision = route_tools(user_identity, "今天怎么样", task_state=stale_state, current_seq=20, strategy="context")
-    assert decision.shop_mounted is False
-
-
-async def test_orchestrator_persists_candidates_and_injects_tail_hint(user_identity: UserIdentity):
-    """端到端验证两轮对话：Turn1 搜索写回 taskState，Turn2 指代第二双挂载商城工具并注入队尾提示。"""
+async def test_orchestrator_deferred_tools_and_tool_result_recall_flow(user_identity: UserIdentity):
+    """端到端验证延迟工具目录 + read_tool_result 两轮导购：Turn1 搜索写外置骨架，Turn2 按句柄回查 productId 再算价。"""
     gw = FakeGatewayClient(
         {
             ("GET", "/api/products/page"): {
@@ -97,16 +39,38 @@ async def test_orchestrator_persists_candidates_and_injects_tail_hint(user_ident
 
         async def _create(self, **kwargs):
             self.step += 1
+            msgs = list(kwargs.get("messages") or [])
             seen_calls.append({
                 "tools": list(kwargs.get("tools") or []),
-                "messages": list(kwargs.get("messages") or []),
+                "messages": msgs,
             })
             if self.step == 1:
-                return make_stream_chunks(tool_calls=[{"name": "search_gear_and_deals", "arguments": '{"keyword":"跑鞋"}'}])
+                return make_stream_chunks(
+                    tool_calls=[{"name": "get_tool_doc", "arguments": '{"names":["search_gear_and_deals"]}'}]
+                )
             if self.step == 2:
-                return make_stream_chunks(text="为你找到 2 双跑鞋：1. 碳板跑鞋 2. 缓震慢跑鞋")
+                return make_stream_chunks(
+                    tool_calls=[{
+                        "name": "run_tool",
+                        "arguments": '{"name":"search_gear_and_deals","args":{"keyword":"跑鞋"}}',
+                    }]
+                )
             if self.step == 3:
-                return make_stream_chunks(tool_calls=[{"name": "calc_best_deal", "arguments": '{"product_id":102,"quantity":1}'}])
+                return make_stream_chunks(text="为你找到 2 双跑鞋：1. 碳板跑鞋 2. 缓震慢跑鞋")
+            if self.step == 4:
+                tail_text = msgs[-1]["content"]
+                m = re.search(r"(tr_[a-f0-9]{12})\(search_gear_and_deals", tail_text)
+                assert m is not None, f"Turn2 队尾未找到 search_gear_and_deals 句柄：{tail_text}"
+                return make_stream_chunks(
+                    tool_calls=[{"name": "read_tool_result", "arguments": json.dumps({"ref_id": m.group(1)})}]
+                )
+            if self.step == 5:
+                return make_stream_chunks(
+                    tool_calls=[{
+                        "name": "run_tool",
+                        "arguments": '{"name":"calc_best_deal","args":{"product_id":102,"quantity":1}}',
+                    }]
+                )
             return make_stream_chunks(text="第二双缓震慢跑鞋目前最低实付 ¥299.00。")
 
         @property
@@ -116,19 +80,107 @@ async def test_orchestrator_persists_candidates_and_injects_tail_hint(user_ident
     llm = FakeTwoTurnLLM()
     r1 = await run_coach_chat(user_identity, "帮我看一下跑鞋", llm_client=llm, gw=gw)
     conv_id = r1["conversation_id"]
+    assert r1["route_reason"] == "deferred_db_catalog"
 
-    conv = await get_conversation(user_identity.user_id, conv_id)
-    assert conv is not None
-    assert conv["taskState"]["activeDomain"] == "shop"
-    assert [c["productId"] for c in conv["taskState"]["candidates"]] == [101, 102]
+    r2 = await run_coach_chat(user_identity, "第二双怎么买最划算", conversation_id=conv_id, llm_client=llm, gw=gw)
+    assert "299.00" in r2["answer"]
 
-    r2 = await run_coach_chat(user_identity, "第二双还有大一码的吗", conversation_id=conv_id, llm_client=llm, gw=gw)
-    assert r2["shop_mounted"] is True
-    # 校验 Turn 2 传给模型的工具列表包含商城工具，且队尾动态消息注入了商品上下文锚点（未破坏静态前缀）
-    turn2_req = seen_calls[2]
-    turn2_tool_names = {t["function"]["name"] for t in turn2_req["tools"]}
-    assert "calc_best_deal" in turn2_tool_names
-    assert "productId=102" in turn2_req["messages"][-1]["content"]
+    # Turn 1 与 Turn 2 传给模型的 tools 列表完全稳定一致（核心 + get_tool_doc + run_tool + read_tool_result），保护 Prefix KV Cache
+    turn1_tool_names = [t["function"]["name"] for t in seen_calls[0]["tools"]]
+    turn2_req = seen_calls[3]
+    turn2_tool_names = [t["function"]["name"] for t in turn2_req["tools"]]
+    assert turn1_tool_names == turn2_tool_names
+    assert {"get_tool_doc", "run_tool", "read_tool_result"} <= set(turn2_tool_names)
+    assert "calc_best_deal" not in turn2_tool_names
+    assert "calc_best_deal" in turn2_req["messages"][1]["content"]
+    assert "[可回查历史工具存档" in turn2_req["messages"][-1]["content"]
+
+
+async def test_db_tool_registry_catalog_expansion_disable_and_guards(
+    user_identity: UserIdentity,
+    admin_identity: UserIdentity,
+):
+    """验证数据库表驱动扩容无需改系统提示词、热停用即时拦截，以及权限/无痕双层硬守门。"""
+    # 1. 普通用户默认：eager 核心 + 3 个元工具，目录含商城与记忆，绝不含管理员工具
+    d_user = await resolve_tools_for_turn(user_identity, "今天练什么", strategy="deferred")
+    tool_names = {t["function"]["name"] for t in d_user.tools}
+    assert {"get_coach_snapshot", "search_knowledge", "get_tool_doc", "run_tool", "read_tool_result"} <= tool_names
+    assert "search_gear_and_deals" not in tool_names
+    assert "admin_audit_overview" not in tool_names
+    assert "search_gear_and_deals" in d_user.tool_catalog
+    assert "admin_audit_overview" not in d_user.tool_catalog
+
+    # 2. 管理员目录包含 admin_audit_overview；普通用户调 get_tool_doc / run_tool 查管理员工具必须被拒
+    d_admin = await resolve_tools_for_turn(admin_identity, "看看巡检", strategy="deferred")
+    assert "admin_audit_overview" in d_admin.tool_catalog
+
+    doc_denied = await dispatch_tool("get_tool_doc", {"names": ["admin_audit_overview"]}, user_identity)
+    doc_denied_data = json.loads(doc_denied.output_json)
+    assert doc_denied_data["docs"] == []
+    assert doc_denied_data["denied"][0]["tool"] == "admin_audit_overview"
+
+    run_denied = await dispatch_tool("run_tool", {"name": "admin_audit_overview", "args": {}}, user_identity)
+    assert run_denied.status == "blocked"
+    assert run_denied.hook["rule"] == "admin_guard"
+
+    # 3. 无痕模式：目录与 get_tool_doc / run_tool 均物理拦截记忆工具，且不加载 get_coach_snapshot
+    d_inc = await resolve_tools_for_turn(user_identity, "帮我记一下", incognito=True, strategy="deferred")
+    inc_names = {t["function"]["name"] for t in d_inc.tools}
+    assert "get_coach_snapshot" not in inc_names
+    assert "save_note" not in d_inc.tool_catalog
+    assert "search_gear_and_deals" in d_inc.tool_catalog
+    inc_doc = await dispatch_tool("get_tool_doc", {"names": ["save_note"]}, user_identity, incognito=True)
+    assert json.loads(inc_doc.output_json)["denied"][0]["tool"] == "save_note"
+    inc_run = await dispatch_tool(
+        "run_tool",
+        {"name": "save_note", "args": {"note_type": "profile", "title": "x", "body": "y"}},
+        user_identity,
+        incognito=True,
+    )
+    assert inc_run.status == "blocked"
+    assert inc_run.hook["rule"] == "incognito_guard"
+
+    # 4. 表内动态新增一条自定义工具 -> 无需改动系统提示词即可自动出现在目录与 get_tool_doc 中
+    await upsert_tool_entry(
+        tool_name="custom_vo2max_calc",
+        short_desc="估算最大摄氧量与训练配速区间",
+        full_schema={
+            "type": "function",
+            "function": {
+                "name": "custom_vo2max_calc",
+                "description": "估算最大摄氧量",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"cooper_meters": {"type": "integer"}},
+                    "required": ["cooper_meters"],
+                },
+            },
+        },
+        category="training",
+        mount_mode="deferred",
+    )
+    d_after_add = await resolve_tools_for_turn(user_identity, "测一下有氧能力", strategy="deferred")
+    assert "custom_vo2max_calc" in d_after_add.tool_catalog
+    assert "估算最大摄氧量与训练配速区间" in d_after_add.tool_catalog
+    doc_custom = await dispatch_tool("get_tool_doc", {"names": ["custom_vo2max_calc"]}, user_identity)
+    doc_custom_data = json.loads(doc_custom.output_json)
+    assert doc_custom_data["docs"][0]["name"] == "custom_vo2max_calc"
+    assert "cooper_meters" in doc_custom_data["docs"][0]["parameters"]["properties"]
+
+    # 5. run_tool 缺必填参数 -> 自动返回 missingRequired 与 parameters schema 方便自愈
+    missing_res = await dispatch_tool("run_tool", {"name": "calc_best_deal", "args": {}}, user_identity)
+    missing_data = json.loads(missing_res.output_json)
+    assert missing_res.status == "error"
+    assert "product_id" in missing_data["missingRequired"]
+    assert "parameters" in missing_data
+
+    # 6. 表内热停用工具 -> 目录消失，且 get_tool_doc / run_tool 立即拦截
+    await set_tool_enabled("calc_best_deal", False)
+    d_disabled = await resolve_tools_for_turn(user_identity, "帮我算下优惠", strategy="deferred")
+    assert "calc_best_deal" not in d_disabled.tool_catalog
+    run_disabled = await dispatch_tool("run_tool", {"name": "calc_best_deal", "args": {"product_id": 102}}, user_identity)
+    assert run_disabled.status == "blocked"
+    assert run_disabled.hook["rule"] == "tool_disabled"
 
 
 async def test_hybrid_rag_outperforms_legacy_bigram_and_returns_citations():
@@ -141,77 +193,17 @@ async def test_hybrid_rag_outperforms_legacy_bigram_and_returns_citations():
     assert "踝关节扭伤" in top["heading"]
     assert top["citation"].startswith("[injury-prevention.md § ")
 
-    # 验证离线评测指标达到基线红线（防后续退化）
     rag_eval = evaluate_rag()
     assert rag_eval["modes"]["hybrid_rerank"]["recall_at_3"] >= 0.95
     assert rag_eval["modes"]["hybrid_rerank"]["mrr"] > rag_eval["modes"]["legacy_bigram"]["mrr"]
 
-    routing_eval = evaluate_routing()
-    assert routing_eval["strategies"]["context"]["shop_recall"] == 1.0
-    assert routing_eval["strategies"]["context"]["routing_accuracy"] > routing_eval["strategies"]["keyword"]["routing_accuracy"]
-
-
-def test_task_state_schema_version_malformed_and_time_ttl(user_identity: UserIdentity):
-    """验证版本号不兼容/脏 JSON 安静降级、30 分钟时间窗口过期、防呆提示与候选裁剪。"""
-    # 1. 版本号不兼容或脏结构 -> 安静返回 None，绝不抛错
-    assert sanitize_task_state({"v": 99, "activeDomain": "shop", "candidates": []}) is None
-    assert sanitize_task_state({"v": "bad", "activeDomain": "shop"}) is None
-    assert sanitize_task_state({"activeDomain": "shop", "updatedAtSeq": "not-a-num", "candidates": "broken"}) == {
-        "v": TASK_STATE_SCHEMA_VERSION,
-        "activeDomain": "shop",
-        "updatedAtSeq": 0,
-    }
-    decision_bad = route_tools(user_identity, "买第2个", task_state={"v": 2, "activeDomain": "shop"}, current_seq=4)
-    assert decision_bad.resolved_candidate is None
-
-    # 2. 超过 30 分钟未碰 -> 自动过期，不再挂载或注入提示
-    expired_at = (datetime.now(timezone.utc) - timedelta(minutes=35)).replace(microsecond=0).isoformat().replace("+00:00", "Z")
-    stale_time_state = {
-        "v": TASK_STATE_SCHEMA_VERSION,
-        "taskId": "t_old12345",
-        "activeDomain": "shop",
-        "updatedAtSeq": 2,
-        "updatedAt": expired_at,
-        "candidates": [{"index": 1, "productId": 101, "name": "护膝", "priceYuan": "¥89.00"}],
-    }
-    assert is_shop_state_active(stale_time_state, current_seq=4) is False
-    assert build_shop_context_hint(stale_time_state, None, current_seq=4) == ""
-    assert (
-        update_task_state_from_turn(
-            stale_time_state,
-            user_message="今天天气不错",
-            steps=[],
-            current_seq=4,
-        )
-        is None
-    )
-
-    # 3. 候选裁剪（最多 8 条 + 名称截断）与防呆提示文案
-    many_products = [
-        {"productId": i, "name": f"超长护膝商品名{'X' * 100}-{i}", "priceYuan": "¥99.00", "stock": 5, "extraHuge": "A" * 500}
-        for i in range(1, 15)
-    ]
-    updated = update_task_state_from_turn(
-        None,
-        user_message="找护膝",
-        steps=[{"tool": "search_gear_and_deals", "arguments": {}, "result": json.dumps({"products": many_products})}],
-        current_seq=2,
-    )
-    assert updated is not None
-    assert updated["v"] == TASK_STATE_SCHEMA_VERSION
-    assert updated["taskId"].startswith("t_")
-    assert "updatedAt" in updated
-    assert len(updated["candidates"]) == TASK_STATE_MAX_CANDIDATES
-    assert all(len(c["name"]) <= 80 and "extraHuge" not in c for c in updated["candidates"])
-
-    hint = build_shop_context_hint(updated, updated["candidates"][0], current_seq=3)
-    assert "若已换话题请忽略" in hint
-    assert "实时价格库存为准" in hint
+    routing_eval = await evaluate_routing()
+    assert routing_eval["strategies"]["deferred"]["shop_recall"] == 1.0
+    assert routing_eval["strategies"]["deferred"]["avg_tools_mounted"] < routing_eval["strategies"]["full"]["avg_tools_mounted"]
 
 
 async def test_propose_order_checks_live_price_and_stock(user_identity: UserIdentity):
-    """验证签发下单确认卡前实时核验商品价格与库存，绝不轻信 task_state 旧快照。"""
-    # 1. 库存不足 -> 拒绝签发确认卡
+    """验证签发下单确认卡前实时核验商品价格与库存，绝不轻信任何旧快照。"""
     gw_oos = FakeGatewayClient({
         ("GET", "/api/products/102"): {"id": 102, "name": "弹簧护膝", "price": 17900, "stock": 0},
     })
@@ -227,7 +219,6 @@ async def test_propose_order_checks_live_price_and_stock(user_identity: UserIden
     assert card_oos is None
     assert "库存不足" in res_oos["error"]
 
-    # 2. 涨价后按实时价展示，不再展示旧的 ¥159.00
     gw_live = FakeGatewayClient({
         ("GET", "/api/products/102"): {"id": 102, "name": "弹簧护膝（升级款）", "price": 17900, "stock": 12},
     })
@@ -244,74 +235,3 @@ async def test_propose_order_checks_live_price_and_stock(user_identity: UserIden
     assert "弹簧护膝（升级款）" in card_ok["summary"]
     assert "¥179.00" in card_ok["summary"]
     assert "¥159.00" not in card_ok["summary"]
-
-
-async def test_order_confirm_clears_matching_task_id_only_and_incognito_clears(user_identity: UserIdentity):
-    """验证下单成功仅清空匹配 taskId 的便利贴（不误删新任务），且切换无痕会清空 task_state。"""
-    conv = await create_conversation(user_identity.user_id, title="护膝选购")
-    conv_id = conv["id"]
-
-    # 1. 写入旧任务 t_knee0001 并生成绑定该 taskId 的下单卡
-    await update_task_state(
-        user_identity.user_id,
-        conv_id,
-        {
-            "v": 1,
-            "taskId": "t_knee0001",
-            "activeDomain": "shop",
-            "updatedAtSeq": 2,
-            "candidates": [{"index": 1, "productId": 102, "name": "弹簧护膝", "priceYuan": "¥159.00"}],
-        },
-    )
-    gw = FakeGatewayClient({
-        ("GET", "/api/products/102"): {"id": 102, "name": "弹簧护膝", "price": 15900, "stock": 10},
-        ("POST", "/api/orders"): {"id": 888, "orderNo": "ORD888"},
-    })
-    _, card_1 = await propose_shop_action(
-        user_identity,
-        action="create_order",
-        product_id=102,
-        quantity=1,
-        gw=gw,
-        conv_id=conv_id,
-        task_id="t_knee0001",
-    )
-    assert card_1 is not None
-
-    # 模拟并发：用户在付款确认前又新搜了跑鞋，生成了新 taskId = t_shoe0002
-    await update_task_state(
-        user_identity.user_id,
-        conv_id,
-        {
-            "v": 1,
-            "taskId": "t_shoe0002",
-            "activeDomain": "shop",
-            "updatedAtSeq": 4,
-            "candidates": [{"index": 1, "productId": 201, "name": "缓震跑鞋", "priceYuan": "¥399.00"}],
-        },
-    )
-
-    # 确认旧护膝订单 -> 成功，但绝不能误删新跑鞋便利贴 t_shoe0002
-    done_1 = await confirm_or_cancel_ticket(user_identity, card_1["ticketId"], gw=gw)
-    assert done_1["status"] == "succeeded"
-    conv_after_1 = await get_conversation(user_identity.user_id, conv_id)
-    assert conv_after_1 is not None
-    assert conv_after_1["taskState"]["taskId"] == "t_shoe0002"
-
-    # 2. taskId 匹配时 -> 下单成功自动清空便利贴
-    cleared = await clear_task_state_if_matches(user_identity.user_id, conv_id, "t_shoe0002")
-    assert cleared is True
-    conv_after_clear = await get_conversation(user_identity.user_id, conv_id)
-    assert conv_after_clear is not None
-    assert "taskState" not in conv_after_clear
-
-    # 3. 切换无痕模式时顺手清空 task_state
-    await update_task_state(
-        user_identity.user_id,
-        conv_id,
-        {"v": 1, "taskId": "t_temp0003", "activeDomain": "shop", "updatedAtSeq": 6},
-    )
-    await set_incognito(user_identity.user_id, conv_id, True)
-    conv_incog = await get_conversation(user_identity.user_id, conv_id)
-    assert conv_incog is not None
-    assert "taskState" not in conv_incog

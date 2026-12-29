@@ -49,7 +49,7 @@ async def test_switch_to_normal_does_not_reprocess_old_turns(user_identity):
     captured = []
     async def extract(system, prompt, size):
         captured.append(prompt)
-        return {"candidates":[],"health_signals":[],"session_summary":"hello"}
+        return {"candidates": [], "health_signals": []}
     await extract_session_stage1(uid,cid,llm_caller=extract)
     assert "private-one" not in captured[0]
 
@@ -104,7 +104,7 @@ async def test_normal_incognito_normal_preserves_normal_context_and_isolates_pri
 
     async def extract(system, prompt, size):
         captured.append(prompt)
-        return {"candidates": [], "health_signals": [], "session_summary": "ok"}
+        return {"candidates": [], "health_signals": []}
 
     await extract_session_stage1(uid, cid, llm_caller=extract)
     assert len(captured) == 1
@@ -116,10 +116,16 @@ async def test_normal_incognito_normal_preserves_normal_context_and_isolates_pri
     assert conv_latest is not None and "legacyPrivateUntil" not in conv_latest
 
 
-async def test_compact_skips_incognito_and_preserves_summary_across_toggle(user_identity):
+async def test_compact_skips_incognito_and_preserves_summary_across_toggle(
+    user_identity,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from app.config import settings
     from app.engine.compactor import compact_conversation, should_auto_compact
     from app.engine.context_builder import build_messages
     from app.workspace.conv_store import get_conversation
+
+    monkeypatch.setattr(settings, "deepseek_api_key", "")
 
     uid = user_identity.user_id
     cid = (await create_conversation(uid, incognito=False))["id"]
@@ -166,7 +172,7 @@ async def test_memory_batch_keeps_start(user_identity):
     captured = []
     async def extract(system, prompt, size):
         captured.append(prompt)
-        return {"candidates":[],"health_signals":[],"session_summary":"hello"}
+        return {"candidates": [], "health_signals": []}
     await extract_session_stage1(uid,cid,llm_caller=extract)
     assert "turn-0" in captured[0] or await get_extract_watermark(uid,cid) < 1
 
@@ -392,3 +398,190 @@ async def test_gateway_client_sends_internal_source_token_only_with_bearer():
     assert seen_headers[0].get("authorization") == "Bearer jwt-123"
     assert seen_headers[0].get("x-internal-source-token") == "agent-internal-secret"
     assert "x-internal-source-token" not in seen_headers[1]
+
+
+async def test_auto_compact_triggers_by_message_count_before_limit(
+    user_identity,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """短对话在撞到 chat_recent_messages SQL LIMIT 前应由条数上限提前触发自动压缩，防止每轮滑窗破坏 KV Cache。"""
+    from app.config import settings
+    from app.engine.compactor import auto_compact_message_limit, should_auto_compact
+    from app.workspace.conv_store import get_conversation
+
+    monkeypatch.setattr(settings, "chat_recent_messages", 24)
+    monkeypatch.setattr(settings, "chat_max_context_chars", 20000)
+    uid = user_identity.user_id
+    cid = (await create_conversation(uid, title="短对话条数压缩"))["id"]
+    trigger_count = auto_compact_message_limit()
+    assert trigger_count == 20
+
+    for i in range(trigger_count - 1):
+        role = "user" if i % 2 == 0 else "assistant"
+        await append_message(uid, cid, role=role, content=f"短句-{i}")
+
+    conv_before = await get_conversation(uid, cid)
+    assert conv_before is not None
+    assert await should_auto_compact(uid, conv_before, fixed_prefix_chars=2000) is False
+
+    await append_message(uid, cid, role="assistant", content="短句触发边界")
+    conv_at_limit = await get_conversation(uid, cid)
+    assert conv_at_limit is not None
+    assert await should_auto_compact(uid, conv_at_limit, fixed_prefix_chars=2000) is True
+
+
+async def test_auto_compact_respects_dynamic_remaining_budget_for_full_workspace(
+    user_identity,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """工作区较满时，自动压缩应按扣除固定前缀后的剩余历史预算 85% 触发，早于 build_messages 的 pop(0)。"""
+    from app.config import settings
+    from app.engine.compactor import should_auto_compact
+    from app.workspace.conv_store import get_conversation
+
+    monkeypatch.setattr(settings, "chat_recent_messages", 24)
+    monkeypatch.setattr(settings, "chat_max_context_chars", 16000)
+    uid = user_identity.user_id
+    cid = (await create_conversation(uid, title="满工作区动态预算"))["id"]
+
+    # 10 条 × 780 字 = 7,800 字（未达 20 条上限，且远低于旧版固定 13,600 字门槛）
+    for i in range(10):
+        role = "user" if i % 2 == 0 else "assistant"
+        await append_message(uid, cid, role=role, content=f"m{i}:" + "训" * 777)
+
+    conv = await get_conversation(uid, cid)
+    assert conv is not None
+    # 固定前缀轻（2,000 字）-> 剩余 14,000 * 0.85 = 11,900 -> 不触发
+    assert await should_auto_compact(uid, conv, fixed_prefix_chars=2000) is False
+    # 固定前缀重（7,000 字）-> 剩余 9,000 * 0.85 = 7,650 -> 在撞 9,000 pop(0) 前准时触发
+    assert await should_auto_compact(uid, conv, fixed_prefix_chars=7000) is True
+
+
+async def test_compact_summary_prompt_and_injection_contract(user_identity):
+    """验证 COMPACT_SYSTEM 禁留旧工具结果/ID/句柄、fallback 清洗 tr_* 与 build_messages 边界声明。"""
+    from app.engine.compactor import COMPACT_SYSTEM, _extractive_fallback_summary
+    from app.engine.context_builder import build_messages
+    from app.workspace.conv_store import get_conversation, update_compaction
+
+    assert "600 字" in COMPACT_SYSTEM
+    assert "tr_*" in COMPACT_SYSTEM
+    assert "productId" in COMPACT_SYSTEM
+    assert "禁止保留任何工具查询结果" in COMPACT_SYSTEM
+
+    fb = _extractive_fallback_summary(
+        "旧摘要提及 tr_abcdef123456 存档",
+        [{"role": "assistant", "content": "请参考 tr_1234567890ab 中的内容"}],
+    )
+    assert "tr_abcdef123456" not in fb
+    assert "tr_1234567890ab" not in fb
+    assert "[已清理存档]" in fb
+
+    uid = user_identity.user_id
+    cid = (await create_conversation(uid, title="摘要边界声明"))["id"]
+    await update_compaction(uid, cid, "用户偏好夜跑，预算 500 元内。", 8)
+    conv = await get_conversation(uid, cid)
+    assert conv is not None
+    msgs = await build_messages(uid, conv, "继续")
+    summary_sys = next(m["content"] for m in msgs if m["role"] == "system" and "覆盖至第 8 条消息" in m["content"])
+    assert "历史工具结果已清理" in summary_sys
+    assert "重新调用工具查询" in summary_sys
+
+
+async def test_auto_compact_cleans_folded_tool_results_and_keeps_recent(
+    user_identity,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """端到端验证条数自动压缩同步清理被折叠消息的 coach_tool_result，同时保留未折叠区句柄。"""
+    import json
+    from types import SimpleNamespace
+    from app.config import settings
+    from app.engine.compactor import auto_compact_message_limit
+    from app.engine.orchestrator import run_coach_chat
+    from app.workspace.conv_store import get_conversation
+    from app.workspace.tool_result_store import get_tool_result_by_ref, save_turn_tool_results
+    from tests.conftest import make_stream_chunks
+
+    monkeypatch.setattr(settings, "chat_recent_messages", 24)
+    monkeypatch.setattr(settings, "chat_max_context_chars", 20000)
+    uid = user_identity.user_id
+    cid = (await create_conversation(uid, title="自动压缩清存档"))["id"]
+    trigger_count = auto_compact_message_limit()
+
+    early_msg = None
+    recent_msg = None
+    for i in range(trigger_count - 1):
+        role = "user" if i % 2 == 0 else "assistant"
+        row = await append_message(uid, cid, role=role, content=f"简短对话-{i}")
+        if i == 1:
+            early_msg = row
+        if i == trigger_count - 2:
+            recent_msg = row
+
+    assert early_msg is not None and recent_msg is not None
+    early_ref = (
+        await save_turn_tool_results(
+            uid,
+            cid,
+            message_id=early_msg["dbId"],
+            message_seq=early_msg["seq"],
+            incognito=False,
+            full_steps=[
+                {
+                    "tool": "search_gear_and_deals",
+                    "arguments": {"keyword": "跑鞋"},
+                    "result": json.dumps({"products": [{"productId": 101, "name": "旧跑鞋"}]}),
+                }
+            ],
+        )
+    )[0]["refId"]
+    recent_ref = (
+        await save_turn_tool_results(
+            uid,
+            cid,
+            message_id=recent_msg["dbId"],
+            message_seq=recent_msg["seq"],
+            incognito=False,
+            full_steps=[
+                {
+                    "tool": "search_gear_and_deals",
+                    "arguments": {"keyword": "护膝"},
+                    "result": json.dumps({"products": [{"productId": 202, "name": "新护膝"}]}),
+                }
+            ],
+        )
+    )[0]["refId"]
+
+    seen_chat_messages: list[list[dict]] = []
+
+    class FakeAutoCompactLLM:
+        async def _create(self, **kwargs):
+            if kwargs.get("stream") is False:
+                assert kwargs.get("max_tokens") == 1000
+                return SimpleNamespace(
+                    choices=[SimpleNamespace(message=SimpleNamespace(content="摘要：用户偏好夜跑，正在看运动装备。"))]
+                )
+            seen_chat_messages.append(list(kwargs.get("messages") or []))
+            return make_stream_chunks(text="好的，我们继续。")
+
+        @property
+        def chat(self):
+            return SimpleNamespace(completions=SimpleNamespace(create=self._create))
+
+    out = await run_coach_chat(
+        user_identity,
+        "触发第20条自动压缩",
+        conversation_id=cid,
+        llm_client=FakeAutoCompactLLM(),
+    )
+    assert any(n.get("kind") == "context_compacted" for n in out["notices"])
+
+    conv_after = await get_conversation(uid, cid)
+    assert conv_after is not None and conv_after["compactUntilSeq"] == trigger_count - 6
+    # 被折叠的早期工具存档已物理清理，保留区工具存档完好
+    assert await get_tool_result_by_ref(uid, cid, early_ref) is None
+    assert await get_tool_result_by_ref(uid, cid, recent_ref) is not None
+
+    assert seen_chat_messages
+    tail = seen_chat_messages[0][-1]["content"]
+    assert early_ref not in tail
+    assert recent_ref in tail

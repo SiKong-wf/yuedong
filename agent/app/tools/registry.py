@@ -1,21 +1,30 @@
-"""工具注册表、渐进式按需挂载与角色/无痕物理裁剪。
+"""工具注册表、数据库驱动的延迟加载目录、工具结果按需回查与角色/无痕物理裁剪。
 
-原则（借鉴 Claude Code 8.3 与权限配置）：
-1. 常规对话只挂载核心高频工具，减少每轮固定工具定义 Token 税；
-2. 涉及装备/商城/券/秒杀/订单时动态挂载商城工具包；
-3. 非 ADMIN 用户物理不挂载管理端工具；
-4. 无痕会话物理不挂载个人记忆与档案工具。
+原则：
+1. 默认采用 `deferred` 策略：由 MySQL `coach_tool_registry` 表统一维护工具元信息与启停开关；
+   - `mount_mode='eager'` 的高频核心工具常驻 `tools` 参数；
+   - `mount_mode='deferred'` 的扩展/领域工具自动渲染成极简目录注入上下文，配合 `get_tool_doc` + `run_tool` 两阶段按需加载，
+     保持 `tools` 列表稳定以最大化命中 DeepSeek Prefix KV Cache；
+2. 配套只读元工具 `read_tool_result` + Pre-Read Hook，按需读取 `coach_tool_result` 中的静态原文或半静态 ID 骨架；
+3. 非 ADMIN 用户物理不暴露管理端工具，无痕会话物理不暴露个人档案与记忆工具（目录与执行双层守门）。
 """
 
 import json
-import re
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any
 
 from ..auth import UserIdentity
+from ..config import settings
+from ..engine.hooks import validate_tool_result_recall
 from ..gateway_client import GatewayClient, GatewayError
+from ..workspace.memory_store import get_notes_revision
 from ..workspace.sandbox import SandboxViolation
+from ..workspace.tool_result_store import (
+    NOTE_RECALL_TOOLS,
+    REF_ID_PATTERN,
+    get_tool_result_by_ref,
+)
 from .admin_tools import admin_audit_overview
 from .coach_tools import (
     check_in_today,
@@ -33,21 +42,29 @@ from .memory_tools import (
     tool_search_notes,
     tool_update_plan,
 )
-from .router import (
-    RouteDecision,
-    SHOP_KEYWORD_PATTERN,
-    build_shop_context_hint,
-    sanitize_task_state,
-    should_mount_shop_tools,
-)
 from .shop_tools import (
     calc_best_deal,
     get_my_orders_and_coupons,
     propose_shop_action,
     search_gear_and_deals,
 )
+from .tool_store import (
+    get_tool_docs_for_user,
+    get_tool_entry,
+    list_registered_tools,
+    render_deferred_catalog,
+)
 
-SHOP_TRIGGER_PATTERN = SHOP_KEYWORD_PATTERN
+
+@dataclass
+class RouteDecision:
+    """工具路由决策结果（由 coach_tool_registry 表驱动）。"""
+
+    tools: list[dict[str, Any]]
+    reason: str
+    strategy: str = "deferred"
+    tool_catalog: str = ""
+    shop_mounted: bool = False
 
 
 @dataclass
@@ -63,6 +80,8 @@ class ToolExecResult:
     rag_trace: dict[str, Any] | None = None
     hook: dict[str, Any] | None = None
     error: str | None = None
+    effective_tool: str | None = None
+    effective_args: dict[str, Any] | None = None
 
 
 def _fn(name: str, description: str, properties: dict[str, Any], required: list[str] | None = None) -> dict[str, Any]:
@@ -269,72 +288,112 @@ ADMIN_TOOLS: list[dict[str, Any]] = [
     ),
 ]
 
+READ_TOOL_RESULT_SCHEMA: dict[str, Any] = _fn(
+    "read_tool_result",
+    "按队尾【可回查历史工具存档】中的 ref_id 读取本会话未压缩消息对应的静态工具原文或历史 ID 骨架（严禁用于查询实时积分、签到、排名、库存、价格或订单状态）。",
+    {
+        "ref_id": {
+            "type": "string",
+            "description": "存档句柄，例如 tr_a1b2c3d4e5f6",
+        }
+    },
+    required=["ref_id"],
+)
 
-def route_tools(
+DEFERRED_META_TOOLS: list[dict[str, Any]] = [
+    _fn(
+        "get_tool_doc",
+        "查询【可扩展工具目录】中一个或多个工具的完整参数说明书（JSON Schema）。调用扩展工具前，请先调本工具核对准确参数字段。",
+        {
+            "names": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "要查询说明书的工具名列表，如 [\"search_gear_and_deals\", \"calc_best_deal\"]",
+            }
+        },
+        required=["names"],
+    ),
+    _fn(
+        "run_tool",
+        "按工具名与参数对象执行【可扩展工具目录】中的工具（如商城导购、记忆手记、课表更新、健康提案、运营巡检等）。执行前请确认已通过 get_tool_doc 核对参数字段。",
+        {
+            "name": {"type": "string", "description": "目标工具名，必须来自可扩展工具目录"},
+            "args": {"type": "object", "description": "传给目标工具的参数 JSON 对象"},
+        },
+        required=["name"],
+    ),
+]
+
+META_TOOLS: list[dict[str, Any]] = [*DEFERRED_META_TOOLS, READ_TOOL_RESULT_SCHEMA]
+
+META_TOOL_NAMES = frozenset({"get_tool_doc", "run_tool", "read_tool_result"})
+
+
+async def resolve_tools_for_turn(
     identity: UserIdentity,
-    user_message: str,
+    user_message: str = "",
     *,
     incognito: bool = False,
-    task_state: dict[str, Any] | None = None,
-    history: list[dict[str, Any]] | None = None,
-    current_seq: int | None = None,
-    strategy: str = "context",
+    strategy: str = "deferred",
 ) -> RouteDecision:
-    """多轮上下文感知的工具路由 + 权限/无痕物理裁剪。"""
-    tools = [t for t in CORE_TOOLS if not incognito or t["function"]["name"] != "get_coach_snapshot"]
-    if not incognito:
-        tools.extend(MEMORY_TOOLS)
-
-    clean_task_state = sanitize_task_state(task_state)
-    shop_mounted, reason, resolved = should_mount_shop_tools(
-        user_message,
-        task_state=clean_task_state,
-        history=history,
-        current_seq=current_seq,
-        strategy=strategy,
+    """解析本轮工具列表与延迟工具目录（统一由 coach_tool_registry 表驱动）。"""
+    del user_message  # 保留参数位兼容调用方；路由完全由数据库注册表与权限决定
+    entries = await list_registered_tools(
+        only_enabled=True,
+        is_admin=identity.is_admin,
+        incognito=incognito,
     )
-    if shop_mounted:
-        tools.extend(SHOP_TOOLS)
-    if identity.is_admin:
-        tools.extend(ADMIN_TOOLS)
+    shop_available = any(e.category == "shop" for e in entries)
 
-    context_hint = (
-        build_shop_context_hint(clean_task_state, resolved, current_seq=current_seq)
-        if shop_mounted
-        else ""
-    )
-    candidates = list(clean_task_state.get("candidates") or []) if isinstance(clean_task_state, dict) else []
+    if strategy == "full":
+        tools = [
+            e.full_schema
+            for e in entries
+            if isinstance(e.full_schema, dict) and e.full_schema
+        ]
+        if settings.tool_recall_enabled:
+            tools.append(READ_TOOL_RESULT_SCHEMA)
+        return RouteDecision(
+            tools=tools,
+            reason="full_db_tools",
+            strategy="full",
+            tool_catalog="",
+            shop_mounted=shop_available,
+        )
+
+    eager_tools = [
+        e.full_schema
+        for e in entries
+        if e.mount_mode == "eager" and isinstance(e.full_schema, dict) and e.full_schema
+    ]
+    deferred_entries = [e for e in entries if e.mount_mode == "deferred"]
+
+    tools = list(eager_tools)
+    if deferred_entries:
+        tools.extend(DEFERRED_META_TOOLS)
+    if settings.tool_recall_enabled:
+        tools.append(READ_TOOL_RESULT_SCHEMA)
+    tool_catalog = render_deferred_catalog(deferred_entries)
+
     return RouteDecision(
         tools=tools,
-        shop_mounted=shop_mounted,
-        reason=reason,
-        strategy=strategy,
-        resolved_candidate=resolved,
-        context_hint=context_hint,
-        candidates=candidates,
+        reason="deferred_db_catalog",
+        strategy="deferred",
+        tool_catalog=tool_catalog,
+        shop_mounted=shop_available,
     )
 
 
-def select_tools(
-    identity: UserIdentity,
-    user_message: str,
-    *,
-    incognito: bool = False,
-    task_state: dict[str, Any] | None = None,
-    history: list[dict[str, Any]] | None = None,
-    current_seq: int | None = None,
-    strategy: str = "context",
-) -> list[dict[str, Any]]:
-    """渐进式工具选择 + 权限/无痕物理裁剪（兼容旧调用签名）。"""
-    return route_tools(
-        identity,
-        user_message,
-        incognito=incognito,
-        task_state=task_state,
-        history=history,
-        current_seq=current_seq,
-        strategy=strategy,
-    ).tools
+def _blocked_result(detail: str, rule: str, started: float) -> ToolExecResult:
+    payload = json.dumps({"error": detail, "blocked": True, "rule": rule}, ensure_ascii=False)
+    return ToolExecResult(
+        payload,
+        exec_ms=int((time.perf_counter() - started) * 1000),
+        status="blocked",
+        result_bytes=len(payload.encode("utf-8")),
+        hook={"verdict": "block", "rule": rule, "detail": detail},
+        error=detail,
+    )
 
 
 async def dispatch_tool(
@@ -347,9 +406,11 @@ async def dispatch_tool(
     user_message: str = "",
     turn_sport_seconds: dict[str, int] | None = None,
     conv_id: str | None = None,
-    task_id: str | None = None,
+    compact_until_seq: int = 0,
+    mode_start_seq: int = 0,
+    _skip_registry_check: bool = False,
 ) -> ToolExecResult:
-    """统一分发工具调用，把异常转换成结构化 JSON 回灌给模型。"""
+    """统一分发工具调用（含 get_tool_doc / run_tool / read_tool_result 元工具中转与数据库表权限/启停守门）。"""
     started = time.perf_counter()
     args = arguments if isinstance(arguments, dict) else {}
     notice: dict[str, Any] | None = None
@@ -360,29 +421,173 @@ async def dispatch_tool(
     def _elapsed() -> int:
         return int((time.perf_counter() - started) * 1000)
 
+    # 元工具 ①：按工具名从 coach_tool_registry 查询完整参数说明书（严格过滤权限与无痕）
+    if name == "get_tool_doc":
+        raw_names = args.get("names")
+        if isinstance(raw_names, str):
+            names_list = [raw_names]
+        elif isinstance(raw_names, list):
+            names_list = [str(x) for x in raw_names]
+        else:
+            single = args.get("name")
+            names_list = [str(single)] if single else []
+        data = await get_tool_docs_for_user(
+            names_list,
+            is_admin=identity.is_admin,
+            incognito=incognito,
+        )
+        output_json = json.dumps(data, ensure_ascii=False, default=str)[:6000]
+        return ToolExecResult(
+            output_json=output_json,
+            exec_ms=_elapsed(),
+            status="error" if (isinstance(data, dict) and data.get("error") and not data.get("docs")) else "ok",
+            result_bytes=len(output_json.encode("utf-8")),
+            error=str(data.get("error"))[:240] if (isinstance(data, dict) and data.get("error") and not data.get("docs")) else None,
+        )
+
+    # 元工具 ③：按句柄回查本会话未压缩消息对应的外置工具存档（强制经第 2 层确定性 Pre-Read Hook 校验）
+    if name == "read_tool_result":
+        if not settings.tool_recall_enabled:
+            return _blocked_result("当前未启用历史工具结果回查功能", "tool_recall_disabled", started)
+        if not conv_id:
+            return _blocked_result("缺少会话上下文，无法读取历史工具存档", "tool_result_missing_conv", started)
+        ref_id = str(args.get("ref_id") or "").strip()
+        record = (
+            await get_tool_result_by_ref(identity.user_id, conv_id, ref_id)
+            if REF_ID_PATTERN.match(ref_id)
+            else None
+        )
+        tool_entry = None
+        current_notes_rev: int | None = None
+        if record is not None:
+            rec_tool = str(record.get("tool") or "").strip()
+            if rec_tool and rec_tool != "get_tool_doc":
+                tool_entry = await get_tool_entry(rec_tool)
+            if rec_tool in NOTE_RECALL_TOOLS and not incognito:
+                current_notes_rev = await get_notes_revision(identity.user_id)
+
+        block = validate_tool_result_recall(
+            ref_id,
+            record,
+            incognito=incognito,
+            is_admin=identity.is_admin,
+            compact_until_seq=compact_until_seq,
+            mode_start_seq=mode_start_seq,
+            tool_entry=tool_entry,
+            current_notes_revision=current_notes_rev,
+        )
+        if block is not None:
+            return _blocked_result(
+                str(block.get("error") or block.get("detail") or "拒绝回查历史工具存档"),
+                str(block.get("rule") or "tool_result_guard"),
+                started,
+            )
+
+        assert record is not None
+        notice_text = (
+            "该存档仅为历史 ID 与名称骨架，不含最新价格、库存、积分、排名或支付状态；涉及实时数值或操作前请重新调用业务工具。"
+            if record["recallMode"] == "skeleton"
+            else "该存档为本会话静态/准静态工具原文快照，可直接参考其中细节。"
+        )
+        recall_payload = {
+            "refId": record["refId"],
+            "tool": record["tool"],
+            "recallMode": record["recallMode"],
+            "messageSeq": record["messageSeq"],
+            "snapshotAt": record["snapshotAt"],
+            "summary": record["summary"],
+            "data": record["data"],
+            "notice": notice_text,
+        }
+        output_json = json.dumps(recall_payload, ensure_ascii=False, default=str)[:6000]
+        return ToolExecResult(
+            output_json=output_json,
+            exec_ms=_elapsed(),
+            status="ok",
+            result_bytes=len(output_json.encode("utf-8")),
+        )
+
+    # 元工具 ②：按工具名与参数对象代执行扩展工具（先查表校验启停/权限/必填参数，再走统一 dispatch_tool）
+    if name == "run_tool":
+        target_name = str(args.get("name") or "").strip()
+        raw_target_args = args.get("args") if "args" in args else args.get("arguments")
+        target_args = raw_target_args if isinstance(raw_target_args, dict) else {}
+
+        if not target_name:
+            err_msg = "run_tool 缺少必填参数 name（目标工具名）"
+            payload = json.dumps({"error": err_msg}, ensure_ascii=False)
+            return ToolExecResult(payload, exec_ms=_elapsed(), status="error", result_bytes=len(payload.encode("utf-8")), error=err_msg)
+        if target_name in META_TOOL_NAMES:
+            return _blocked_result("禁止通过 run_tool 递归调用元工具", "meta_tool_recursion", started)
+
+        entry = await get_tool_entry(target_name)
+        if entry is None:
+            err_msg = f"工具注册表中不存在工具：{target_name}"
+            payload = json.dumps({"error": err_msg}, ensure_ascii=False)
+            return ToolExecResult(payload, exec_ms=_elapsed(), status="error", result_bytes=len(payload.encode("utf-8")), error=err_msg)
+        if not entry.enabled:
+            return _blocked_result(f"工具 {target_name} 当前已停用", "tool_disabled", started)
+        if entry.role_scope == "admin" and not identity.is_admin:
+            return _blocked_result("无管理员权限，拒绝调用后台工具", "admin_guard", started)
+        if incognito and not entry.allow_incognito:
+            return _blocked_result("无痕模式禁止读写个人档案与记忆", "incognito_guard", started)
+
+        # 校验必填参数；缺失时直接把该工具的 parameters schema 返给模型以便单步自愈
+        fn_block = entry.full_schema.get("function") if isinstance(entry.full_schema, dict) else {}
+        params_schema = (fn_block or {}).get("parameters") if isinstance(fn_block, dict) else {}
+        required_fields = (params_schema or {}).get("required") if isinstance(params_schema, dict) else []
+        if isinstance(required_fields, list) and required_fields:
+            missing = [f for f in required_fields if f not in target_args or target_args.get(f) is None]
+            if missing:
+                err_msg = f"调用 {target_name} 缺少必填参数：{', '.join(missing)}"
+                payload = json.dumps(
+                    {"error": err_msg, "missingRequired": missing, "parameters": params_schema},
+                    ensure_ascii=False,
+                )[:6000]
+                return ToolExecResult(
+                    payload,
+                    exec_ms=_elapsed(),
+                    status="error",
+                    result_bytes=len(payload.encode("utf-8")),
+                    error=err_msg,
+                    effective_tool=target_name,
+                    effective_args=target_args,
+                )
+
+        res = await dispatch_tool(
+            target_name,
+            target_args,
+            identity,
+            incognito=incognito,
+            gw=gw,
+            user_message=user_message,
+            turn_sport_seconds=turn_sport_seconds,
+            conv_id=conv_id,
+            compact_until_seq=compact_until_seq,
+            mode_start_seq=mode_start_seq,
+            _skip_registry_check=True,
+        )
+        res.effective_tool = target_name
+        res.effective_args = target_args
+        return res
+
     # 物理权限与无痕二次硬守门（防止模型幻觉调用被裁剪掉的工具）
     memory_tool_names = {"get_coach_snapshot", "read_note", "search_notes", "save_note", "forget_note", "update_plan", "propose_health_update"}
     if incognito and name in memory_tool_names:
-        detail = "无痕模式禁止读写个人档案与记忆"
-        return ToolExecResult(
-            json.dumps({"error": detail}, ensure_ascii=False),
-            exec_ms=_elapsed(),
-            status="blocked",
-            result_bytes=len(json.dumps({"error": detail}, ensure_ascii=False).encode("utf-8")),
-            hook={"verdict": "block", "rule": "incognito_guard", "detail": detail},
-            error=detail,
-        )
+        return _blocked_result("无痕模式禁止读写个人档案与记忆", "incognito_guard", started)
     if name == "admin_audit_overview" and not identity.is_admin:
-        detail = "无管理员权限，拒绝调用后台工具"
-        payload = json.dumps({"error": detail}, ensure_ascii=False)
-        return ToolExecResult(
-            payload,
-            exec_ms=_elapsed(),
-            status="blocked",
-            result_bytes=len(payload.encode("utf-8")),
-            hook={"verdict": "block", "rule": "admin_guard", "detail": detail},
-            error=detail,
-        )
+        return _blocked_result("无管理员权限，拒绝调用后台工具", "admin_guard", started)
+
+    # 数据库注册表启停与权限校验（运维在表内关闭 enabled=0 时立即生效）
+    if not _skip_registry_check:
+        entry = await get_tool_entry(name)
+        if entry is not None:
+            if not entry.enabled:
+                return _blocked_result(f"工具 {name} 当前已停用", "tool_disabled", started)
+            if entry.role_scope == "admin" and not identity.is_admin:
+                return _blocked_result("无管理员权限，拒绝调用后台工具", "admin_guard", started)
+            if incognito and not entry.allow_incognito:
+                return _blocked_result("无痕模式禁止读写个人档案与记忆", "incognito_guard", started)
 
     try:
         if name == "get_coach_snapshot":
@@ -493,8 +698,6 @@ async def dispatch_tool(
                 order_id=args.get("order_id"),
                 estimated_pay_yuan=str(args.get("estimated_pay_yuan") or ""),
                 gw=gw,
-                conv_id=conv_id,
-                task_id=task_id,
             )
         elif name == "admin_audit_overview":
             data = await admin_audit_overview(

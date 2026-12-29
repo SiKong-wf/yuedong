@@ -2,7 +2,7 @@
 
 支持特性：
 - 100% 幂等：重复执行两次所有表行数完全一致，无重复插入；
-- 全量覆盖：HEALTH.md、health_proposals.json、PLAN.md、notes/*.md + retired/*.md、_meta.json（含 revision / summaries / rejectedNotes / watermarks / usage）、_stage1/*.json、_stage1_failed/*.json、conversations/index.json + *.jsonl + *.feedback.json、_tickets.json；
+- 全量覆盖：HEALTH.md、health_proposals.json、PLAN.md、notes/*.md + retired/*.md、_meta.json（含 revision / rejectedNotes / watermarks / usage）、_stage1/*.json、_stage1_failed/*.json、conversations/index.json + *.jsonl + *.feedback.json、_tickets.json；
 - 所有空字符串 client_message_id 强转 NULL；coach_message_extra 仅非空写入；全部时间统一按 UTC 写入 DATETIME(3)。
 
 用法：
@@ -287,21 +287,16 @@ async def migrate_directory(data_dir: Path, *, dry_run: bool = False) -> dict[st
 
             # 5. _meta.json -> coach_user_meta + coach_rejected_note
             if meta_json:
-                summaries = meta_json.get("latestSessionSummaries")
-                if not isinstance(summaries, list):
-                    summaries = []
                 counts["coach_user_meta"] += 1
                 if not dry_run:
                     stmt = mysql_insert(CoachUserMeta).values(
                         user_id=uid,
                         notes_revision=int(meta_json.get("notesRevision") or 0),
-                        latest_session_summaries=summaries[-5:],
                         updated_at=func.utc_timestamp(3),
                     )
                     stmt = stmt.on_duplicate_key_update(
                         notes_revision=stmt.inserted.notes_revision,
-                        latest_session_summaries=stmt.inserted.latest_session_summaries,
-                        updated_at=func.utc_timestamp(3),
+                        updated_at=stmt.inserted.updated_at,
                     )
                     await session.execute(stmt)
 
@@ -417,7 +412,6 @@ async def migrate_directory(data_dir: Path, *, dry_run: bool = False) -> dict[st
                             extract_watermark=wm,
                             compact_summary=str(conv.get("compactSummary") or ""),
                             compact_until_seq=int(conv.get("compactUntilSeq") or 0),
-                            task_state=conv.get("taskState") if isinstance(conv.get("taskState"), dict) else None,
                             last_message_at=last_msg_dt,
                             created_at=created_dt,
                         )
@@ -430,7 +424,6 @@ async def migrate_directory(data_dir: Path, *, dry_run: bool = False) -> dict[st
                             extract_watermark=stmt.inserted.extract_watermark,
                             compact_summary=stmt.inserted.compact_summary,
                             compact_until_seq=stmt.inserted.compact_until_seq,
-                            task_state=stmt.inserted.task_state,
                             last_message_at=stmt.inserted.last_message_at,
                         )
                         await session.execute(stmt)

@@ -18,14 +18,20 @@ from sqlalchemy.dialects.mysql import insert as mysql_insert
 from sqlalchemy.exc import IntegrityError
 
 from ..db.engine import fmt_utc_iso, session_scope
-from ..db.models import CoachConversation, CoachMessage, CoachMessageExtra, CoachStage1Pending
+from ..db.models import (
+    CoachConversation,
+    CoachMessage,
+    CoachMessageExtra,
+    CoachStage1Pending,
+    CoachToolResult,
+)
 from .sandbox import ConversationBusyError, validate_conv_id, validate_user_id
 
 FEEDBACK_VALUES = ("up", "down")
 
 
 def _conv_to_dict(row: CoachConversation) -> dict[str, Any]:
-    out: dict[str, Any] = {
+    return {
         "id": row.id,
         "title": row.title,
         "incognito": bool(row.incognito),
@@ -38,14 +44,12 @@ def _conv_to_dict(row: CoachConversation) -> dict[str, Any]:
         "lastMessageAt": fmt_utc_iso(row.last_message_at),
         "createdAt": fmt_utc_iso(row.created_at),
     }
-    if row.task_state is not None:
-        out["taskState"] = row.task_state
-    return out
 
 
 def _msg_to_dict(msg: CoachMessage, extra: CoachMessageExtra | None = None) -> dict[str, Any]:
     out: dict[str, Any] = {
         "id": int(msg.seq),
+        "dbId": int(msg.id),
         "seq": int(msg.seq),
         "role": msg.role,
         "content": msg.content,
@@ -118,7 +122,6 @@ async def create_conversation(
                 extract_watermark=0,
                 compact_summary="",
                 compact_until_seq=0,
-                task_state=None,
                 last_message_at=func.utc_timestamp(3),
                 created_at=func.utc_timestamp(3),
             )
@@ -169,7 +172,14 @@ async def set_incognito(user_id: int, conv_id: str, incognito: bool) -> dict[str
             return None
         if int(row.incognito) != target_val:
             row.mode_start_seq = int(row.last_seq or 0)
-            row.task_state = None
+            # 无痕模式切换即清：旧无痕段永不再入上下文且不走 /compact，同步物理删除其工具存档
+            await session.execute(
+                delete(CoachToolResult).where(
+                    CoachToolResult.user_id == uid,
+                    CoachToolResult.conv_id == cid,
+                    CoachToolResult.incognito == 1,
+                )
+            )
         row.incognito = target_val
         await session.flush()
         return _conv_to_dict(row)
@@ -189,6 +199,12 @@ async def delete_conversation(user_id: int, conv_id: str) -> bool:
         if exists is None:
             return False
 
+        await session.execute(
+            delete(CoachToolResult).where(
+                CoachToolResult.conv_id == cid,
+                CoachToolResult.user_id == uid,
+            )
+        )
         await session.execute(
             delete(CoachMessageExtra).where(
                 CoachMessageExtra.conv_id == cid,
@@ -399,54 +415,27 @@ async def append_message(
 
 
 async def update_compaction(user_id: int, conv_id: str, summary: str, until_seq: int) -> None:
-    """保存会话内 /compact 滚动折叠摘要（仅在超上下文预算时触发，保护 Prefix Cache）。"""
+    """保存会话内 /compact 滚动折叠摘要，并同步物理清理被折叠消息对应的外置工具存档。"""
     uid = validate_user_id(user_id)
     cid = validate_conv_id(conv_id)
+    clean_until = int(until_seq)
     async with session_scope() as session:
         await session.execute(
             update(CoachConversation)
             .where(CoachConversation.id == cid, CoachConversation.user_id == uid)
             .values(
                 compact_summary=(summary or "").strip()[:2400],
-                compact_until_seq=int(until_seq),
+                compact_until_seq=clean_until,
             )
         )
-
-
-async def update_task_state(user_id: int, conv_id: str, task_state: dict[str, Any] | None) -> None:
-    """持久化会话级任务态（如活跃商城领域、候选商品有序列表与已选商品）。"""
-    uid = validate_user_id(user_id)
-    cid = validate_conv_id(conv_id)
-    async with session_scope() as session:
         await session.execute(
-            update(CoachConversation)
-            .where(CoachConversation.id == cid, CoachConversation.user_id == uid)
-            .values(task_state=task_state if task_state else None)
-        )
-
-
-async def clear_task_state_if_matches(user_id: int, conv_id: str, task_id: str) -> bool:
-    """按 taskId 条件清空会话 task_state（行锁校验），防止旧订单回调误删用户新开的任务态。"""
-    uid = validate_user_id(user_id)
-    cid = validate_conv_id(conv_id)
-    clean_tid = str(task_id or "").strip()
-    if not clean_tid:
-        return False
-    async with session_scope() as session:
-        row = (
-            await session.execute(
-                select(CoachConversation)
-                .where(CoachConversation.id == cid, CoachConversation.user_id == uid)
-                .with_for_update()
+            delete(CoachToolResult).where(
+                CoachToolResult.user_id == uid,
+                CoachToolResult.conv_id == cid,
+                CoachToolResult.incognito == 0,
+                CoachToolResult.message_seq <= clean_until,
             )
-        ).scalar_one_or_none()
-        if row is None or not isinstance(row.task_state, dict):
-            return False
-        if str(row.task_state.get("taskId") or "").strip() != clean_tid:
-            return False
-        row.task_state = None
-        await session.flush()
-        return True
+        )
 
 
 async def get_feedback_map(user_id: int, conv_id: str) -> dict[str, str]:

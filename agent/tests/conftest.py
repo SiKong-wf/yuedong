@@ -27,6 +27,7 @@ from app.db import redis_client as redis_mod
 from app.db.models import Base
 
 ALL_TABLES = [
+    "coach_tool_result",
     "coach_message_extra",
     "coach_message",
     "coach_conversation",
@@ -39,6 +40,7 @@ ALL_TABLES = [
     "coach_health_proposal",
     "coach_health",
     "coach_action_ticket",
+    "coach_tool_registry",
 ]
 
 

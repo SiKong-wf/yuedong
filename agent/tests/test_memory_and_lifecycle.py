@@ -183,7 +183,6 @@ async def test_two_stage_lifecycle_routes_health_signals_only_to_proposals():
                     "safe_alternatives": ["游泳"],
                 }
             ],
-            "session_summary": "用户反馈跑后左脚踝微痛，并明确要求计划用简洁表格",
         }
 
     async def fake_stage2(system_prompt: str, user_prompt: str, max_tokens: int):
@@ -232,7 +231,7 @@ async def test_bm25_notes_search_and_daily_extraction_quota(monkeypatch):
         await append_message(uid, cid, role="assistant", content="收到")
 
     async def fake_s1(*args):
-        return {"candidates": [], "health_signals": [], "session_summary": "简述"}
+        return {"candidates": [], "health_signals": []}
 
     r1 = await extract_session_stage1(uid, c1["id"], llm_caller=fake_s1)
     r2 = await extract_session_stage1(uid, c2["id"], llm_caller=fake_s1)
@@ -256,7 +255,6 @@ async def test_stage1_accepts_equipment_signals_and_skips_noop_duplicates():
                 {"kind": "update", "basic_info": "176cm 74kg", "remove_equipment": ["划船机"]},
                 {"kind": "update", "equipment": ["壶铃"], "remove_equipment": ["动感单车"]},
             ],
-            "session_summary": "用户更新了家用器械清单",
         }
 
     res = await extract_session_stage1(uid, conv["id"], llm_caller=fake_stage1)
@@ -407,7 +405,6 @@ async def test_rejected_undo_note_and_fast_channel_notices_prevent_resurrection(
                 }
             ],
             "health_signals": [],
-            "session_summary": "讨论早课和听歌习惯",
         }
 
     res = await extract_session_stage1(uid, conv["id"], llm_caller=fake_s1)
@@ -580,7 +577,6 @@ async def test_run_lifecycle_pass_bounded_concurrency_and_timeout_isolation():
                 return {
                     "candidates": [{"type": "profile", "title": "夜练偏好", "body": "喜欢晚上训练与周末游泳"}],
                     "health_signals": [],
-                    "session_summary": "讨论训练时间偏好",
                 }
             return {
                 "ops": [{"op": "add", "type": "profile", "title": "夜练偏好", "body": "喜欢晚上训练与周末游泳"}]
@@ -636,7 +632,6 @@ async def test_lifecycle_dirty_queue_skips_silent_users_and_daily_stale_sweep():
             return {
                 "candidates": [{"type": "profile", "title": "夜跑偏好", "body": "喜欢夜跑和周末游泳"}],
                 "health_signals": [],
-                "session_summary": "记录运动时间偏好",
             }
         return {
             "ops": [{"op": "add", "type": "profile", "title": "夜跑偏好", "body": "喜欢夜跑和周末游泳"}]

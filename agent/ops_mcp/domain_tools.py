@@ -628,7 +628,7 @@ def shadow_replay(
     trace_id: str | None = None,
     query: str | None = None,
     user_id: int = 2,
-    routing_strategy: str = "context",
+    routing_strategy: str = "deferred",
     incognito: bool = False,
     llm_client: Any | None = None,
 ) -> dict[str, Any]:

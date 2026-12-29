@@ -28,7 +28,6 @@ async def _lock_user_row(session: AsyncSession, uid: int) -> None:
         .values(
             user_id=uid,
             notes_revision=0,
-            latest_session_summaries=[],
             updated_at=func.utc_timestamp(3),
         )
         .prefix_with("IGNORE")

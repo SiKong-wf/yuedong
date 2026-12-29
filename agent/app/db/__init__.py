@@ -25,6 +25,8 @@ from .models import (
     CoachRejectedNote,
     CoachStage1Failed,
     CoachStage1Pending,
+    CoachToolRegistry,
+    CoachToolResult,
     CoachUserMeta,
 )
 from .redis_client import (
@@ -63,6 +65,8 @@ __all__ = [
     "CoachRejectedNote",
     "CoachStage1Failed",
     "CoachStage1Pending",
+    "CoachToolRegistry",
+    "CoachToolResult",
     "CoachUserMeta",
     "RedisUnavailableError",
     "acquire_daily_sweep_lock",

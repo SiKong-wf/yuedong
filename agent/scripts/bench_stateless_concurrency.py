@@ -157,7 +157,6 @@ async def run_benchmark() -> dict:
             return {
                 "candidates": [{"type": "profile", "title": "夜跑与游泳偏好", "body": "平时夜跑周末游泳"}],
                 "health_signals": [],
-                "session_summary": "压测摘要",
             }
         return {"ops": [{"op": "add", "type": "profile", "title": "夜跑与游泳偏好", "body": "平时夜跑周末游泳"}]}
 

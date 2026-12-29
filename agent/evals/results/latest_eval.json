@@ -1,157 +1,25 @@
 {
-  "timestamp": "2026-12-20 16:55:48",
+  "timestamp": "2026-12-29 10:16:53",
   "routing": {
     "strategies": {
       "full": {
         "total_turns": 18,
         "shop_recall": 1.0,
-        "non_shop_specificity": 0.0,
-        "routing_accuracy": 0.6111,
+        "non_shop_specificity": 1.0,
+        "routing_accuracy": 1.0,
         "coref_accuracy": 1.0,
-        "avg_tools_mounted": 16.0,
-        "avg_est_tool_tokens": 3111.0,
-        "failures": [
-          {
-            "dialogue": "route_shop_coref_pdf",
-            "turn": 5,
-            "user": "算了不买了，帮我记录今天跑步半小时",
-            "issue": "false_shop_mount"
-          },
-          {
-            "dialogue": "route_shop_compare_and_switch",
-            "turn": 5,
-            "user": "对了帮我查一下赛季排行榜距离前十差多少分",
-            "issue": "false_shop_mount"
-          },
-          {
-            "dialogue": "route_non_shop_clean",
-            "turn": 1,
-            "user": "帮我签个到",
-            "issue": "false_shop_mount"
-          },
-          {
-            "dialogue": "route_non_shop_clean",
-            "turn": 2,
-            "user": "今天跑步半小时，游泳四十分钟，帮我打卡",
-            "issue": "false_shop_mount"
-          },
-          {
-            "dialogue": "route_non_shop_clean",
-            "turn": 3,
-            "user": "我左膝盖有点疼，帮我重新排一下本周课表",
-            "issue": "false_shop_mount"
-          },
-          {
-            "dialogue": "route_non_shop_clean",
-            "turn": 4,
-            "user": "记住我以后改成晚上运动，不晨练了",
-            "issue": "false_shop_mount"
-          },
-          {
-            "dialogue": "route_non_shop_clean",
-            "turn": 5,
-            "user": "运动后一直抽筋应该怎么补水",
-            "issue": "false_shop_mount"
-          }
-        ]
+        "avg_tools_mounted": 17.0,
+        "avg_est_tool_tokens": 3448.0,
+        "failures": []
       },
-      "keyword": {
-        "total_turns": 18,
-        "shop_recall": 0.4545,
-        "non_shop_specificity": 0.8571,
-        "routing_accuracy": 0.6111,
-        "coref_accuracy": 0.0,
-        "avg_tools_mounted": 13.33,
-        "avg_est_tool_tokens": 2623.0,
-        "failures": [
-          {
-            "dialogue": "route_shop_coref_pdf",
-            "turn": 2,
-            "user": "第二双还有大一码的吗",
-            "issue": "missed_shop_tools"
-          },
-          {
-            "dialogue": "route_shop_coref_pdf",
-            "turn": 2,
-            "user": "第二双还有大一码的吗",
-            "issue": "coref_mismatch(expected=102, got=None)"
-          },
-          {
-            "dialogue": "route_shop_coref_pdf",
-            "turn": 3,
-            "user": "就要第二双，帮我用最省钱的方式拍下",
-            "issue": "missed_shop_tools"
-          },
-          {
-            "dialogue": "route_shop_coref_pdf",
-            "turn": 3,
-            "user": "就要第二双，帮我用最省钱的方式拍下",
-            "issue": "coref_mismatch(expected=102, got=None)"
-          },
-          {
-            "dialogue": "route_shop_coref_pdf",
-            "turn": 4,
-            "user": "那就要第二双，帮我下单",
-            "issue": "coref_mismatch(expected=102, got=None)"
-          },
-          {
-            "dialogue": "route_shop_coref_pdf",
-            "turn": 5,
-            "user": "算了不买了，帮我记录今天跑步半小时",
-            "issue": "false_shop_mount"
-          },
-          {
-            "dialogue": "route_shop_compare_and_switch",
-            "turn": 2,
-            "user": "第一个和第三个哪个更划算",
-            "issue": "coref_mismatch(expected=101, got=None)"
-          },
-          {
-            "dialogue": "route_shop_compare_and_switch",
-            "turn": 3,
-            "user": "第三个有现货吗",
-            "issue": "missed_shop_tools"
-          },
-          {
-            "dialogue": "route_shop_compare_and_switch",
-            "turn": 3,
-            "user": "第三个有现货吗",
-            "issue": "coref_mismatch(expected=103, got=None)"
-          },
-          {
-            "dialogue": "route_shop_compare_and_switch",
-            "turn": 4,
-            "user": "就它吧，帮我看看用券怎么买",
-            "issue": "coref_mismatch(expected=103, got=None)"
-          },
-          {
-            "dialogue": "route_cold_start_paraphrase",
-            "turn": 1,
-            "user": "给我来一件性价比高一点的",
-            "issue": "missed_shop_tools"
-          },
-          {
-            "dialogue": "route_cold_start_paraphrase",
-            "turn": 2,
-            "user": "帮我看看有没有未付款的，想结账",
-            "issue": "missed_shop_tools"
-          },
-          {
-            "dialogue": "route_cold_start_paraphrase",
-            "turn": 3,
-            "user": "这双鞋大一码还有货吗",
-            "issue": "missed_shop_tools"
-          }
-        ]
-      },
-      "context": {
+      "deferred": {
         "total_turns": 18,
         "shop_recall": 1.0,
         "non_shop_specificity": 1.0,
         "routing_accuracy": 1.0,
         "coref_accuracy": 1.0,
-        "avg_tools_mounted": 14.44,
-        "avg_est_tool_tokens": 2826.3,
+        "avg_tools_mounted": 9.0,
+        "avg_est_tool_tokens": 1448.0,
         "failures": []
       }
     }
@@ -161,7 +29,7 @@
     "corpus_chunks": 60,
     "query_count": 70,
     "rag_use_concepts": false,
-    "rag_mode": "hybrid_rerank",
+    "rag_mode": "hybrid_api_rerank",
     "refusal_dataset": {
       "out": 40,
       "border": 10,
@@ -173,7 +41,7 @@
         "recall_at_3": 0.9143,
         "mrr": 0.8929,
         "source_hit_at_3": 0.9429,
-        "avg_latency_ms": 0.699,
+        "avg_latency_ms": 0.493,
         "cold_start_ms": null,
         "backend": "none",
         "degraded_mode": null,
@@ -296,7 +164,7 @@
         "recall_at_3": 1.0,
         "mrr": 0.9833,
         "source_hit_at_3": 1.0,
-        "avg_latency_ms": 0.335,
+        "avg_latency_ms": 0.212,
         "cold_start_ms": null,
         "backend": "none",
         "degraded_mode": null,
@@ -352,7 +220,7 @@
         "recall_at_3": 1.0,
         "mrr": 0.9762,
         "source_hit_at_3": 1.0,
-        "avg_latency_ms": 0.629,
+        "avg_latency_ms": 0.373,
         "cold_start_ms": null,
         "backend": "none",
         "degraded_mode": null,
@@ -408,7 +276,7 @@
         "recall_at_3": 1.0,
         "mrr": 0.9833,
         "source_hit_at_3": 1.0,
-        "avg_latency_ms": 0.51,
+        "avg_latency_ms": 0.356,
         "cold_start_ms": null,
         "backend": "none",
         "degraded_mode": null,
@@ -464,7 +332,7 @@
         "recall_at_3": 1.0,
         "mrr": 0.9833,
         "source_hit_at_3": 1.0,
-        "avg_latency_ms": 0.525,
+        "avg_latency_ms": 0.433,
         "cold_start_ms": null,
         "backend": "none",
         "degraded_mode": null,
@@ -516,14 +384,14 @@
         }
       },
       "hybrid_bge_rerank": {
-        "recall_at_1": 0.9571,
+        "recall_at_1": 0.9714,
         "recall_at_3": 1.0,
-        "mrr": 0.9762,
+        "mrr": 0.9833,
         "source_hit_at_3": 1.0,
-        "avg_latency_ms": 11.717,
-        "cold_start_ms": 5798.3,
-        "backend": "fastembed",
-        "degraded_mode": "reranker_unavailable",
+        "avg_latency_ms": 0.443,
+        "cold_start_ms": 8.7,
+        "backend": "unavailable",
+        "degraded_mode": "keyword_only",
         "rerank_reason": null,
         "by_category": {
           "exact": {
@@ -534,15 +402,15 @@
           },
           "paraphrase": {
             "count": 29,
-            "recall_at_1": 0.931,
+            "recall_at_1": 0.9655,
             "recall_at_3": 1.0,
-            "mrr": 0.9598
+            "mrr": 0.9828
           },
           "colloquial_hard": {
             "count": 26,
             "recall_at_1": 0.9615,
             "recall_at_3": 1.0,
-            "mrr": 0.9808
+            "mrr": 0.9744
           }
         },
         "misses": [],
@@ -550,8 +418,8 @@
           "threshold": 0.34,
           "threshold_mode": "absolute",
           "out_refusal_rate": 0.95,
-          "border_false_refusal_rate": 0.2,
-          "in_false_refusal_rate": 0.0143,
+          "border_false_refusal_rate": 0.1,
+          "in_false_refusal_rate": 0.0,
           "out_total": 40,
           "border_total": 10,
           "in_total": 70,

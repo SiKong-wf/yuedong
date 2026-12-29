@@ -1,4 +1,4 @@
-"""yuedong_coach MySQL 8 核心表 ORM 定义（12 张 InnoDB + utf8mb4 表）。
+"""yuedong_coach MySQL 8 核心表 ORM 定义（14 张 InnoDB + utf8mb4 表）。
 
 全部时间列采用 DATETIME(3) 且统一写入 UTC_TIMESTAMP(3) / UTC_DATE()（禁止 NOW()）。
 """
@@ -106,14 +106,13 @@ class CoachNote(Base):
 
 
 class CoachUserMeta(Base):
-    """5. 用户记忆仓元信息：notes_revision 乐观锁 + 最近会话简述。"""
+    """5. 用户记忆仓元信息：notes_revision 乐观锁。"""
 
     __tablename__ = "coach_user_meta"
     __table_args__ = (_MYSQL_TABLE_ARGS,)
 
     user_id: Mapped[int] = mapped_column(BIGINT, primary_key=True, autoincrement=False)
     notes_revision: Mapped[int] = mapped_column(BIGINT, nullable=False, server_default=text("0"))
-    latest_session_summaries: Mapped[list[dict[str, Any]]] = mapped_column(JSON, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DATETIME(fsp=3), nullable=False)
 
 
@@ -174,7 +173,7 @@ class CoachStage1Failed(Base):
 
 
 class CoachConversation(Base):
-    """9a. 会话主表（含无痕开关、滚动折叠水位、任务态与提取水位）。"""
+    """9a. 会话主表（含无痕开关、滚动折叠水位与提取水位）。"""
 
     __tablename__ = "coach_conversation"
     __table_args__ = (
@@ -193,7 +192,6 @@ class CoachConversation(Base):
     extract_watermark: Mapped[int] = mapped_column(INTEGER, nullable=False, server_default=text("0"))
     compact_summary: Mapped[str] = mapped_column(Text, nullable=False)
     compact_until_seq: Mapped[int] = mapped_column(INTEGER, nullable=False, server_default=text("0"))
-    task_state: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
     last_message_at: Mapped[datetime] = mapped_column(DATETIME(fsp=3), nullable=False)
     created_at: Mapped[datetime] = mapped_column(DATETIME(fsp=3), nullable=False)
 
@@ -265,4 +263,53 @@ class CoachActionTicket(Base):
     result: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
     expires_at: Mapped[datetime] = mapped_column(DATETIME(fsp=3), nullable=False)
     started_at: Mapped[datetime | None] = mapped_column(DATETIME(fsp=3), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DATETIME(fsp=3), nullable=False)
+
+
+class CoachToolRegistry(Base):
+    """11. 工具注册表与元数据目录（驱动延迟加载目录生成、get_tool_doc 与 run_tool 权限/启停管控）。"""
+
+    __tablename__ = "coach_tool_registry"
+    __table_args__ = (
+        Index("idx_enabled_mode_order", "enabled", "mount_mode", "sort_order", "tool_name"),
+        _MYSQL_TABLE_ARGS,
+    )
+
+    tool_name: Mapped[str] = mapped_column(VARCHAR(64), primary_key=True)
+    category: Mapped[str] = mapped_column(VARCHAR(32), nullable=False, server_default=text("'core'"))
+    mount_mode: Mapped[str] = mapped_column(VARCHAR(16), nullable=False, server_default=text("'deferred'"))
+    short_desc: Mapped[str] = mapped_column(VARCHAR(160), nullable=False, server_default=text("''"))
+    full_schema: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)
+    role_scope: Mapped[str] = mapped_column(VARCHAR(16), nullable=False, server_default=text("'all'"))
+    allow_incognito: Mapped[int] = mapped_column(TINYINT(1), nullable=False, server_default=text("1"))
+    read_only: Mapped[int] = mapped_column(TINYINT(1), nullable=False, server_default=text("0"))
+    enabled: Mapped[int] = mapped_column(TINYINT(1), nullable=False, server_default=text("1"))
+    sort_order: Mapped[int] = mapped_column(INTEGER, nullable=False, server_default=text("100"))
+    updated_at: Mapped[datetime] = mapped_column(DATETIME(fsp=3), nullable=False)
+
+
+class CoachToolResult(Base):
+    """12. 可安全回查的工具结果外置表（绑定 message_id，与未压缩上下文同生共死，强实时工具绝不入表）。"""
+
+    __tablename__ = "coach_tool_result"
+    __table_args__ = (
+        UniqueConstraint("ref_id", name="uk_ref_id"),
+        Index("idx_user_conv_incog_seq", "user_id", "conv_id", "incognito", "message_seq", "step_idx"),
+        Index("idx_user_conv_msg", "user_id", "conv_id", "message_id"),
+        _MYSQL_TABLE_ARGS,
+    )
+
+    id: Mapped[int] = mapped_column(BIGINT, primary_key=True, autoincrement=True)
+    ref_id: Mapped[str] = mapped_column(VARCHAR(32), nullable=False)
+    user_id: Mapped[int] = mapped_column(BIGINT, nullable=False)
+    conv_id: Mapped[str] = mapped_column(VARCHAR(36), nullable=False)
+    message_id: Mapped[int] = mapped_column(BIGINT, nullable=False)
+    message_seq: Mapped[int] = mapped_column(INTEGER, nullable=False)
+    step_idx: Mapped[int] = mapped_column(INTEGER, nullable=False)
+    tool_name: Mapped[str] = mapped_column(VARCHAR(64), nullable=False)
+    recall_mode: Mapped[str] = mapped_column(VARCHAR(16), nullable=False)
+    incognito: Mapped[int] = mapped_column(TINYINT(1), nullable=False, server_default=text("0"))
+    notes_revision: Mapped[int | None] = mapped_column(BIGINT, nullable=True)
+    summary: Mapped[str] = mapped_column(VARCHAR(160), nullable=False, server_default=text("''"))
+    payload_json: Mapped[str] = mapped_column(MEDIUMTEXT, nullable=False)
     created_at: Mapped[datetime] = mapped_column(DATETIME(fsp=3), nullable=False)

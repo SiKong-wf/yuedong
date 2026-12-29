@@ -45,6 +45,14 @@ from .gateway_client import GatewayError, gateway_client
 from .rag.embedder import reset_embedder_cache
 from .rag.reranker import reset_reranker_cache
 from .runtime import runtime_state
+from .tools.tool_store import (
+    get_tool_entry,
+    list_registered_tools,
+    render_deferred_catalog,
+    set_tool_enabled,
+    sync_builtin_tools,
+    upsert_tool_entry,
+)
 from .workspace.conv_store import (
     create_conversation,
     delete_conversation,
@@ -77,6 +85,7 @@ logger = logging.getLogger(__name__)
 async def lifespan(_: FastAPI):
     runtime_state.reset()
     await init_db()
+    await sync_builtin_tools()
     await init_redis()
     worker_task: asyncio.Task | None = None
     if settings.memory_worker_enabled:
@@ -169,6 +178,22 @@ class NotePatchRequest(BaseModel):
     hook: str | None = None
     why: str | None = None
     howToApply: str | None = None
+
+
+class ToolRegistryUpsertRequest(BaseModel):
+    shortDesc: str = Field(min_length=1, max_length=160)
+    fullSchema: dict[str, Any]
+    category: str = Field(default="custom", max_length=32)
+    mountMode: str = Field(default="deferred", description="eager | deferred")
+    roleScope: str = Field(default="all", description="all | admin")
+    allowIncognito: bool = True
+    readOnly: bool = False
+    enabled: bool = True
+    sortOrder: int = 100
+
+
+class ToolToggleRequest(BaseModel):
+    enabled: bool
 
 
 # ---------------------------------------------------------------------------
@@ -594,3 +619,69 @@ async def api_delete_note(
     if not removed:
         raise HTTPException(status_code=404, detail="手记不存在")
     return {"ok": True}
+
+
+# ---------------------------------------------------------------------------
+# 数据库驱动的工具注册表接口（扩容/启停无需改系统提示词）
+# ---------------------------------------------------------------------------
+
+
+@app.get("/agent/tools")
+async def api_list_tools(
+    incognito: bool = Query(default=False),
+    include_disabled: bool = Query(default=False),
+    identity: UserIdentity = Depends(require_identity),
+) -> dict[str, Any]:
+    only_enabled = not (include_disabled and identity.is_admin)
+    entries = await list_registered_tools(
+        only_enabled=only_enabled,
+        is_admin=identity.is_admin,
+        incognito=incognito,
+        apply_visibility=not (include_disabled and identity.is_admin),
+    )
+    deferred = [e for e in entries if e.enabled and e.mount_mode == "deferred" and e.is_visible_to(is_admin=identity.is_admin, incognito=incognito)]
+    return {
+        "tools": [e.to_dict() for e in entries],
+        "catalogMarkdown": render_deferred_catalog(deferred),
+    }
+
+
+@app.put("/agent/admin/tools/{tool_name}")
+async def api_admin_upsert_tool(
+    tool_name: str,
+    request: ToolRegistryUpsertRequest,
+    identity: UserIdentity = Depends(require_identity),
+) -> dict[str, Any]:
+    if not identity.is_admin:
+        raise HTTPException(status_code=403, detail="仅管理员可维护工具注册表")
+    try:
+        entry = await upsert_tool_entry(
+            tool_name=tool_name,
+            short_desc=request.shortDesc,
+            full_schema=request.fullSchema,
+            category=request.category,
+            mount_mode=request.mountMode,
+            role_scope=request.roleScope,
+            allow_incognito=request.allowIncognito,
+            read_only=request.readOnly,
+            enabled=request.enabled,
+            sort_order=request.sortOrder,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"ok": True, "tool": entry.to_dict()}
+
+
+@app.patch("/agent/admin/tools/{tool_name}")
+async def api_admin_toggle_tool(
+    tool_name: str,
+    request: ToolToggleRequest,
+    identity: UserIdentity = Depends(require_identity),
+) -> dict[str, Any]:
+    if not identity.is_admin:
+        raise HTTPException(status_code=403, detail="仅管理员可维护工具注册表")
+    existing = await get_tool_entry(tool_name)
+    if existing is None:
+        raise HTTPException(status_code=404, detail="工具不存在")
+    updated = await set_tool_enabled(tool_name, request.enabled)
+    return {"ok": True, "tool": updated.to_dict() if updated else None}

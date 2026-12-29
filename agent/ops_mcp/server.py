@@ -157,7 +157,7 @@ try:
         trace_id: str | None = None,
         query: str | None = None,
         user_id: int = 2,
-        routing_strategy: str = "context",
+        routing_strategy: str = "deferred",
         incognito: bool = False,
     ) -> str:
         """[L1] 在临时 DATA_DIR + 隔离网关中重跑历史提问，输出新旧 trace 并排 diff，绝不触碰真实用户沙箱。"""

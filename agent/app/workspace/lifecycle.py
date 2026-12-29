@@ -57,7 +57,6 @@ from .memory_store import (
     increment_daily_extract_count,
     make_slug,
     read_index,
-    record_session_summary,
     retire_note_in_session,
     retire_stale_notes,
     save_note_in_session,
@@ -95,8 +94,7 @@ STAGE1_SYSTEM = """你是悦动 AI 运动教练的后台记忆提取员（Stage 
   ],
   "health_signals": [
     {"kind":"add|update|resolve","part":"部位(纯条件/器械变更可留空)","description":"情况描述","forbidden_actions":[],"safe_alternatives":[],"basic_info":"","equipment":[],"remove_equipment":[]}
-  ],
-  "session_summary": "不超过60字的本次对话主题与进展简述"
+  ]
 }
 没有新信息时 candidates 和 health_signals 输出空数组。"""
 
@@ -535,10 +533,6 @@ async def extract_session_stage1(
     if not latest or latest.get("incognito"):
         return None
 
-    summary = str(data.get("session_summary") or "").strip()
-    if summary:
-        await record_session_summary(uid, conv_id, summary)
-
     for sig in (data.get("health_signals") or [])[:3]:
         if _has_health_signal_content(sig) and not _is_noop_health_signal(sig, health):
             await add_proposal(uid, sig, source=f"stage1:{conv_id}")
@@ -569,7 +563,7 @@ async def extract_session_stage1(
         await increment_daily_extract_count(uid, today_str)
     except RedisUnavailableError:
         pass
-    return {"candidates": candidates, "session_summary": summary}
+    return {"candidates": candidates}
 
 
 async def consolidate_user_stage2(

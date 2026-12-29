@@ -10,7 +10,7 @@ from app.engine.orchestrator import stream_coach_chat
 from app.engine.pulse import build_coach_pulse
 from app.main import app
 from app.tools.coach_tools import get_coach_snapshot
-from app.tools.registry import select_tools
+from app.tools.registry import resolve_tools_for_turn
 from app.tools.shop_tools import calc_best_deal
 from app.workspace.plan_store import save_plan
 from conftest import FakeGatewayClient, make_stream_chunks
@@ -84,18 +84,21 @@ async def test_calc_best_deal_compares_seckill_and_coupons(user_identity: UserId
     assert deal["bestOption"]["payYuan"] == "¥85.00"
 
 
-def test_progressive_tool_disclosure_and_admin_pruning(user_identity: UserIdentity, admin_identity: UserIdentity):
-    normal_tools = {t["function"]["name"] for t in select_tools(user_identity, "今天练啥")}
-    assert "search_gear_and_deals" not in normal_tools
-    assert "admin_audit_overview" not in normal_tools
+async def test_progressive_tool_disclosure_and_admin_pruning(user_identity: UserIdentity, admin_identity: UserIdentity):
+    user_decision = await resolve_tools_for_turn(user_identity, "今天练啥")
+    user_tools = {t["function"]["name"] for t in user_decision.tools}
+    assert "search_gear_and_deals" not in user_tools
+    assert "admin_audit_overview" not in user_tools
+    assert "read_tool_result" in user_tools
+    assert "search_gear_and_deals" in user_decision.tool_catalog
+    assert "admin_audit_overview" not in user_decision.tool_catalog
 
-    shop_tools = {t["function"]["name"] for t in select_tools(user_identity, "想买个护膝看看有没有优惠券")}
-    assert "search_gear_and_deals" in shop_tools
-    assert "calc_best_deal" in shop_tools
-    assert "admin_audit_overview" not in shop_tools
+    admin_decision = await resolve_tools_for_turn(admin_identity, "巡检一下异常记录")
+    assert "admin_audit_overview" in admin_decision.tool_catalog
 
-    admin_tools = {t["function"]["name"] for t in select_tools(admin_identity, "巡检一下异常记录")}
-    assert "admin_audit_overview" in admin_tools
+    admin_full = await resolve_tools_for_turn(admin_identity, "巡检一下异常记录", strategy="full")
+    admin_full_tools = {t["function"]["name"] for t in admin_full.tools}
+    assert "admin_audit_overview" in admin_full_tools
 
 
 async def test_coach_pulse_generates_dynamic_capsules(user_identity: UserIdentity):

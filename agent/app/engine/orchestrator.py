@@ -23,23 +23,24 @@ from ..auth import UserIdentity
 from ..config import settings
 from ..gateway_client import GatewayClient
 from ..observability.trace import TraceCollector, export_trace, mask_payload, mask_text
-from ..tools.registry import dispatch_tool, route_tools
-from ..tools.router import _new_task_id, sanitize_task_state, update_task_state_from_turn
+from ..tools.registry import dispatch_tool, resolve_tools_for_turn
 from ..workspace.conv_store import (
     append_message,
     create_conversation,
     get_conversation,
     list_messages,
-    update_task_state,
 )
 from ..workspace.sandbox import ConversationBusyError, conversation_generation_guard
+from ..workspace.tool_result_store import save_turn_tool_results
 from .compactor import compact_conversation, should_auto_compact
-from .context_builder import build_messages
+from .context_builder import build_messages, build_workspace_block, estimate_fixed_prefix_chars
 
 logger = logging.getLogger(__name__)
 
 # 同轮可安全并发执行的纯只读 L0 工具集合（含写操作时强制串行以防状态竞争）
 CONCURRENT_READ_ONLY_TOOLS = frozenset({
+    "get_tool_doc",
+    "read_tool_result",
     "get_coach_snapshot",
     "get_leaderboard_gap",
     "search_knowledge",
@@ -184,9 +185,10 @@ async def _maybe_auto_compact(
     conv: dict[str, Any],
     *,
     llm_client: Any | None,
+    fixed_prefix_chars: int | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any] | None]:
-    """逼近上下文预算时自动折叠较早历史，保护 Prefix KV Cache；失败时降级继续。"""
-    if not await should_auto_compact(user_id, conv):
+    """逼近上下文预算或条数上限时自动折叠较早历史，保护 Prefix KV Cache；失败时降级继续。"""
+    if not await should_auto_compact(user_id, conv, fixed_prefix_chars=fixed_prefix_chars):
         return conv, None
     conv_id = str(conv["id"])
     try:
@@ -282,7 +284,8 @@ async def _execute_tool_calls(
     user_text: str,
     turn_sport_seconds: dict[str, int],
     conv_id: str | None = None,
-    task_id: str | None = None,
+    compact_until_seq: int = 0,
+    mode_start_seq: int = 0,
 ) -> list[Any]:
     """同一轮全为只读 L0 工具时并发执行降延迟；涉及 L1/L2 写工具时严格串行防竞争。"""
     def _invoke(call: dict[str, Any], parsed_args: dict[str, Any]) -> Any:
@@ -295,11 +298,21 @@ async def _execute_tool_calls(
             user_message=user_text,
             turn_sport_seconds=turn_sport_seconds,
             conv_id=conv_id,
-            task_id=task_id,
+            compact_until_seq=compact_until_seq,
+            mode_start_seq=mode_start_seq,
         )
 
+    def _is_read_only_call(call: dict[str, Any], parsed_args: dict[str, Any]) -> bool:
+        cname = call["name"]
+        if cname in CONCURRENT_READ_ONLY_TOOLS:
+            return True
+        if cname == "run_tool":
+            target = str(parsed_args.get("name") or "").strip()
+            return target in CONCURRENT_READ_ONLY_TOOLS
+        return False
+
     can_parallel = len(parsed_calls) >= 2 and all(
-        call["name"] in CONCURRENT_READ_ONLY_TOOLS for call, _ in parsed_calls
+        _is_read_only_call(call, args) for call, args in parsed_calls
     )
     if can_parallel:
         return list(await asyncio.gather(*(_invoke(c, args) for c, args in parsed_calls)))
@@ -388,7 +401,7 @@ async def stream_coach_chat(
     client_message_id: str | None = None,
     llm_client: Any | None = None,
     gw: GatewayClient | None = None,
-    routing_strategy: str = "context",
+    routing_strategy: str = "deferred",
 ) -> AsyncIterator[dict[str, Any]]:
     """执行一次完整的真流式对话生命周期。"""
     user_id = identity.user_id
@@ -420,8 +433,6 @@ async def stream_coach_chat(
         full_steps: list[dict[str, Any]] = []
         action_cards: list[dict[str, Any]] = []
         turn_sport_seconds: dict[str, int] = {}
-        active_task_id: str | None = None
-        preferred_task_id: str | None = None
         usage_total = _empty_usage()
         accumulated_text: list[str] = []
         first_token_ms: int | None = None
@@ -463,16 +474,24 @@ async def stream_coach_chat(
                     first_token_ms=first_token_ms,
                     elapsed_ms_val=int(assistant_msg.get("elapsedMs") or elapsed_ms()),
                 )
-            if not is_incognito:
-                next_task_state = update_task_state_from_turn(
-                    conv.get("taskState"),
-                    user_message=user_text,
-                    steps=full_steps,
-                    current_seq=int(assistant_msg.get("seq") or 0),
-                    resolved_candidate=route_decision.resolved_candidate,
-                    preferred_task_id=preferred_task_id,
-                )
-                await update_task_state(user_id, conv_id, next_task_state)
+            if full_steps and assistant_msg.get("dbId"):
+                try:
+                    await save_turn_tool_results(
+                        user_id,
+                        conv_id,
+                        message_id=int(assistant_msg["dbId"]),
+                        message_seq=int(assistant_msg.get("seq") or 0),
+                        incognito=is_incognito,
+                        full_steps=full_steps,
+                    )
+                except Exception as recall_exc:  # noqa: BLE001 - 工具存档落盘失败不阻断已完成的回答
+                    logger.warning(
+                        "外置工具结果存档失败（已忽略）user=%s conv=%s seq=%s err=%s",
+                        user_id,
+                        conv_id,
+                        assistant_msg.get("seq"),
+                        recall_exc,
+                    )
             return {
                 "event": "done",
                 "data": {
@@ -552,7 +571,28 @@ async def stream_coach_chat(
                 )
                 yield _start_event(conv_id, conv, is_incognito, user_msg["id"])
 
-                conv, comp_notice = await _maybe_auto_compact(user_id, conv, llm_client=llm_client)
+                route_decision = await resolve_tools_for_turn(
+                    identity,
+                    user_text,
+                    incognito=is_incognito,
+                    strategy=routing_strategy,
+                )
+                tools = route_decision.tools
+                workspace_block = "" if is_incognito else await build_workspace_block(user_id)
+                fixed_prefix_chars = estimate_fixed_prefix_chars(
+                    incognito=is_incognito,
+                    workspace_block=workspace_block,
+                    tool_catalog=route_decision.tool_catalog,
+                    compact_summary=str(conv.get("compactSummary") or ""),
+                    compact_until=int(conv.get("compactUntilSeq") or 0),
+                )
+
+                conv, comp_notice = await _maybe_auto_compact(
+                    user_id,
+                    conv,
+                    llm_client=llm_client,
+                    fixed_prefix_chars=fixed_prefix_chars,
+                )
                 if comp_notice is not None:
                     notices.append(comp_notice)
                     yield {"event": "notice", "data": comp_notice}
@@ -566,22 +606,6 @@ async def stream_coach_chat(
                     only_private=is_incognito,
                     include_extra=False,
                 )
-                clean_conv_task_state = None if is_incognito else sanitize_task_state(conv.get("taskState"))
-                active_task_id = (
-                    str(clean_conv_task_state.get("taskId") or "").strip() or None
-                    if isinstance(clean_conv_task_state, dict)
-                    else None
-                )
-                route_decision = route_tools(
-                    identity,
-                    user_text,
-                    incognito=is_incognito,
-                    task_state=clean_conv_task_state,
-                    history=recent_history,
-                    current_seq=int(user_msg.get("seq") or 0),
-                    strategy=routing_strategy,
-                )
-                tools = route_decision.tools
                 trace.set_route(
                     strategy=routing_strategy,
                     reason=route_decision.reason,
@@ -597,7 +621,8 @@ async def stream_coach_chat(
                     user_id,
                     conv,
                     user_text,
-                    extra_tail_hint=route_decision.context_hint,
+                    tool_catalog=route_decision.tool_catalog,
+                    workspace_block=workspace_block,
                 )
                 client = llm_client or _default_llm_client()
 
@@ -658,7 +683,18 @@ async def stream_coach_chat(
                     )
                     messages.append(assistant_tool_msg)
                     for call, parsed_args in parsed_calls:
-                        yield {"event": "tool", "data": {"tool": call["name"], "arguments": parsed_args}}
+                        if call["name"] == "run_tool" and isinstance(parsed_args.get("name"), str) and parsed_args["name"].strip():
+                            raw_inner = parsed_args.get("args") if "args" in parsed_args else parsed_args.get("arguments")
+                            yield {
+                                "event": "tool",
+                                "data": {
+                                    "tool": parsed_args["name"].strip(),
+                                    "arguments": raw_inner if isinstance(raw_inner, dict) else {},
+                                    "via": "run_tool",
+                                },
+                            }
+                        else:
+                            yield {"event": "tool", "data": {"tool": call["name"], "arguments": parsed_args}}
 
                     exec_results = await _execute_tool_calls(
                         parsed_calls,
@@ -667,30 +703,33 @@ async def stream_coach_chat(
                         gw=gw,
                         user_text=user_text,
                         turn_sport_seconds=turn_sport_seconds,
-                        conv_id=None if is_incognito else conv_id,
-                        task_id=None if is_incognito else (preferred_task_id or active_task_id),
+                        conv_id=conv_id,
+                        compact_until_seq=int(conv.get("compactUntilSeq") or 0),
+                        mode_start_seq=int(conv.get("modeStartSeq") or 0),
                     )
 
                     for call_idx, ((call, parsed_args), exec_res) in enumerate(zip(parsed_calls, exec_results)):
-                        tool_name = call["name"]
-                        if not is_incognito and tool_name == "search_gear_and_deals" and exec_res.status == "ok":
-                            preferred_task_id = _new_task_id()
-                            active_task_id = preferred_task_id
+                        tool_name = exec_res.effective_tool or call["name"]
+                        effective_args = (
+                            exec_res.effective_args
+                            if exec_res.effective_args is not None
+                            else parsed_args
+                        )
                         steps.append({
                             "tool": tool_name,
-                            "arguments": parsed_args,
+                            "arguments": effective_args,
                             "result": exec_res.output_json[:1200],
                         })
                         full_steps.append({
                             "tool": tool_name,
-                            "arguments": parsed_args,
+                            "arguments": effective_args,
                             "result": exec_res.output_json,
                         })
                         _record_tool_trace(
                             trace,
                             call_idx,
                             tool_name,
-                            parsed_args,
+                            effective_args,
                             exec_res,
                             llm_ms=llm_ms,
                             step_usage=step_usage,
@@ -764,7 +803,7 @@ async def run_coach_chat(
     client_message_id: str | None = None,
     llm_client: Any | None = None,
     gw: GatewayClient | None = None,
-    routing_strategy: str = "context",
+    routing_strategy: str = "deferred",
 ) -> dict[str, Any]:
     """非流式封装（兼容 /agent/chat）。"""
     done_data: dict[str, Any] = {}

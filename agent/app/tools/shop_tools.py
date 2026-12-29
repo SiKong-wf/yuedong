@@ -269,15 +269,10 @@ async def propose_shop_action(
     order_id: int | None = None,
     estimated_pay_yuan: str = "",
     gw: GatewayClient | None = None,
-    conv_id: str | None = None,
-    task_id: str | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any] | None]:
     """L2 敏感写：签发领券 / 下单 / 秒杀 / 模拟支付 / 取消订单确认卡。"""
     act = (action or "").strip().lower()
     client = gw or gateway_client
-    task_meta: dict[str, Any] = {}
-    if conv_id and task_id:
-        task_meta = {"_convId": str(conv_id), "_taskId": str(task_id)}
 
     if act == "receive_coupon":
         if not coupon_id:
@@ -296,7 +291,7 @@ async def propose_shop_action(
         if not product_id:
             return {"error": "下单必须提供 product_id"}, None
         qty = max(1, int(quantity or 1))
-        # 下单签发确认卡前必须实时复查商品价格与库存，绝不轻信 task_state 快照
+        # 下单签发确认卡前必须实时复查商品价格与库存，绝不轻信任何历史快照
         try:
             live_product = await client.get(f"/api/products/{int(product_id)}", identity.token)
         except Exception as exc:  # noqa: BLE001
@@ -348,7 +343,6 @@ async def propose_shop_action(
                 "quantity": qty,
                 "userCouponId": int(user_coupon_id) if user_coupon_id else None,
                 "receiveCouponId": int(coupon_id) if coupon_id else None,
-                **task_meta,
             },
         )
         return {"ticketCreated": True, "card": card}, card
@@ -367,7 +361,7 @@ async def propose_shop_action(
                 {"label": "秒杀活动 ID", "value": str(seckill_id)},
                 {"label": "数量", "value": str(qty)},
             ],
-            payload={"seckillId": int(seckill_id), "quantity": qty, **task_meta},
+            payload={"seckillId": int(seckill_id), "quantity": qty},
         )
         return {"ticketCreated": True, "card": card}, card
 

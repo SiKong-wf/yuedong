@@ -506,7 +506,6 @@ def inject_case(case: dict[str, Any], *, target_root: Path | None = None) -> Cas
                         extract_watermark=0,
                         compact_summary="",
                         compact_until_seq=0,
-                        task_state=None,
                         last_message_at=func.utc_timestamp(3),
                         created_at=func.utc_timestamp(3),
                     ).on_duplicate_key_update(last_seq=seq)
