@@ -2,7 +2,7 @@
 
 - **压测日期**：`2026-12-25`
 - **压测工具**：Apache JMeter `5.6.3`（Non-GUI 模式，HTTP/1.1 Keep-Alive）+ MySQL 8.0 `EXPLAIN ANALYZE`
-- **测试环境**：Windows 11 本机全栈单机（16 逻辑核 / 13.7 GB 内存）、JDK 17、MySQL 8.0（4 库 19 表）、Redis 7、RabbitMQ 3.x、Nacos 2.2.3
+- **测试环境**：Windows 11 本机全栈单机（16 逻辑核 / 13.7 GB 内存）、JDK 17、MySQL 8.0（4 业务库 20 表，含 `user_season_points`）、Redis 7、RabbitMQ 3.x、Nacos 2.2.3
 - **统一规范**：被测服务均以标准 JVM 参数 `-Xms512m -Xmx1024m -XX:+UseG1GC` 启动，直连业务端口（`:8084` / `:8083`）通过 `X-User-Id` 注入独立测试身份以隔离网关限流干扰；压测前均执行 JVM 预热，采用独立压测 ID 段并在压测结束后全量清理。
 
 ---
@@ -83,8 +83,9 @@ java -Xms512m -Xmx1024m -XX:+UseG1GC "-Dfile.encoding=UTF-8" -jar yuedong-produc
 $env:YD_INTEGRATION='true'; $env:YD_REDIS_INTEGRATION='true'
 mvn -pl yuedong-product -am test "-Dtest=PurchaseLedgerConcurrencyTest,PurchaseLuaScriptTest" "-Dsurefire.failIfNoSpecifiedTests=false"
 
-# 3. 运行 AI 教练全套单测与真机 Eval（详见 docs/eval-report.md）
+# 3. 运行 AI 教练全套单测、无状态并发压测与真机 Eval（详见 docs/eval-report.md）
 cd agent
-uv run pytest -q
+uv run --extra ops pytest -q
+uv run python scripts/bench_stateless_concurrency.py
 uv run python -m evals.run_eval --live
 ```

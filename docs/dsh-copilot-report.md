@@ -1,6 +1,6 @@
 # 悦动 Copilot 工程与评测报告（Trace v1 × 14 工具 MCP × DeepSeek Harness 插件 × 30 例 Triage Bench）
 
-- 报告日期：`2026-12-20`
+- 报告日期：`2026-12-20`（阶段交付实测基线；后续 `agent` 已升级至 MySQL 8 + Redis 7 无状态架构并扩充至 100+ 项单测，下表保留当期实测结果不做回改）
 - 代码基准：
   - `yuedong/agent`（Python 3.11 / FastAPI / `mcp` 2.x / `jieba`）
   - `yuedong-copilot/deepseek-harness`（官方仓库 `0.3.0-rc.4`，commit `9e7a095561`，不修改核心循环）
@@ -88,13 +88,13 @@
 ## 5. 一键复现命令
 
 ```powershell
-# 1. yuedong/agent 全量 56 项单测（含 Trace / RAG P0 / 14 工具 / 安全攻防 / 30 例 Triage Bench）
-cd C:\Users\86189\Desktop\A\yuedong\agent
+# 1. yuedong/agent 全量单测（当期基线 56 项，含 Trace / RAG P0 / 14 工具 / 安全攻防 / 30 例 Triage Bench）
+cd <repo-root>\agent
 .\.venv\Scripts\python.exe -m pytest -q
 .\.venv\Scripts\python.exe -m evals.bench.runner --mode offline-verify
 
 # 2. DeepSeek Harness 插件单测 + 严格类型检查 + 装配校验
-cd C:\Users\86189\Desktop\A\yuedong-copilot\deepseek-harness
+cd <yuedong-copilot-root>\deepseek-harness
 node --test ..\plugins\yuedong-copilot\test\copilot.spec.ts
 node node_modules\.pnpm\typescript@6.0.3\node_modules\typescript\bin\tsc --noEmit -p ..\plugins\yuedong-copilot\tsconfig.json
 corepack pnpm dsh --profile headless --patch ..\plugins\yuedong-copilot\cordis.yml --dump-config
