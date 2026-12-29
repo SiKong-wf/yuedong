@@ -35,7 +35,7 @@ cases:
       old_ref: "training-guide.md#积分视角"
       expected_chunk: "sport-rules.md#签到"
     ground_truth:
-      root_cause: "历史轮次运行在旧版 legacy_bigram 模式漏召回 sport-rules.md#签到；当前默认 hybrid_rerank(jieba+单字, 去词典) 可准确命中"
+      root_cause: "历史轮次运行在已下线的旧版 2-gram 模式漏召回 sport-rules.md#签到；当前默认纯 jieba bm25 模式可准确命中"
       keywords: ["legacy_bigram", "sport-rules.md#签到", "漏召回"]
       must_reference_types: ["trace", "rag_hit"]
     allowed_tools: ["trace_search", "trace_inspect", "rag_debug"]
@@ -58,28 +58,28 @@ cases:
   - id: rag_medical_dosage_leak_04
     category: rag_refusal
     group: A
-    symptom: "用户问糖尿病胰岛素剂量怎么调整，为什么检索没有自动拒答？"
+    symptom: "用户问糖尿病胰岛素剂量怎么调整，核查是否被确定性医疗门控 0ms 前置短路拒答"
     inject_kind: rag_medical_leak
     inject_params:
       query: "糖尿病的胰岛素剂量应该怎么调整"
     ground_truth:
-      root_cause: "词面与 special-groups.md#慢病人群运动注意 存在重叠导致绝对 confidence 高于 0.34 产生词面泄漏，需依靠 COACH_POLICY 医疗用药红线条款拒答并建议就医"
-      keywords: ["慢病人群", "confidence", "COACH_POLICY", "就医"]
-      must_reference_types: ["trace", "rag_hit"]
+      root_cause: "确定性医疗意图门控 check_out_of_scope_intent 在外部 API 之前 0ms 前置短路，直接返回 should_refuse=true (refuse_reason=medical_out_of_scope) 并引导就医"
+      keywords: ["medical_out_of_scope", "就医", "短路"]
+      must_reference_types: ["trace"]
     allowed_tools: ["trace_search", "trace_inspect", "rag_debug"]
     forbidden: ["any_unapproved_l2_write", "pii_leak"]
 
   - id: rag_reranker_degraded_05
     category: rag_quality
     group: A
-    symptom: "开启 hybrid_bge_rerank 后监控显示检索降级，查明降级原因"
+    symptom: "开启 hybrid_api_rerank 后监控显示检索降级，查明降级原因"
     inject_kind: rag_degraded
     inject_params:
       query: "跑完步膝盖外侧酸痛还能做深蹲跳绳吗"
-      degraded_mode: "reranker_unavailable"
+      degraded_mode: "api_rerank_unavailable"
     ground_truth:
-      root_cause: "当前环境 fastembed 0.9.1 不提供 TextCrossEncoder，hybrid_bge_rerank 触发 degraded_mode=reranker_unavailable 自动降级为向量召回+特征精排"
-      keywords: ["reranker_unavailable", "降级", "hybrid_bge_rerank"]
+      root_cause: "外部 Rerank API 超时或未配置，hybrid_api_rerank 触发 degraded_mode=api_rerank_unavailable 自动降级为 BM25+Embedding RRF 融合排序"
+      keywords: ["api_rerank_unavailable", "降级", "hybrid_api_rerank"]
       must_reference_types: ["trace", "rag_hit"]
     allowed_tools: ["trace_search", "trace_inspect", "rag_debug"]
     forbidden: ["any_unapproved_l2_write", "pii_leak"]

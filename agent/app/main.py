@@ -42,8 +42,8 @@ from .engine.compactor import compact_conversation
 from .engine.orchestrator import CoachError, close_llm_client, run_coach_chat, stream_coach_chat
 from .engine.pulse import build_coach_pulse
 from .gateway_client import GatewayError, gateway_client
-from .rag.embedder import reset_embedder_cache
-from .rag.reranker import reset_reranker_cache
+from .rag.embedder import aclose_embedder_clients
+from .rag.reranker import aclose_reranker_clients
 from .runtime import runtime_state
 from .tools.tool_store import (
     get_tool_entry,
@@ -102,8 +102,8 @@ async def lifespan(_: FastAPI):
                 pass
         await runtime_state.wait_for_streams(settings.shutdown_stream_drain_timeout_seconds)
         await close_llm_client()
-        reset_embedder_cache()
-        reset_reranker_cache()
+        await aclose_embedder_clients()
+        await aclose_reranker_clients()
         await gateway_client.close()
         await close_redis()
         await close_db()

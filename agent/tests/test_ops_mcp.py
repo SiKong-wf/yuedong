@@ -134,7 +134,7 @@ def test_trace_inspect_returns_full_trace_and_evidence():
 
 
 def test_seed_traces_generation_and_flag_distribution():
-    retriever = get_retriever(settings.knowledge_path, use_concepts=settings.rag_use_concepts)
+    retriever = get_retriever(settings.knowledge_path)
     traces = build_seed_traces(retriever, count=40)
     assert len(traces) == 40
     assert all(t["schema_ver"] == 1 and t["seed"] is True for t in traces)
@@ -212,7 +212,7 @@ def test_rag_debug_and_knowledge_reload_with_trace_compare():
     )
     _write_traces([old])
 
-    res = rag_debug(compare_trace_id="tr_old_rag", mode="hybrid_rerank")
+    res = rag_debug(compare_trace_id="tr_old_rag", mode="bm25")
     assert res["ok"] is True
     assert res["data"]["comparison"]["compare_trace_id"] == "tr_old_rag"
     assert res["data"]["stages"]["bm25"]

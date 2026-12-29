@@ -110,7 +110,7 @@ def _run_offline_verify_case(case: dict[str, Any]) -> tuple[CaseScore, dict[str,
 
         if kind in ("rag_stale_slice", "rag_legacy_miss", "rag_refusal_hit", "rag_medical_leak", "rag_degraded"):
             tid = manifest.expected_trace_ids[0]
-            r_rag = rag_debug(compare_trace_id=tid, mode="hybrid_rerank")
+            r_rag = rag_debug(compare_trace_id=tid, mode="bm25")
             tool_calls += 1
             observed.extend(_collect_evidence_keys(r_rag))
 

@@ -13,7 +13,7 @@ from ..engine.hooks import (
     evaluate_sport_duration,
 )
 from ..gateway_client import GatewayClient, GatewayError, gateway_client
-from ..rag.retriever import search_knowledge_chunks
+from ..rag.retriever import asearch_knowledge_chunks
 from ..workspace.plan_store import fetch_records, read_plan, week_start_for, reconcile_plan_with_records
 
 
@@ -412,13 +412,12 @@ async def search_knowledge(
 ) -> dict[str, Any]:
     """混合知识检索：Markdown 标题分块 → BM25 + 语义向量双路召回 → RRF 融合 → 精排（带引用来源、绝对置信度拒答与用户伤病红线联防）。"""
     effective_mode = mode or settings.rag_mode
-    result = search_knowledge_chunks(
+    result = await asearch_knowledge_chunks(
         settings.knowledge_path,
         query,
         limit=limit,
         mode=effective_mode,
         threshold=settings.rag_refuse_threshold,
-        use_concepts=settings.rag_use_concepts,
     )
     if user_id is not None and not incognito and not result.get("shouldRefuse"):
         chunks = result.get("chunks") or []

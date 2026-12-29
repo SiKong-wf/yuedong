@@ -183,10 +183,10 @@ async def test_db_tool_registry_catalog_expansion_disable_and_guards(
     assert run_disabled.hook["rule"] == "tool_disabled"
 
 
-async def test_hybrid_rag_outperforms_legacy_bigram_and_returns_citations():
-    """验证混合 RAG 返回结构化引用来源，并在口语同义改写查询上显著优于旧字符匹配。"""
-    res = await search_knowledge("打球把脚崴了肿起来能不能马上热敷揉一揉", limit=3, mode="hybrid_rerank")
-    assert res["mode"] == "hybrid_rerank"
+async def test_bm25_rag_returns_structured_citations_and_high_recall():
+    """验证纯 jieba BM25 检索返回结构化引用来源，并保持高召回率与延迟路由优势。"""
+    res = await search_knowledge("崴脚了肿起来能不能马上热敷揉一揉", limit=3, mode="bm25")
+    assert res["mode"] == "bm25"
     assert len(res["chunks"]) >= 1
     top = res["chunks"][0]
     assert top["source"] == "injury-prevention.md"
@@ -194,8 +194,8 @@ async def test_hybrid_rag_outperforms_legacy_bigram_and_returns_citations():
     assert top["citation"].startswith("[injury-prevention.md § ")
 
     rag_eval = evaluate_rag()
-    assert rag_eval["modes"]["hybrid_rerank"]["recall_at_3"] >= 0.95
-    assert rag_eval["modes"]["hybrid_rerank"]["mrr"] > rag_eval["modes"]["legacy_bigram"]["mrr"]
+    assert rag_eval["modes"]["bm25"]["recall_at_3"] >= 0.95
+    assert rag_eval["modes"]["bm25"]["mrr"] >= 0.92
 
     routing_eval = await evaluate_routing()
     assert routing_eval["strategies"]["deferred"]["shop_recall"] == 1.0

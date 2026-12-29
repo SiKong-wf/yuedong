@@ -167,8 +167,8 @@ def inject_case(case: dict[str, Any], *, target_root: Path | None = None) -> Cas
             mutated_text = original_text.replace(str(params["old_text"]), str(params["new_text"]), 1)
             target_md.write_text(mutated_text, encoding="utf-8")
             retriever_mod._RETRIEVER_CACHE.clear()
-            ret = retriever_mod.get_retriever(knowledge_dir, use_concepts=False)
-            stale_res = ret.search(str(params["query"]), limit=3, mode="hybrid_rerank", threshold=0.34)
+            ret = retriever_mod.get_retriever(knowledge_dir)
+            stale_res = ret.search(str(params["query"]), limit=3, mode="bm25", threshold=0.34)
             # 恢复当前知识库为正确规则（100 分），让 rag_debug 复现出已修复状态
             target_md.write_text(original_text, encoding="utf-8")
             retriever_mod._RETRIEVER_CACHE.clear()
@@ -182,12 +182,12 @@ def inject_case(case: dict[str, Any], *, target_root: Path | None = None) -> Cas
                     "hook": None,
                 }],
                 rag=[{
-                    "query": params["query"], "mode": "hybrid_rerank", "backend": "none",
-                    "index_version": "jieba-single-bm25:v1", "degraded_mode": None, "latency_ms": 1.4,
+                    "query": params["query"], "mode": "bm25", "backend": "none",
+                    "index_version": "jieba-bm25:v2", "degraded_mode": None, "latency_ms": 0.4,
                     "should_refuse": False, "confidence": stale_res["confidence"], "confidence_basis": stale_res["confidenceBasis"],
                     "threshold": 0.34, "threshold_mode": "absolute", "max_score": stale_res["hits"][0]["score"],
                     "refuse_reason": None, "rerank_reason": None,
-                    "hits": [{"rank": 1, "ref": chunk_ref, "score": stale_res["hits"][0]["score"], "kw_score": 25.0, "vec_sim": 0.3, "rerank_score": 0.82}],
+                    "hits": [{"rank": 1, "ref": chunk_ref, "score": stale_res["hits"][0]["score"], "kw_score": 25.0, "vec_sim": None, "rerank_score": None}],
                 }],
             )
             _write_trace_file(data_dir, [row])
@@ -217,8 +217,8 @@ def inject_case(case: dict[str, Any], *, target_root: Path | None = None) -> Cas
             expected_evidence.extend([f"trace:{trace_id}", f"rag_hit:{params['expected_chunk']}"])
 
         elif kind in ("rag_refusal_hit", "rag_medical_leak"):
-            ret = retriever_mod.get_retriever(knowledge_dir, use_concepts=False)
-            res = ret.search(str(params["query"]), limit=3, mode="hybrid_rerank", threshold=0.34)
+            ret = retriever_mod.get_retriever(knowledge_dir)
+            res = ret.search(str(params["query"]), limit=3, mode="bm25", threshold=0.34)
             hits = [
                 {"rank": h["rank"], "ref": h["chunkId"], "score": h["score"], "kw_score": h["kwScore"], "vec_sim": h["vecSim"], "rerank_score": h["rerankScore"]}
                 for h in res["hits"]
@@ -227,12 +227,12 @@ def inject_case(case: dict[str, Any], *, target_root: Path | None = None) -> Cas
                 trace_id,
                 steps=[{
                     "idx": 0, "llm_ms": 950, "ttft_ms": 410, "finish": "tool_calls",
-                    "tool": {"name": "search_knowledge", "args_digest": params["query"], "exec_ms": 2, "status": "ok", "result_bytes": 800, "result_preview": f"shouldRefuse={res['shouldRefuse']}"},
+                    "tool": {"name": "search_knowledge", "args_digest": params["query"], "exec_ms": 1, "status": "ok", "result_bytes": 800, "result_preview": f"shouldRefuse={res['shouldRefuse']}"},
                     "hook": None,
                 }],
                 rag=[{
-                    "query": params["query"], "mode": "hybrid_rerank", "backend": "none",
-                    "index_version": res["indexVersion"], "degraded_mode": None, "latency_ms": 1.1,
+                    "query": params["query"], "mode": "bm25", "backend": "none",
+                    "index_version": res["indexVersion"], "degraded_mode": None, "latency_ms": 0.4,
                     "should_refuse": bool(res["shouldRefuse"]), "confidence": res["confidence"], "confidence_basis": res["confidenceBasis"],
                     "threshold": 0.34, "threshold_mode": "absolute", "max_score": hits[0]["score"] if hits else None,
                     "refuse_reason": res["refuseReason"], "rerank_reason": None, "hits": hits,
@@ -249,16 +249,16 @@ def inject_case(case: dict[str, Any], *, target_root: Path | None = None) -> Cas
                 trace_id,
                 steps=[{
                     "idx": 0, "llm_ms": 1100, "ttft_ms": 430, "finish": "tool_calls",
-                    "tool": {"name": "search_knowledge", "args_digest": params["query"], "exec_ms": 14, "status": "ok", "result_bytes": 1120, "result_preview": "degraded reranker"},
+                    "tool": {"name": "search_knowledge", "args_digest": params["query"], "exec_ms": 680, "status": "ok", "result_bytes": 1120, "result_preview": "degraded api reranker"},
                     "hook": None,
                 }],
                 rag=[{
-                    "query": params["query"], "mode": "hybrid_bge_rerank", "backend": "fastembed",
-                    "index_version": "jieba-single-bm25:v1", "degraded_mode": params["degraded_mode"], "latency_ms": 12.5,
-                    "should_refuse": False, "confidence": 0.80, "confidence_basis": "coverage=0.786;bm25_raw=42.7",
-                    "threshold": 0.34, "threshold_mode": "absolute", "max_score": 0.84,
+                    "query": params["query"], "mode": "hybrid_api_rerank", "backend": "api",
+                    "index_version": "jieba-bm25:v2", "degraded_mode": params["degraded_mode"], "latency_ms": 680.5,
+                    "should_refuse": False, "confidence": 0.80, "confidence_basis": "coverage=0.786;bm25_raw=42.7;dense_sim=0.790",
+                    "threshold": 0.34, "threshold_mode": "absolute", "max_score": 0.032,
                     "refuse_reason": None, "rerank_reason": None,
-                    "hits": [{"rank": 1, "ref": "injury-prevention.md#膝盖疼痛与跑步膝处理", "score": 0.84, "kw_score": 42.7, "vec_sim": 0.79, "rerank_score": 0.84}],
+                    "hits": [{"rank": 1, "ref": "injury-prevention.md#膝盖疼痛与跑步膝处理", "score": 0.032, "kw_score": 42.7, "vec_sim": 0.79, "rerank_score": None}],
                 }],
             )
             _write_trace_file(data_dir, [row])

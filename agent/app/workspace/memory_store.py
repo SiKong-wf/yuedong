@@ -470,7 +470,7 @@ async def read_note(user_id: int, slug: str, *, track_usage: bool = True) -> Not
 
 
 async def search_notes(user_id: int, query: str, *, include_retired: bool = True, limit: int = 8) -> list[dict[str, Any]]:
-    """基于 jieba+单字字段加权 BM25 检索用户全部手记（覆盖活跃与已淡出）。"""
+    """基于纯 jieba 字段加权 BM25 检索用户全部手记（覆盖活跃与已淡出）。"""
     q = _FORGET_PREFIX.sub("", (query or "").strip()).strip()
     if not q:
         return []

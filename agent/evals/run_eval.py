@@ -40,7 +40,7 @@ RAG_REFUSAL_DATASET_PATH = EVAL_DIR / "rag_refusal_dataset.json"
 AGENT_DATASET_PATH = EVAL_DIR / "agent_dataset.json"
 RESULTS_DIR = EVAL_DIR / "results"
 
-RAG_MODES = ("legacy_bigram", "bm25", "vector", "hybrid_rrf", "hybrid_rerank", "hybrid_bge_rerank")
+RAG_MODES = ("bm25",)
 RAG_API_MODE = "hybrid_api_rerank"
 ROUTING_STRATEGIES = ("full", "deferred")
 
@@ -198,7 +198,7 @@ def evaluate_rag(*, include_api: bool = False) -> dict[str, Any]:
     )
     out_rows = [r for r in refusal_rows if r.get("label") == "out"]
     border_rows = [r for r in refusal_rows if r.get("label") == "border"]
-    retriever = get_retriever(settings.knowledge_path, use_concepts=settings.rag_use_concepts)
+    retriever = get_retriever(settings.knowledge_path)
     modes_to_run = list(RAG_MODES)
     if include_api and RAG_API_MODE not in modes_to_run:
         modes_to_run.append(RAG_API_MODE)
@@ -206,7 +206,6 @@ def evaluate_rag(*, include_api: bool = False) -> dict[str, Any]:
         "corpus_files": len(list(settings.knowledge_path.glob("*.md"))),
         "corpus_chunks": len(retriever.chunks),
         "query_count": len(dataset),
-        "rag_use_concepts": settings.rag_use_concepts,
         "rag_mode": settings.rag_mode,
         "refusal_dataset": {"out": len(out_rows), "border": len(border_rows), "in": len(dataset)},
         "modes": {},
@@ -217,13 +216,14 @@ def evaluate_rag(*, include_api: bool = False) -> dict[str, Any]:
         r3 = 0
         src_hit3 = 0
         in_false_refuse = 0
+        rerank_skipped = 0
         rr_sum = 0.0
         latencies: list[float] = []
         misses: list[dict[str, Any]] = []
         by_cat: dict[str, dict[str, float]] = {}
         cold_start_ms: float | None = None
-        if mode in ("hybrid_bge_rerank", RAG_API_MODE):
-            # 首次调用含模型加载/切片编码，单独记为冷启动耗时，不计入 warm 平均延迟
+        if mode == RAG_API_MODE:
+            # 首次调用含切片编码，单独记为冷启动耗时，不计入 warm 平均延迟
             t_cold = time.perf_counter()
             retriever.search("热身", limit=1, mode=mode)
             cold_start_ms = round((time.perf_counter() - t_cold) * 1000.0, 1)
@@ -239,6 +239,8 @@ def evaluate_rag(*, include_api: bool = False) -> dict[str, Any]:
             res = retriever.search(row["query"], limit=3, mode=mode)
             latencies.append((time.perf_counter() - t0) * 1000.0)
             in_false_refuse += int(bool(res.get("shouldRefuse")))
+            if res.get("rerankReason") == "skipped_high_confidence":
+                rerank_skipped += 1
 
             chunks = res.get("chunks") or []
             got_ids = [c["chunkId"] for c in chunks]
@@ -302,6 +304,7 @@ def evaluate_rag(*, include_api: bool = False) -> dict[str, Any]:
             "backend": probe.get("backend"),
             "degraded_mode": probe.get("degradedMode"),
             "rerank_reason": probe.get("rerankReason"),
+            "rerank_skipped_rate": round(rerank_skipped / n, 4) if mode == RAG_API_MODE else None,
             "by_category": {
                 cat: {
                     "count": int(st["n"]),

@@ -195,7 +195,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="生成悦动 Copilot 种子轨迹")
     parser.add_argument("--count", type=int, default=40)
     args = parser.parse_args()
-    retriever = get_retriever(settings.knowledge_path, use_concepts=settings.rag_use_concepts)
+    retriever = get_retriever(settings.knowledge_path)
     traces = build_seed_traces(retriever, count=args.count)
     path = write_seeds(traces)
     print(f"已生成 {len(traces)} 条种子轨迹 → {path}")

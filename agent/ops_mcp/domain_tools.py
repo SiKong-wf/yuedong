@@ -41,12 +41,7 @@ from .store import err, live_tickets, load_traces, ok
 _REPLAY_LOCK = threading.Lock()
 
 _VALID_RAG_MODES = (
-    "legacy_bigram",
     "bm25",
-    "vector",
-    "hybrid_rrf",
-    "hybrid_rerank",
-    "hybrid_bge_rerank",
     "hybrid_api_rerank",
 )
 
@@ -83,7 +78,6 @@ def rag_debug(
     mode: str | None = None,
     limit: int = 3,
     compare_trace_id: str | None = None,
-    use_concepts: bool | None = None,
 ) -> dict[str, Any]:
     """给定问题（或历史 trace_id）运行当前检索引擎 debug_search，返回各阶段分与前后对照。"""
 
@@ -111,14 +105,13 @@ def rag_debug(
         if target_mode not in _VALID_RAG_MODES:
             return err("INVALID_ARGUMENT", f"未知检索模式：{target_mode}，可选：{list(_VALID_RAG_MODES)}")
 
-        concepts_flag = settings.rag_use_concepts if use_concepts is None else bool(use_concepts)
         top_k = max(1, min(int(limit or 3), 8))
 
         # 懒加载 retriever（避免 MCP 启动阶段加载 jieba/fastembed）
         from app.rag.retriever import get_retriever
 
         started = time.perf_counter()
-        retriever = get_retriever(settings.knowledge_path, use_concepts=concepts_flag)
+        retriever = get_retriever(settings.knowledge_path)
         debug_res = retriever.debug_search(
             resolved_query,
             mode=target_mode,
@@ -151,7 +144,6 @@ def rag_debug(
         data = {
             "query": mask_str(resolved_query, max_chars=200),
             "mode": debug_res.get("mode"),
-            "use_concepts": concepts_flag,
             "latency_ms": latency_ms,
             "backend": debug_res.get("backend"),
             "index_version": debug_res.get("indexVersion"),
@@ -189,7 +181,7 @@ def rag_debug(
     return audited_call(
         "rag_debug",
         "L0",
-        {"query": query, "mode": mode, "limit": limit, "compare_trace_id": compare_trace_id, "use_concepts": use_concepts},
+        {"query": query, "mode": mode, "limit": limit, "compare_trace_id": compare_trace_id},
         _impl,
     )
 
@@ -548,13 +540,11 @@ def run_eval(
             "run_id": run_id,
             "generated_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
             "rag_mode": settings.rag_mode,
-            "rag_use_concepts": settings.rag_use_concepts,
         }
         evidence: list[dict[str, Any]] = []
 
         if rag:
-            modes = RAG_MODES if include_dense else tuple(m for m in RAG_MODES if m != "hybrid_bge_rerank")
-            rag_res = evaluate_rag(modes=modes, use_concepts=settings.rag_use_concepts)
+            rag_res = evaluate_rag(include_api=include_dense)
             result_payload["rag"] = rag_res
             result_payload["modes"] = rag_res.get("modes") or {}
             result_payload["query_count"] = rag_res.get("query_count")
@@ -769,19 +759,18 @@ def shadow_replay(
 # ---------------------------------------------------------------------------
 # 11. knowledge_reload (L1)
 # ---------------------------------------------------------------------------
-def knowledge_reload(*, use_concepts: bool | None = None) -> dict[str, Any]:
+def knowledge_reload() -> dict[str, Any]:
     """清空 retriever._RETRIEVER_CACHE 并重建知识索引，返回前后切片数变化。"""
 
     def _impl() -> dict[str, Any]:
         from app.rag import retriever as retriever_mod
 
-        concepts_flag = settings.rag_use_concepts if use_concepts is None else bool(use_concepts)
         prev_entries = len(retriever_mod._RETRIEVER_CACHE)
         prev_chunks = next((len(r.chunks) for r in retriever_mod._RETRIEVER_CACHE.values()), None)
         retriever_mod._RETRIEVER_CACHE.clear()
 
         started = time.perf_counter()
-        rebuilt = retriever_mod.get_retriever(settings.knowledge_path, use_concepts=concepts_flag)
+        rebuilt = retriever_mod.get_retriever(settings.knowledge_path)
         elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
 
         return ok(
@@ -790,14 +779,13 @@ def knowledge_reload(*, use_concepts: bool | None = None) -> dict[str, Any]:
                 "previous_chunks": prev_chunks,
                 "current_chunks": len(rebuilt.chunks),
                 "index_version": retriever_mod.INDEX_VERSION,
-                "use_concepts": concepts_flag,
                 "rebuild_ms": elapsed_ms,
             },
             evidence=[{"type": "metric", "id": "knowledge_chunks", "window": "current", "value": len(rebuilt.chunks)}],
             hint="知识索引已强制重建",
         )
 
-    return audited_call("knowledge_reload", "L1", {"use_concepts": use_concepts}, _impl)
+    return audited_call("knowledge_reload", "L1", {}, _impl)
 
 
 # ---------------------------------------------------------------------------

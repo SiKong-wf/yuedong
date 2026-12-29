@@ -100,7 +100,6 @@ try:
         mode: str | None = None,
         limit: int = 3,
         compare_trace_id: str | None = None,
-        use_concepts: bool | None = None,
     ) -> str:
         """[L0] 调试当前检索引擎各阶段分数与绝对置信度，支持 compare_trace_id 对比历史 trace 与当前检索结果差异。"""
         return _dump(
@@ -109,7 +108,6 @@ try:
                 mode=mode,
                 limit=limit,
                 compare_trace_id=compare_trace_id,
-                use_concepts=use_concepts,
             )
         )
 
@@ -172,9 +170,9 @@ try:
         )
 
     @mcp.tool()
-    def knowledge_reload(use_concepts: bool | None = None) -> str:
+    def knowledge_reload() -> str:
         """[L1] 清空 retriever._RETRIEVER_CACHE 强制重建知识检索索引，返回前后切片数变化。"""
-        return _dump(_knowledge_reload(use_concepts=use_concepts))
+        return _dump(_knowledge_reload())
 
     @mcp.tool()
     def memory_retire_note(

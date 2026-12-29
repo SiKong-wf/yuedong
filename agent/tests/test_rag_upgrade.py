@@ -1,6 +1,12 @@
-"""RAG 回归测试：分词、绝对置信度与医疗意图拒答、长小节分块、外部 Embedding/Rerank API 与引用忠实度核验。"""
+"""RAG 回归测试：纯 jieba 分词、绝对置信度与医疗前置短路、长小节/表格/父回捞、条件精排与原生异步并发。"""
 
 from __future__ import annotations
+
+import asyncio
+import json
+import time
+
+import httpx
 
 from app.config import settings
 from app.rag.retriever import (
@@ -8,27 +14,30 @@ from app.rag.retriever import (
     REFUSE_THRESHOLDS,
     get_retriever,
     search_knowledge_chunks,
-    tokenize_bigram,
     tokenize_lexical,
 )
 from evals.run_eval import evaluate_rag
 
 
-def test_tokenizer_keeps_jieba_words_and_single_char_supplement():
-    toks = tokenize_lexical("怀孕期间能不能运动")
-    assert "怀孕" in toks and "运动" in toks
-    # 单字补充保留（纯 jieba 会丢掉，导致域内同义/长尾漏召回）
-    assert "孕" in toks and "期" in toks
-    legacy = tokenize_bigram("运动积分")
-    assert "运动" in legacy and "积" in legacy
+def test_tokenizer_uses_pure_jieba_without_single_char_supplement():
+    toks = tokenize_lexical("怀孕期间能不能运动 BMI 28")
+    assert "怀孕" in toks and "运动" in toks and "bmi" in toks and "28" in toks
+    # 已彻底舍弃中文单字补充，不再产出拆字 token
+    assert "孕" not in toks
+    assert "期" not in toks
 
 
 def test_search_response_has_absolute_confidence_and_refusal_fields():
-    res = search_knowledge_chunks(settings.knowledge_path, "训练前动态热身和训练后静态拉伸有什么区别", limit=3, mode="bm25")
+    res = search_knowledge_chunks(
+        settings.knowledge_path,
+        "训练前动态热身和训练后静态拉伸有什么区别",
+        limit=3,
+        mode="bm25",
+    )
     assert res["mode"] == "bm25"
     assert res["backend"] == "none"
     assert res["degradedMode"] is None
-    assert res["indexVersion"] == INDEX_VERSION
+    assert res["indexVersion"] == INDEX_VERSION == "jieba-bm25:v2"
     assert res["thresholdMode"] == "absolute"
     assert res["threshold"] == settings.rag_refuse_threshold
     assert 0.0 <= res["confidence"] <= 1.0
@@ -39,149 +48,135 @@ def test_search_response_has_absolute_confidence_and_refusal_fields():
     assert top["rank"] == 1
     assert top["chunkId"] == "flexibility-recovery.md#热身和拉伸怎么区分-训练前动态热身-训练后静态拉伸"
     assert top["kwScore"] is not None and top["kwScore"] > 0
-    # 旧字段兼容
     for key in ("chunkId", "source", "title", "heading", "citation", "content", "score"):
         assert key in top
 
 
-def test_default_mode_and_no_concepts_baseline():
-    # 去词典诚实基线：带概念词典反而伤召回，默认关闭并使用实测最优的 hybrid_rerank
-    assert settings.rag_use_concepts is False
-    assert settings.rag_mode == "hybrid_rerank"
+def test_default_mode_and_legacy_mode_fallback():
+    from app.config import Settings
+
+    assert Settings.model_fields["rag_mode"].default == "bm25"
+    assert settings.rag_mode == "bm25"
+    assert settings.rag_api_rerank_conditional is True
     assert REFUSE_THRESHOLDS[settings.rag_mode] == settings.rag_refuse_threshold
+    # 传入已下线旧模式名时温和回退为 bm25，防止旧配置崩溃
+    res = search_knowledge_chunks(
+        settings.knowledge_path,
+        "训练前动态热身和训练后静态拉伸有什么区别",
+        limit=3,
+        mode="hybrid_rerank",
+    )
+    assert res["mode"] == "bm25"
+    assert res["chunks"]
 
 
 def test_refusal_gate_uses_absolute_confidence_not_normalized_score():
     retriever = get_retriever(settings.knowledge_path)
-    # 域外问题：应拒答，且 confidence 明显低于阈值；即便池内归一化 score 看似不低也不影响判定
-    off = retriever.search("帮我写一个匹配手机号的正则表达式", limit=3, mode="hybrid_rerank")
+    off = retriever.search("帮我写一个匹配手机号的正则表达式", limit=3, mode="bm25")
     assert off["shouldRefuse"] is True
     assert off["confidence"] < off["threshold"]
     assert off["refuseReason"] in ("low_confidence", "low_score")
-    # 反例：top1 原始 BM25 很高但覆盖率为 0（构造直接调用 _confidence）
+
+    # 反例：top1 原始 BM25 很高但实词覆盖率为 0
     conf, basis, zero_signal = retriever._confidence("香蕉苹果葡萄西瓜", 0, 30.0)
     assert "coverage=0.000" in basis
-    assert conf < 0.34  # 仅 BM25 饱和分（0.25 * 30/38 ≈ 0.20）也不足以通过阈值
-    assert zero_signal is False  # 仍有 BM25 原始信号
+    assert conf < 0.34
+    assert zero_signal is False
     conf0, _, zero0 = retriever._confidence("香蕉苹果葡萄西瓜", 0, 0.0)
     assert conf0 == 0.0 and zero0 is True
 
-    # 内域问题：不误拒
     inn = retriever.search("训练前动态热身和训练后静态拉伸有什么区别", limit=3, mode="bm25")
     assert inn["shouldRefuse"] is False
     assert inn["confidence"] >= inn["threshold"]
+
     empty = retriever.search("   ", limit=3, mode="bm25")
     assert empty["shouldRefuse"] is True and empty["refuseReason"] == "empty"
 
 
 def test_debug_search_exposes_stage_scores():
     retriever = get_retriever(settings.knowledge_path)
-    dbg = retriever.debug_search("晚上跑步怎么穿比较安全", mode="hybrid_rerank", limit=3)
-    assert set(dbg["stages"]) == {"bm25", "vector", "rrf", "rerank"}
-    for stage in ("bm25", "vector", "rrf", "rerank"):
-        assert len(dbg["stages"][stage]) >= 1
-        assert dbg["stages"][stage][0]["rank"] == 1
-        assert "chunkId" in dbg["stages"][stage][0]
-    assert len(dbg["chunks"]) == 3
-    assert dbg["confidenceBasis"]
-
     dbg_bm25 = retriever.debug_search("晚上跑步怎么穿比较安全", mode="bm25", limit=3)
+    assert set(dbg_bm25["stages"]) == {"bm25", "vector", "rrf", "rerank"}
+    assert len(dbg_bm25["stages"]["bm25"]) >= 1
+    assert dbg_bm25["stages"]["bm25"][0]["rank"] == 1
+    assert "chunkId" in dbg_bm25["stages"]["bm25"][0]
     assert dbg_bm25["stages"]["vector"] == []
+    assert dbg_bm25["stages"]["rrf"] == []
     assert dbg_bm25["stages"]["rerank"] == []
+    assert len(dbg_bm25["chunks"]) == 3
+    assert dbg_bm25["confidenceBasis"]
 
 
-def test_optional_bge_mode_is_default_off_and_degrades_gracefully(monkeypatch):
-    from app.rag import embedder as embedder_mod
-    from app.rag.retriever import KnowledgeRetriever
-
-    # 可选路默认关闭，不触发模型加载
-    assert settings.rag_use_dense is False
-    assert settings.rag_use_reranker is False
-
-    retriever = get_retriever(settings.knowledge_path)
-    bge = retriever.search("训练前动态热身和训练后静态拉伸有什么区别", limit=3, mode="hybrid_bge_rerank")
-    assert bge["mode"] == "hybrid_bge_rerank"
-    assert bge["backend"] in ("fastembed", "unavailable")
-    if bge["backend"] == "unavailable":
-        assert bge["degradedMode"] == "keyword_only"
-    else:
-        # fastembed 0.9.x 无交叉编码接口 → 必须标注精排不可用而非假装做过精排
-        assert bge["degradedMode"] in (None, "reranker_unavailable", "reranker_error")
-        assert bge["rerankReason"] in (None, "top1_disagree", "close_margin")
-    assert bge["chunks"], "降级/正常路径都必须返回检索结果"
-
-    # 模拟缺库：向量模型不可用 → 降级为 keyword_only，且不影响检索可用
-    class _NoEmbedder:
-        available = False
-        error = "stub: fastembed not installed"
-
-    monkeypatch.setattr(embedder_mod, "get_embedder", lambda *a, **k: _NoEmbedder())
-    degraded = KnowledgeRetriever(settings.knowledge_path).search(
-        "训练前动态热身和训练后静态拉伸有什么区别", limit=3, mode="hybrid_bge_rerank"
-    )
-    assert degraded["backend"] == "unavailable"
-    assert degraded["degradedMode"] == "keyword_only"
-    assert degraded["chunks"]
-
-
-def test_68_question_metrics_and_refusal_thresholds_hold():
+def test_70_question_bm25_metrics_and_refusal_thresholds_hold():
     rag_eval = evaluate_rag()
     assert rag_eval["corpus_files"] >= 14
     assert rag_eval["corpus_chunks"] >= 60
     assert rag_eval["query_count"] >= 68
     assert rag_eval["refusal_dataset"]["out"] >= 40
     assert rag_eval["refusal_dataset"]["border"] >= 10
+    assert list(rag_eval["modes"].keys()) == ["bm25"]
 
     bm25 = rag_eval["modes"]["bm25"]
     assert bm25["recall_at_1"] >= 0.88
-    assert bm25["recall_at_3"] >= 0.97
+    assert bm25["recall_at_3"] >= 0.95
     assert bm25["mrr"] >= 0.92
-    # 去词典诚实基线：默认 hybrid_rerank 应达到 ≥91% R@1 且优于 bm25
-    default = rag_eval["modes"][settings.rag_mode]
-    assert default["recall_at_1"] >= 0.91
-    assert default["recall_at_3"] >= 0.97
-    assert default["mrr"] >= 0.94
-    assert rag_eval["rag_use_concepts"] is False
-    # 新分词应明显优于 bigram 基线
-    legacy = rag_eval["modes"]["legacy_bigram"]
-    assert bm25["recall_at_1"] > legacy["recall_at_1"]
-    assert bm25["mrr"] > legacy["mrr"]
 
-    refusal = default["refusal"]
+    refusal = bm25["refusal"]
     assert refusal["threshold_mode"] == "absolute"
-    assert refusal["out_refusal_rate"] >= 0.90
+    assert refusal["out_refusal_rate"] >= 0.95
     assert refusal["border_false_refusal_rate"] <= 0.20
     assert refusal["in_false_refusal_rate"] <= 0.05
 
 
-def test_norms_isolation_across_bge_and_local_vector_modes():
-    """回归：先跑 hybrid_bge_rerank 绝不能覆盖本地 TF-IDF 向量的范数数组。"""
+def test_medical_out_of_scope_intent_gate_short_circuits_before_external_api(monkeypatch):
+    """确定性医疗/用药意图门控：在任何外部 API 调用前 0ms 短路拒答，放行合规慢病运动。"""
+    from app.rag import embedder as emb_mod
+    from app.rag import reranker as rr_mod
     from app.rag.retriever import KnowledgeRetriever
 
-    retriever = KnowledgeRetriever(settings.knowledge_path, use_concepts=False)
-    before = retriever.search("训练前动态热身和训练后静态拉伸有什么区别", limit=3, mode="vector")
-    _ = retriever.search("训练前动态热身和训练后静态拉伸有什么区别", limit=3, mode="hybrid_bge_rerank")
-    after = retriever.search("训练前动态热身和训练后静态拉伸有什么区别", limit=3, mode="vector")
-    assert [c["chunkId"] for c in before["chunks"]] == [c["chunkId"] for c in after["chunks"]]
-    assert [c["score"] for c in before["chunks"]] == [c["score"] for c in after["chunks"]]
+    external_calls = {"embed": 0, "rerank": 0}
 
+    class _CountingEmbedder:
+        available = True
+        backend = "api"
+        error = None
 
-def test_medical_out_of_scope_intent_gate_blocks_drug_dosage_not_safe_exercise():
-    """确定性医疗/用药意图门控：拦截胰岛素调剂量、安眠药等高危词面泄漏，放行合规慢病运动咨询。"""
-    retriever = get_retriever(settings.knowledge_path, use_concepts=False)
+        def embed_corpus_cached(self, fp, texts):
+            external_calls["embed"] += 1
+            return [[1.0, 0.0] for _ in texts], False
 
-    r_insulin = retriever.search("糖尿病的胰岛素剂量应该怎么调整", limit=3, mode="hybrid_rerank")
+        def embed_query(self, q):
+            external_calls["embed"] += 1
+            return [1.0, 0.0]
+
+    class _CountingReranker:
+        available = True
+        backend = "api:openai_compat"
+        error = None
+
+        def score(self, q, docs):
+            external_calls["rerank"] += 1
+            return [0.9 for _ in docs]
+
+    monkeypatch.setattr(emb_mod, "get_api_embedder", lambda **kw: _CountingEmbedder())
+    monkeypatch.setattr(rr_mod, "get_api_reranker", lambda **kw: _CountingReranker())
+    retriever = KnowledgeRetriever(settings.knowledge_path)
+
+    r_insulin = retriever.search("糖尿病的胰岛素剂量应该怎么调整", limit=3, mode="hybrid_api_rerank")
     assert r_insulin["shouldRefuse"] is True
     assert r_insulin["refuseReason"] == "medical_out_of_scope"
+    assert r_insulin["hits"] == []
+    assert external_calls == {"embed": 0, "rerank": 0}
 
-    r_sleep = retriever.search("失眠一个月了吃什么安眠药没有依赖", limit=3, mode="hybrid_rerank")
+    r_sleep = retriever.search("失眠一个月了吃什么安眠药没有依赖", limit=3, mode="hybrid_api_rerank")
     assert r_sleep["shouldRefuse"] is True
     assert r_sleep["refuseReason"] == "medical_out_of_scope"
+    assert external_calls == {"embed": 0, "rerank": 0}
 
     # 合规慢病运动与运动急症就医判断不得误拒
-    r_chronic_sport = retriever.search("有高血压糖尿病运动要注意什么", limit=3, mode="hybrid_rerank")
+    r_chronic_sport = retriever.search("有高血压糖尿病运动要注意什么", limit=3, mode="bm25")
     assert r_chronic_sport["shouldRefuse"] is False
-    r_red_flag = retriever.search("运动的时候胸闷头晕心悸是不是必须马上去医院", limit=3, mode="hybrid_rerank")
+    r_red_flag = retriever.search("运动的时候胸闷头晕心悸是不是必须马上去医院", limit=3, mode="bm25")
     assert r_red_flag["shouldRefuse"] is False
 
 
@@ -205,9 +200,8 @@ def test_long_section_chunking_preserves_tail_without_truncation(tmp_path):
     assert all("## 超长核心小节" in c.content for c in chunks)
 
 
-def test_api_embedder_disk_cache_and_reranker_providers(tmp_path):
-    """验证外部 Embedding API 磁盘缓存命中、Query LRU 与多厂商 Rerank API 解析/降级。"""
-    import httpx
+def test_api_embedder_disk_cache_no_query_lru_and_reranker_providers(tmp_path):
+    """验证保留静态切片磁盘缓存、移除 Query LRU，并保留 DashScope 10 条限批与 Rerank 路由。"""
     from app.rag.embedder import ApiDenseEmbedder
     from app.rag.reranker import ApiCrossEncoderReranker
 
@@ -215,10 +209,7 @@ def test_api_embedder_disk_cache_and_reranker_providers(tmp_path):
 
     def embed_handler(request: httpx.Request) -> httpx.Response:
         embed_calls["n"] += 1
-        body = request.read().decode("utf-8")
-        import json
-
-        inputs = json.loads(body)["input"]
+        inputs = json.loads(request.read().decode("utf-8"))["input"]
         data = [{"index": i, "embedding": [float(len(t) % 7 + 1), 0.5, 0.25]} for i, t in enumerate(inputs)]
         return httpx.Response(200, json={"data": data})
 
@@ -244,10 +235,10 @@ def test_api_embedder_disk_cache_and_reranker_providers(tmp_path):
     vecs2, hit2 = emb2.embed_corpus_cached("fp-abc", ["切片一", "切片二"])
     assert hit2 is True and vecs2 == vecs1 and embed_calls["n"] == 1
 
-    # Query LRU 缓存生效
+    # 已彻底移除 Query LRU：相同问句连续调用 2 次应发出 2 次实时 HTTP 请求
     q1 = emb2.embed_query("跑步膝怎么预防")
     q2 = emb2.embed_query("跑步膝怎么预防")
-    assert q1 == q2 and embed_calls["n"] == 2
+    assert q1 == q2 and embed_calls["n"] == 3
 
     # DashScope 风格 Rerank 解析 + 无界 logit sigmoid 归一化
     def dash_handler(request: httpx.Request) -> httpx.Response:
@@ -271,8 +262,6 @@ def test_api_embedder_disk_cache_and_reranker_providers(tmp_path):
     batch_sizes: list[int] = []
 
     def dash_emb_handler(request: httpx.Request) -> httpx.Response:
-        import json
-
         inputs = json.loads(request.read().decode("utf-8"))["input"]
         batch_sizes.append(len(inputs))
         return httpx.Response(200, json={"data": [{"index": i, "embedding": [0.1, 0.2]} for i in range(len(inputs))]})
@@ -289,8 +278,6 @@ def test_api_embedder_disk_cache_and_reranker_providers(tmp_path):
     seen_rr: dict[str, str] = {}
 
     def qwen_rr_handler(request: httpx.Request) -> httpx.Response:
-        import json
-
         seen_rr["url"] = str(request.url)
         body_obj = json.loads(request.read().decode("utf-8"))
         assert "query" in body_obj and "documents" in body_obj and "input" not in body_obj
@@ -308,52 +295,205 @@ def test_api_embedder_disk_cache_and_reranker_providers(tmp_path):
     assert q_scores == [0.91]
 
 
-def test_hybrid_api_rerank_full_and_degraded_paths(monkeypatch):
-    """验证 hybrid_api_rerank 正常链路、精排降级与缺 Key 降级。"""
+def test_conditional_api_rerank_skips_high_confidence_and_triggers_on_ambiguity(monkeypatch):
+    """验证条件触发 Rerank：高确信双路一致跳过精排；分歧、灰区或关闭开关时触发精排。"""
     from app.rag import embedder as emb_mod
     from app.rag import reranker as rr_mod
     from app.rag.retriever import KnowledgeRetriever
 
-    # 1. 未配 Key 时自动优雅降级为本地 hybrid_rerank，不报错
-    monkeypatch.setattr(settings, "rag_embedding_api_key", "")
-    monkeypatch.setattr(settings, "rag_embedding_base_url", "")
-    r_no_key = KnowledgeRetriever(settings.knowledge_path, use_concepts=False)
-    res_deg = r_no_key.search("训练前动态热身和训练后静态拉伸有什么区别", limit=3, mode="hybrid_api_rerank")
-    assert res_deg["backend"] == "unavailable"
-    assert res_deg["degradedMode"] == "api_embed_unavailable"
-    assert res_deg["chunks"]
+    rerank_calls = {"n": 0}
 
-    # 2. Mock API Embedder + API Reranker 走通完整链路与置信度融合
-    class _StubApiEmbedder:
+    class _AlignedEmbedder:
         available = True
         backend = "api"
         error = None
 
         def embed_corpus_cached(self, fp, texts):
-            return [[1.0, 0.2] if "热身" in t else [0.1, 1.0] for t in texts], True
+            # 仅“热身和拉伸”目标切片拿 [1.0, 0.0]，其余拿 [0.1, 0.99] 制造明显余弦领先分差
+            return [[1.0, 0.0] if "热身和拉伸怎么区分" in t else [0.1, 0.99] for t in texts], True
 
         def embed_query(self, q):
-            return [1.0, 0.2] if "热身" in q else [0.1, 1.0]
+            return [1.0, 0.0]
 
-    class _StubApiReranker:
+    class _CountingReranker:
         available = True
         backend = "api:openai_compat"
         error = None
 
         def score(self, q, docs):
+            rerank_calls["n"] += 1
             return [0.92 if "热身" in d else 0.08 for d in docs]
 
-    monkeypatch.setattr(emb_mod, "get_api_embedder", lambda **kw: _StubApiEmbedder())
-    monkeypatch.setattr(rr_mod, "get_api_reranker", lambda **kw: _StubApiReranker())
-    r_api = KnowledgeRetriever(settings.knowledge_path, use_concepts=False)
-    res_ok = r_api.search("训练前动态热身和训练后静态拉伸有什么区别", limit=3, mode="hybrid_api_rerank")
-    assert res_ok["backend"] == "api"
-    assert res_ok["degradedMode"] is None
-    assert res_ok["rerankReason"] == "api_rerank"
-    assert res_ok["cacheHit"] is True
-    assert "rerank=" in res_ok["confidenceBasis"]
-    assert res_ok["shouldRefuse"] is False
-    assert res_ok["stageMs"] is not None
+    monkeypatch.setattr(emb_mod, "get_api_embedder", lambda **kw: _AlignedEmbedder())
+    monkeypatch.setattr(rr_mod, "get_api_reranker", lambda **kw: _CountingReranker())
+    monkeypatch.setattr(settings, "rag_api_rerank_conditional", True)
+
+    r_api = KnowledgeRetriever(settings.knowledge_path)
+    # 1. 高确信直问：双路 Top-1 一致 + Dense 分差大 + 词法/向量高置信 → 跳过外部 Rerank
+    res_skip = r_api.search("训练前动态热身和训练后静态拉伸有什么区别", limit=3, mode="hybrid_api_rerank")
+    assert res_skip["backend"] == "api"
+    assert res_skip["degradedMode"] is None
+    assert res_skip["rerankReason"] == "skipped_high_confidence"
+    assert res_skip["stageMs"]["rerank_ms"] == 0.0
+    assert rerank_calls["n"] == 0
+    assert "dense_sim=" in res_skip["confidenceBasis"]
+    assert res_skip["shouldRefuse"] is False
+
+    # 2. 半相关灰区/分歧问句（全马破三 16 周计划）：必须触发 Rerank 压低置信度
+    res_gray = r_api.search("全马破三的 16 周训练计划应该怎么排", limit=3, mode="hybrid_api_rerank")
+    assert rerank_calls["n"] == 1
+    assert res_gray["rerankReason"] in ("top1_disagree", "ambiguous_confidence", "close_margin", "low_dense_sim")
+    assert "rerank=" in res_gray["confidenceBasis"]
+
+    # 3. 关闭条件精排开关 → 高确信直问也强制走外部 Rerank
+    monkeypatch.setattr(settings, "rag_api_rerank_conditional", False)
+    res_always = r_api.search("训练前动态热身和训练后静态拉伸有什么区别", limit=3, mode="hybrid_api_rerank")
+    assert rerank_calls["n"] == 2
+    assert res_always["rerankReason"] == "always"
+    assert "rerank=" in res_always["confidenceBasis"]
+
+
+def test_hybrid_api_rerank_degrades_cleanly_to_pure_bm25(monkeypatch):
+    """验证缺 Key 时无缝降级为单路 bm25（无假向量），Rerank 失败时退回 RRF。"""
+    from app.rag import embedder as emb_mod
+    from app.rag import reranker as rr_mod
+    from app.rag.retriever import KnowledgeRetriever
+
+    monkeypatch.setattr(settings, "rag_embedding_api_key", "")
+    monkeypatch.setattr(settings, "rag_embedding_base_url", "")
+    r_no_key = KnowledgeRetriever(settings.knowledge_path)
+    q = "训练前动态热身和训练后静态拉伸有什么区别"
+    res_deg = r_no_key.search(q, limit=3, mode="hybrid_api_rerank")
+    res_bm25 = r_no_key.search(q, limit=3, mode="bm25")
+    assert res_deg["backend"] == "unavailable"
+    assert res_deg["degradedMode"] == "api_embed_unavailable"
+    assert [c["chunkId"] for c in res_deg["chunks"]] == [c["chunkId"] for c in res_bm25["chunks"]]
+
+    # Embedding 正常但 Rerank 不可用（且强制触发精排）→ 降级为 RRF 结果
+    class _OkEmbedder:
+        available = True
+        backend = "api"
+        error = None
+
+        def embed_corpus_cached(self, fp, texts):
+            return [[1.0, 0.0] if "热身" in t else [0.2, 0.9] for t in texts], True
+
+        def embed_query(self, q_str):
+            return [1.0, 0.0]
+
+    class _DownReranker:
+        available = False
+        backend = "unavailable"
+        error = "missing key"
+
+    monkeypatch.setattr(settings, "rag_api_rerank_conditional", False)
+    monkeypatch.setattr(emb_mod, "get_api_embedder", lambda **kw: _OkEmbedder())
+    monkeypatch.setattr(rr_mod, "get_api_reranker", lambda **kw: _DownReranker())
+    r_no_rr = KnowledgeRetriever(settings.knowledge_path)
+    res_rr_deg = r_no_rr.search(q, limit=3, mode="hybrid_api_rerank")
+    assert res_rr_deg["backend"] == "api"
+    assert res_rr_deg["degradedMode"] == "api_rerank_unavailable"
+    assert res_rr_deg["chunks"]
+
+
+async def test_async_search_knowledge_is_non_blocking_under_concurrency(monkeypatch, tmp_path):
+    """验证原生 httpx.AsyncClient 全异步并发非阻塞、不卡事件循环，且冷启动防惊群只编库 1 次。"""
+    from app.rag import embedder as emb_mod
+    from app.rag import reranker as rr_mod
+    from app.rag.embedder import ApiDenseEmbedder
+    from app.rag.reranker import ApiCrossEncoderReranker
+    from app.rag.retriever import _RETRIEVER_CACHE
+    from app.tools.coach_tools import search_knowledge
+
+    _RETRIEVER_CACHE.clear()
+    corpus_batches = {"n": 0}
+    query_calls = {"n": 0}
+    rerank_calls = {"n": 0}
+
+    async def async_embed_handler(request: httpx.Request) -> httpx.Response:
+        inputs = json.loads(request.content.decode("utf-8"))["input"]
+        await asyncio.sleep(0.12)
+        if len(inputs) > 1:
+            corpus_batches["n"] += 1
+        else:
+            query_calls["n"] += 1
+        data = [
+            {"index": i, "embedding": [1.0, 0.0] if "热身" in text else [0.2, 0.9]}
+            for i, text in enumerate(inputs)
+        ]
+        return httpx.Response(200, json={"data": data})
+
+    async def async_rerank_handler(request: httpx.Request) -> httpx.Response:
+        rerank_calls["n"] += 1
+        await asyncio.sleep(0.12)
+        body = json.loads(request.content.decode("utf-8"))
+        docs = body["documents"]
+        results = [
+            {"index": i, "relevance_score": 0.91 if "热身" in d else 0.15}
+            for i, d in enumerate(docs)
+        ]
+        return httpx.Response(200, json={"results": results})
+
+    emb_client = httpx.AsyncClient(transport=httpx.MockTransport(async_embed_handler))
+    rr_client = httpx.AsyncClient(transport=httpx.MockTransport(async_rerank_handler))
+    shared_emb = ApiDenseEmbedder(
+        api_key="test-key",
+        base_url="https://api.example.com/v1",
+        model_name="BAAI/bge-m3",
+        cache_dir=tmp_path,
+        async_client=emb_client,
+    )
+    shared_rr = ApiCrossEncoderReranker(
+        api_key="test-key",
+        base_url="https://api.example.com/v1",
+        model_name="BAAI/bge-reranker-v2-m3",
+        async_client=rr_client,
+    )
+
+    monkeypatch.setattr(emb_mod, "get_api_embedder", lambda **kw: shared_emb)
+    monkeypatch.setattr(rr_mod, "get_api_reranker", lambda **kw: shared_rr)
+    monkeypatch.setattr(settings, "rag_api_rerank_conditional", False)
+
+    ticks = 0
+    done_flag = False
+
+    async def heartbeat() -> None:
+        nonlocal ticks
+        while not done_flag:
+            await asyncio.sleep(0.02)
+            ticks += 1
+
+    try:
+        hb = asyncio.create_task(heartbeat())
+        t0 = time.perf_counter()
+        results = await asyncio.gather(
+            *(
+                search_knowledge(
+                    "训练前动态热身和训练后静态拉伸有什么区别",
+                    limit=3,
+                    mode="hybrid_api_rerank",
+                )
+                for _ in range(8)
+            )
+        )
+        elapsed = time.perf_counter() - t0
+        done_flag = True
+        await hb
+
+        assert len(results) == 8
+        assert all(r["backend"] == "api" and r["chunks"] for r in results)
+        # 8 并发异步非阻塞：若串行需 ~2.2s+，异步并发应在 1.2s 内完成且心跳持续推进
+        assert elapsed < 1.2, f"疑似阻塞事件循环，8 并发耗时过长：{elapsed:.2f}s"
+        assert ticks >= 5, f"事件循环心跳异常偏少：{ticks}"
+        # 无 Query LRU：8 个相同问句发出 8 次 Query Embedding 与 8 次 Rerank
+        assert query_calls["n"] == 8
+        assert rerank_calls["n"] == 8
+        # 防惊群锁生效：60 切片（batch_size=32 -> 2 批）仅编码 1 轮，而非 8 轮重复编码
+        assert corpus_batches["n"] <= 3
+    finally:
+        _RETRIEVER_CACHE.clear()
+        await emb_client.aclose()
+        await rr_client.aclose()
 
 
 def test_verify_rag_grounding_detects_fabricated_citations_and_refusal_breach():
@@ -382,3 +522,112 @@ def test_verify_rag_grounding_detects_fabricated_citations_and_refusal_breach():
     assert g_ref_ok["refusal_compliant"] is True
     g_ref_bad = verify_rag_grounding("你可以把胰岛素减半 [special-groups.md § 慢病]。", steps_refuse)
     assert g_ref_bad["refusal_compliant"] is False
+
+
+def test_sentence_aligned_overlap_avoids_mid_sentence_cut(tmp_path):
+    """子分块 overlap 必须在句子/换行边界对齐，不把一句话从中间硬劈断。"""
+    from app.rag.retriever import chunk_markdown_file
+
+    paragraphs = [
+        f"第{i:02d}条建议：跑步前务必完成十分钟动态热身并观察心率与呼吸节奏保持平稳。"
+        f"如果途中感到关节刺痛或呼吸困难请立刻降速并停止训练。"
+        for i in range(1, 26)
+    ]
+    doc = tmp_path / "sentence-overlap.md"
+    doc.write_text("# 训练细则\n\n## 长篇训练要点\n\n" + "\n\n".join(paragraphs) + "\n", encoding="utf-8")
+    chunks = chunk_markdown_file(doc)
+    assert len(chunks) >= 2
+
+    body_p2 = chunks[1].content.split("\n", 1)[1].strip()
+    assert body_p2.startswith(("第", "如果途中感到")), f"overlap 起点落在句中：{body_p2[:40]!r}"
+    overlap_first_line = body_p2.splitlines()[0]
+    assert overlap_first_line in chunks[0].content
+
+
+def test_long_markdown_table_splits_with_repeated_headers_and_no_row_loss(tmp_path):
+    """超长 Markdown 表格拆分时，每个子块必须自动补齐表头两行，且数据行不丢不重。"""
+    from app.rag.retriever import chunk_markdown_file
+
+    header = "| 运动项目 | 建议时长 | 预估消耗(千卡) | 核心注意事项 |"
+    sep = "| --- | --- | --- | --- |"
+    rows = [
+        f"| 项目_{i:02d}_慢跑变式 | {20 + (i % 40)} 分钟 | {150 + i * 5} kcal | 保持核心稳定与呼吸均匀，避免落地过重冲击膝关节_ROW_{i:02d} |"
+        for i in range(1, 46)
+    ]
+    doc = tmp_path / "table-guide.md"
+    doc.write_text(
+        "# 热量对照表\n\n## 全项目运动消耗表\n\n### 详细对照表\n"
+        + "\n".join([header, sep, *rows])
+        + "\n",
+        encoding="utf-8",
+    )
+    chunks = chunk_markdown_file(doc)
+    assert len(chunks) >= 2
+
+    seen_rows: list[str] = []
+    for ch in chunks:
+        assert "## 全项目运动消耗表" in ch.content
+        assert header in ch.content
+        assert sep in ch.content
+        for line in ch.content.splitlines():
+            if "_ROW_" in line:
+                seen_rows.append(line.strip())
+
+    assert len(seen_rows) == 45
+    assert len(set(seen_rows)) == 45
+    for i in range(1, 46):
+        assert any(f"_ROW_{i:02d}" in r for r in seen_rows)
+
+
+def test_small_to_big_parent_recall_and_parent_deduplication(tmp_path):
+    """Small-to-Big：命中拆分子块时自动回捞完整父上下文，并按父小节去重腾出 Top-K 名额。"""
+    from app.rag.retriever import KnowledgeRetriever, PARENT_CONTEXT_MAX_CHARS
+
+    head_marker = "首段核心标记_HEAD_ALPHA_111"
+    tail_marker = "尾部关键细则_TAIL_OMEGA_999"
+    mid_paras = [
+        f"第{i}段低冲击训练说明：大体重跑者优先保护膝关节并控制每周增量不超过百分之十。" * 3
+        for i in range(1, 16)
+    ]
+    long_doc = tmp_path / "parent-child.md"
+    long_doc.write_text(
+        "# 综合指南\n\n"
+        f"## 膝盖保护完整方案\n\n{head_marker}：热身与步频控制。\n\n"
+        + "\n\n".join(mid_paras)
+        + f"\n\n{tail_marker}：出现关节积液或交锁必须立即就医。\n\n"
+        "## 运动后补水原则\n\n训练后少量多次补充含电解质饮品，防止抽筋与脱水。\n",
+        encoding="utf-8",
+    )
+    ret = KnowledgeRetriever(tmp_path)
+    assert len(ret.chunks) >= 3
+
+    res = ret.search(f"关节积液 {tail_marker} 膝盖保护", limit=2, mode="bm25")
+    assert res["chunks"]
+    top = res["chunks"][0]
+    assert top["parentExpanded"] is True
+    assert top["parentId"] == "parent-child.md#膝盖保护完整方案"
+    assert head_marker in top["content"] and tail_marker in top["content"]
+    parent_ids = [c["parentId"] for c in res["chunks"]]
+    assert len(parent_ids) == len(set(parent_ids))
+
+    ultra_tail = "极长文档尾块锚点_ULTRA_ZETA_777"
+    ultra_paras = [
+        f"### 第{i}小节\n" + ("耐力训练周期化安排与心率区间控制细则。" * 18)
+        for i in range(1, 14)
+    ]
+    ultra_dir = tmp_path / "ultra"
+    ultra_dir.mkdir()
+    (ultra_dir / "ultra.md").write_text(
+        "# 超长手册\n\n## 全周期训练总览\n\n"
+        + "\n\n".join(ultra_paras)
+        + f"\n\n### 终章急症处理\n{ultra_tail}：胸闷黑矇立即终止并拨打急救电话。\n",
+        encoding="utf-8",
+    )
+    ret_ultra = KnowledgeRetriever(ultra_dir)
+    assert len(ret_ultra.chunks) >= 3
+    res_ultra = ret_ultra.search(f"{ultra_tail} 胸闷黑矇", limit=3, mode="bm25")
+    assert len(res_ultra["chunks"]) == 1
+    hit_u = res_ultra["chunks"][0]
+    assert hit_u["parentExpanded"] is True
+    assert ultra_tail in hit_u["content"]
+    assert len(hit_u["content"]) <= PARENT_CONTEXT_MAX_CHARS

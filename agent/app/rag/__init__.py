@@ -1,5 +1,17 @@
-"""悦动轻量混合检索（Hybrid RAG）引擎：标题分块 + BM25 + 语义向量 + RRF 融合 + 精排重排序。"""
+"""混合知识检索引擎包（双模式：纯 jieba BM25 + 外部 Embedding/Rerank API）。"""
 
-from .retriever import KnowledgeChunk, KnowledgeRetriever, get_retriever, search_knowledge_chunks
+from .retriever import (
+    KnowledgeChunk,
+    KnowledgeRetriever,
+    asearch_knowledge_chunks,
+    get_retriever,
+    search_knowledge_chunks,
+)
 
-__all__ = ["KnowledgeChunk", "KnowledgeRetriever", "get_retriever", "search_knowledge_chunks"]
+__all__ = [
+    "KnowledgeChunk",
+    "KnowledgeRetriever",
+    "asearch_knowledge_chunks",
+    "get_retriever",
+    "search_knowledge_chunks",
+]

@@ -1,25 +1,25 @@
-"""交叉编码精排器：支持外部 Rerank API（SiliconFlow / 阿里云百炼 / Jina）与可选本地 CrossEncoder。
+"""外部交叉编码精排器：支持 OpenAI/Cohere 风格与阿里云百炼 DashScope Rerank API。
 
 设计约束：
-- 外部 `ApiCrossEncoderReranker` 支持主流 OpenAI/Cohere 风格 `/rerank` 与 DashScope `text-rerank` 接口，
-  自动将相关性分数归一化到 [0, 1]；
-- 本地 `CrossEncoderReranker` 兼容 fastembed.TextCrossEncoder 与 sentence-transformers；
-- 缺 Key、缺库、超时或网络异常一律返回 None 并记录 error，由 retriever 自动降级回本地特征精排。
+- 仅保留外部真实 Cross-Encoder Rerank API，彻底移除本地模型依赖；
+- 支持 `/rerank`、阿里云百炼 `qwen3-rerank` (`/compatible-api/v1/reranks`) 与 `gte-rerank` (`/services/rerank/...`) 自动路由，
+  无界 logit 自动通过 sigmoid 归一化到 [0, 1]；
+- 提供原生异步 `httpx.AsyncClient`（供 FastAPI 主链路非阻塞并发）与同步 `httpx.Client`（兼容离线评测与 MCP）；
+- 缺 Key、超时或网络异常一律返回 None 并记录 error，由 retriever 自动降级返回 RRF 结果。
 """
 
 from __future__ import annotations
 
+import asyncio
 import math
 import threading
 from typing import Any
 
 import httpx
 
-DEFAULT_RERANK_MODEL = "BAAI/bge-reranker-base"
 DEFAULT_API_RERANK_MODEL = "BAAI/bge-reranker-v2-m3"
 
 _LOCK = threading.Lock()
-_CACHE: dict[str, "CrossEncoderReranker"] = {}
 _API_CACHE: dict[tuple[str, str, str, str, float], "ApiCrossEncoderReranker"] = {}
 
 
@@ -36,63 +36,8 @@ def _normalize_rerank_scores(raw_scores: list[float]) -> list[float]:
     return normalized
 
 
-class CrossEncoderReranker:
-    """本地交叉编码器封装：score(query, docs) -> 相关性分（越高越相关）或 None（不可用）。"""
-
-    def __init__(self, model_name: str = DEFAULT_RERANK_MODEL) -> None:
-        self.model_name = model_name
-        self.available = False
-        self.backend = "unavailable"
-        self.error: str | None = None
-        self._model: Any = None
-        self._kind = ""
-        self._init_backend()
-
-    def _init_backend(self) -> None:
-        try:
-            import fastembed
-
-            cls = getattr(fastembed, "TextCrossEncoder", None)
-            if cls is not None:
-                self._model = cls(model_name=self.model_name)
-                self.available = True
-                self.backend = "fastembed.TextCrossEncoder"
-                self._kind = "fastembed"
-                return
-        except Exception as exc:  # noqa: BLE001
-            self.error = f"fastembed reranker: {type(exc).__name__}: {exc}"[:240]
-
-        try:
-            from sentence_transformers import CrossEncoder  # type: ignore
-
-            self._model = CrossEncoder(self.model_name)
-            self.available = True
-            self.backend = "sentence_transformers.CrossEncoder"
-            self._kind = "sentence_transformers"
-            return
-        except Exception:  # noqa: BLE001
-            pass
-
-        if not self.error:
-            self.error = "no cross-encoder backend available (fastembed lacks TextCrossEncoder)"
-
-    def score(self, query: str, documents: list[str]) -> list[float] | None:
-        """返回与 documents 等长的相关性分；不可用或异常返回 None。"""
-        if not self.available or self._model is None or not documents:
-            return None
-        try:
-            if self._kind == "fastembed":
-                return [float(x) for x in self._model.rerank(query, documents)]
-            pairs = [[query, doc] for doc in documents]
-            return [float(x) for x in self._model.predict(pairs)]
-        except Exception as exc:  # noqa: BLE001
-            self.available = False
-            self.error = f"rerank failed: {type(exc).__name__}: {exc}"[:240]
-            return None
-
-
 class ApiCrossEncoderReranker:
-    """外部 HTTP Rerank API 客户端（支持 SiliconFlow / Jina / Cohere 风格与百炼 DashScope）。"""
+    """外部 HTTP Rerank API 客户端（支持 SiliconFlow / Jina / Cohere 风格与百炼 DashScope，同步/原生异步双入口）。"""
 
     def __init__(
         self,
@@ -103,6 +48,7 @@ class ApiCrossEncoderReranker:
         provider: str = "openai_compat",
         timeout_sec: float = 4.0,
         client: httpx.Client | None = None,
+        async_client: httpx.AsyncClient | None = None,
     ) -> None:
         self.api_key = (api_key or "").strip()
         self.base_url = (base_url or "").strip().rstrip("/")
@@ -111,6 +57,9 @@ class ApiCrossEncoderReranker:
         self.timeout_sec = max(0.5, float(timeout_sec or 4.0))
         self._owns_client = client is None
         self._client = client
+        self._owns_async_client = async_client is None
+        self._async_client = async_client
+        self._async_client_loop: asyncio.AbstractEventLoop | None = None
 
         if self.api_key and self.base_url:
             self.available = True
@@ -137,26 +86,7 @@ class ApiCrossEncoderReranker:
             return f"{self.base_url}/services/rerank/text-rerank/text-rerank"
         return f"{self.base_url}/rerank"
 
-    def _get_client(self) -> httpx.Client:
-        if self._client is None or self._client.is_closed:
-            self._client = httpx.Client(
-                timeout=self.timeout_sec,
-                limits=httpx.Limits(max_connections=16, max_keepalive_connections=8),
-            )
-            self._owns_client = True
-        return self._client
-
-    def close(self) -> None:
-        if self._owns_client and self._client is not None and not self._client.is_closed:
-            try:
-                self._client.close()
-            except Exception:  # noqa: BLE001
-                pass
-
-    def score(self, query: str, documents: list[str]) -> list[float] | None:
-        """返回与 documents 等长且归一化到 [0, 1] 的相关性分；失败返回 None。"""
-        if not self.available or not documents:
-            return None
+    def _build_request(self, query: str, documents: list[str]) -> tuple[str, dict[str, str], dict[str, Any], int]:
         headers = {
             "Authorization": f"Bearer {self.api_key}",
             "Content-Type": "application/json",
@@ -176,55 +106,109 @@ class ApiCrossEncoderReranker:
                 "documents": docs,
                 "top_n": len(docs),
             }
+        return endpoint, headers, body, len(docs)
 
+    def _parse_response(self, resp: httpx.Response, doc_count: int) -> list[float] | None:
+        if resp.status_code >= 400:
+            self.error = f"HTTP {resp.status_code}: {resp.text[:180]}"
+            return None
+        payload = resp.json()
+        rows: Any = None
+        if isinstance(payload, dict):
+            if isinstance(payload.get("results"), list):
+                rows = payload["results"]
+            elif isinstance(payload.get("output"), dict) and isinstance(payload["output"].get("results"), list):
+                rows = payload["output"]["results"]
+            elif isinstance(payload.get("data"), list):
+                rows = payload["data"]
+        if not isinstance(rows, list) or not rows:
+            self.error = "rerank API returned empty results"
+            return None
+
+        aligned = [0.0] * doc_count
+        matched = 0
+        for pos, row in enumerate(rows):
+            if not isinstance(row, dict):
+                continue
+            idx = row.get("index", pos)
+            val = row.get("relevance_score")
+            if val is None:
+                val = row.get("score")
+            if isinstance(idx, int) and 0 <= idx < doc_count and isinstance(val, (int, float)):
+                aligned[idx] = float(val)
+                matched += 1
+        if matched == 0:
+            self.error = "rerank API results missing index/relevance_score"
+            return None
+        self.error = None
+        return _normalize_rerank_scores(aligned)
+
+    def _get_client(self) -> httpx.Client:
+        if self._client is None or self._client.is_closed:
+            self._client = httpx.Client(
+                timeout=self.timeout_sec,
+                limits=httpx.Limits(max_connections=16, max_keepalive_connections=8),
+            )
+            self._owns_client = True
+        return self._client
+
+    def _get_async_client(self) -> httpx.AsyncClient:
+        current_loop = asyncio.get_running_loop()
+        if not self._owns_async_client and self._async_client is not None and not self._async_client.is_closed:
+            return self._async_client
+        if (
+            self._async_client is None
+            or self._async_client.is_closed
+            or (self._async_client_loop is not None and self._async_client_loop is not current_loop)
+        ):
+            self._async_client = httpx.AsyncClient(
+                timeout=self.timeout_sec,
+                limits=httpx.Limits(max_connections=32, max_keepalive_connections=16),
+            )
+            self._owns_async_client = True
+            self._async_client_loop = current_loop
+        return self._async_client
+
+    def close(self) -> None:
+        if self._owns_client and self._client is not None and not self._client.is_closed:
+            try:
+                self._client.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+    async def aclose(self) -> None:
+        self.close()
+        if self._owns_async_client and self._async_client is not None and not self._async_client.is_closed:
+            try:
+                await self._async_client.aclose()
+            except Exception:  # noqa: BLE001
+                pass
+        self._async_client = None
+        self._async_client_loop = None
+
+    def score(self, query: str, documents: list[str]) -> list[float] | None:
+        """同步请求 Rerank API，返回与 documents 等长且归一化到 [0, 1] 的相关性分；失败返回 None。"""
+        if not self.available or not documents:
+            return None
+        endpoint, headers, body, doc_count = self._build_request(query, documents)
         try:
             resp = self._get_client().post(endpoint, headers=headers, json=body)
-            if resp.status_code >= 400:
-                self.error = f"HTTP {resp.status_code}: {resp.text[:180]}"
-                return None
-            payload = resp.json()
-            rows: Any = None
-            if isinstance(payload, dict):
-                if isinstance(payload.get("results"), list):
-                    rows = payload["results"]
-                elif isinstance(payload.get("output"), dict) and isinstance(payload["output"].get("results"), list):
-                    rows = payload["output"]["results"]
-                elif isinstance(payload.get("data"), list):
-                    rows = payload["data"]
-            if not isinstance(rows, list) or not rows:
-                self.error = "rerank API returned empty results"
-                return None
-
-            aligned = [0.0] * len(docs)
-            matched = 0
-            for pos, row in enumerate(rows):
-                if not isinstance(row, dict):
-                    continue
-                idx = row.get("index", pos)
-                val = row.get("relevance_score")
-                if val is None:
-                    val = row.get("score")
-                if isinstance(idx, int) and 0 <= idx < len(docs) and isinstance(val, (int, float)):
-                    aligned[idx] = float(val)
-                    matched += 1
-            if matched == 0:
-                self.error = "rerank API results missing index/relevance_score"
-                return None
-            self.error = None
-            return _normalize_rerank_scores(aligned)
+            return self._parse_response(resp, doc_count)
         except Exception as exc:  # noqa: BLE001 - 网络/超时均降级，不阻断主链路
             self.error = f"api rerank failed: {type(exc).__name__}: {exc}"[:240]
             return None
 
-
-def get_reranker(model_name: str = DEFAULT_RERANK_MODEL) -> CrossEncoderReranker:
-    with _LOCK:
-        cached = _CACHE.get(model_name)
-        if cached is not None:
-            return cached
-        reranker = CrossEncoderReranker(model_name)
-        _CACHE[model_name] = reranker
-        return reranker
+    async def ascore(self, query: str, documents: list[str]) -> list[float] | None:
+        """原生异步请求 Rerank API（不阻塞 FastAPI 事件循环）。"""
+        if not self.available or not documents:
+            return None
+        endpoint, headers, body, doc_count = self._build_request(query, documents)
+        try:
+            resp = await self._get_async_client().post(endpoint, headers=headers, json=body)
+            return self._parse_response(resp, doc_count)
+        except Exception as exc:  # noqa: BLE001 - 网络/超时均降级，不阻断主链路
+            self.error = f"api rerank failed: {type(exc).__name__}: {exc}"[:240]
+            return None
 
 
 def get_api_reranker(
@@ -259,7 +243,15 @@ def get_api_reranker(
 
 def reset_reranker_cache() -> None:
     with _LOCK:
-        _CACHE.clear()
         for inst in _API_CACHE.values():
             inst.close()
         _API_CACHE.clear()
+
+
+async def aclose_reranker_clients() -> None:
+    """优雅关闭全部同步/异步 Rerank HTTP 客户端连接池（供 FastAPI lifespan 停机调用）。"""
+    with _LOCK:
+        instances = list(_API_CACHE.values())
+        _API_CACHE.clear()
+    for inst in instances:
+        await inst.aclose()

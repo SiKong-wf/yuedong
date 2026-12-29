@@ -52,13 +52,10 @@ class Settings(BaseSettings):
     # 静态知识路径与遗留数据/日志路径（agent/knowledge/*.md 继续随代码打包做纯内存混合 RAG）
     data_dir: str = "coach_data"
     knowledge_dir: str = "knowledge"
-    # RAG P0：去词典诚实基线实测 hybrid_rerank(无概念词典) 最优（68 题 R@1 92.6%），故默认用 hybrid_rerank
-    # 且默认关闭手写 DOMAIN_CONCEPTS（旧词典按旧评测集编写，扩库后反而伤召回）
-    rag_mode: str = "hybrid_rerank"
+    # 离线默认 bm25（纯 jieba 字段加权）；线上配置 RAG_MODE=hybrid_api_rerank 开启百炼真混合
+    rag_mode: str = "bm25"
     rag_refuse_threshold: float = 0.34
-    rag_use_dense: bool = False
-    rag_use_reranker: bool = False
-    rag_use_concepts: bool = False
+    rag_api_rerank_conditional: bool = True
 
     # 外部 Embedding / Rerank API（支持 SiliconFlow / 阿里云百炼 / Jina 等 OpenAI 兼容网关）
     rag_embedding_api_key: str = ""

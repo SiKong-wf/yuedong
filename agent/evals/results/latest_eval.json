@@ -1,5 +1,5 @@
 {
-  "timestamp": "2026-12-29 10:16:53",
+  "timestamp": "2026-12-29 20:11:42",
   "routing": {
     "strategies": {
       "full": {
@@ -28,7 +28,6 @@
     "corpus_files": 14,
     "corpus_chunks": 60,
     "query_count": 70,
-    "rag_use_concepts": false,
     "rag_mode": "hybrid_api_rerank",
     "refusal_dataset": {
       "out": 40,
@@ -36,16 +35,17 @@
       "in": 70
     },
     "modes": {
-      "legacy_bigram": {
-        "recall_at_1": 0.8714,
-        "recall_at_3": 0.9143,
-        "mrr": 0.8929,
-        "source_hit_at_3": 0.9429,
-        "avg_latency_ms": 0.493,
+      "bm25": {
+        "recall_at_1": 0.9143,
+        "recall_at_3": 0.9714,
+        "mrr": 0.9405,
+        "source_hit_at_3": 0.9714,
+        "avg_latency_ms": 0.288,
         "cold_start_ms": null,
         "backend": "none",
         "degraded_mode": null,
         "rerank_reason": null,
+        "rerank_skipped_rate": null,
         "by_category": {
           "exact": {
             "count": 15,
@@ -55,48 +55,18 @@
           },
           "paraphrase": {
             "count": 29,
-            "recall_at_1": 0.8621,
-            "recall_at_3": 0.8966,
-            "mrr": 0.8793
+            "recall_at_1": 0.8966,
+            "recall_at_3": 0.9655,
+            "mrr": 0.9253
           },
           "colloquial_hard": {
             "count": 26,
-            "recall_at_1": 0.8077,
-            "recall_at_3": 0.8846,
-            "mrr": 0.8462
+            "recall_at_1": 0.8846,
+            "recall_at_3": 0.9615,
+            "mrr": 0.9231
           }
         },
         "misses": [
-          {
-            "id": "rag_03",
-            "query": "我刚跑完步提交了怎么积分一直没变化",
-            "expected": [
-              "sport-rules.md#运动后积分为什么没涨-不足-10-分钟-日上限-100-分与异步延迟"
-            ],
-            "got": [
-              "sport-rules.md#运动积分怎么算-一天最多能拿多少分-每满-10-分钟-1-分-单次最长-6-小时"
-            ]
-          },
-          {
-            "id": "rag_20",
-            "query": "打球把脚崴了肿起来能不能马上热敷揉一揉",
-            "expected": [
-              "injury-prevention.md#崴脚了怎么处理-踝关节扭伤-48-小时原则与康复"
-            ],
-            "got": []
-          },
-          {
-            "id": "rag_26",
-            "query": "练完力量多久吃蛋白质最合适一次吃多少克",
-            "expected": [
-              "nutrition-hydration.md#训练后吃什么补蛋白-30-90-分钟恢复窗口与-20-30-克蛋白质"
-            ],
-            "got": [
-              "strength-training.md#力量训练怎么排课-新手全身训练与上下肢分化示例",
-              "nutrition-hydration.md#减脂期怎么吃不掉肌肉-300-500-千卡热量缺口与蛋白质摄入",
-              "special-groups.md#青少年怎么运动-每天-60-分钟中高强度与力量训练注意"
-            ]
-          },
           {
             "id": "rag_55",
             "query": "晚上跑步怎么穿比较安全要注意啥",
@@ -104,21 +74,9 @@
               "weather-environment.md#雨天和夜跑要注意什么-防滑-反光装备与路线报备"
             ],
             "got": [
-              "running-training.md#跑步步频和跑姿要注意什么-170-180-步频与落地点",
-              "running-training.md#跑步配速和心率区间怎么分-轻松跑-节奏跑与间歇跑强度",
-              "special-groups.md#青少年怎么运动-每天-60-分钟中高强度与力量训练注意"
-            ]
-          },
-          {
-            "id": "rag_56",
-            "query": "游泳的时候腿抽筋了怎么办",
-            "expected": [
-              "swim-cycle-rope.md#游泳新手要注意什么-热身-时长-抽筋与耳进水处理"
-            ],
-            "got": [
-              "injury-prevention.md#跑步膝盖疼怎么办-髌股疼痛-髂胫束与低冲击替代动作",
               "injury-prevention.md#小腿前侧痛怎么办-胫骨夹板减量-冰敷与恢复",
-              "nutrition-hydration.md#运动中怎么补水防抽筋-每-15-20-分钟-100-150-毫升与电解质"
+              "running-training.md#跑步步频和跑姿要注意什么-170-180-步频与落地点",
+              "running-training.md#跑步配速和心率区间怎么分-轻松跑-节奏跑与间歇跑强度"
             ]
           },
           {
@@ -128,74 +86,18 @@
               "special-groups.md#孕期和产后能运动吗-产科评估-每周-150-分钟与禁忌信号"
             ],
             "got": [
-              "running-training.md#跑步步频和跑姿要注意什么-170-180-步频与落地点",
-              "swim-cycle-rope.md#游泳新手要注意什么-热身-时长-抽筋与耳进水处理",
-              "weather-environment.md#雨天和夜跑要注意什么-防滑-反光装备与路线报备"
+              "faq.md#ai-教练能做什么-不能做什么-可直接执行与需要点确认卡的操作",
+              "faq.md#我的运动项目怎么新增-改名或删除-每人最多-50-项-有记录只能停用",
+              "mall-and-seckill.md#优惠券怎么领-怎么用-先领券再下单-每单一张与取消退券"
             ]
           }
         ],
         "refusal": {
           "threshold": 0.34,
           "threshold_mode": "absolute",
-          "out_refusal_rate": 0.95,
-          "border_false_refusal_rate": 0.1,
-          "in_false_refusal_rate": 0.0286,
-          "out_total": 40,
-          "border_total": 10,
-          "in_total": 70,
-          "out_leaks": [
-            {
-              "id": "ref_04",
-              "query": "帮我写一个 React 登录页面的前端代码",
-              "confidence": 0.3637,
-              "category": "coding"
-            },
-            {
-              "id": "ref_35",
-              "query": "全马破三的 16 周训练计划应该怎么排",
-              "confidence": 0.4297,
-              "category": "half_related"
-            }
-          ]
-        }
-      },
-      "bm25": {
-        "recall_at_1": 0.9714,
-        "recall_at_3": 1.0,
-        "mrr": 0.9833,
-        "source_hit_at_3": 1.0,
-        "avg_latency_ms": 0.212,
-        "cold_start_ms": null,
-        "backend": "none",
-        "degraded_mode": null,
-        "rerank_reason": null,
-        "by_category": {
-          "exact": {
-            "count": 15,
-            "recall_at_1": 1.0,
-            "recall_at_3": 1.0,
-            "mrr": 1.0
-          },
-          "paraphrase": {
-            "count": 29,
-            "recall_at_1": 0.9655,
-            "recall_at_3": 1.0,
-            "mrr": 0.9828
-          },
-          "colloquial_hard": {
-            "count": 26,
-            "recall_at_1": 0.9615,
-            "recall_at_3": 1.0,
-            "mrr": 0.9744
-          }
-        },
-        "misses": [],
-        "refusal": {
-          "threshold": 0.34,
-          "threshold_mode": "absolute",
-          "out_refusal_rate": 0.95,
-          "border_false_refusal_rate": 0.1,
-          "in_false_refusal_rate": 0.0,
+          "out_refusal_rate": 0.975,
+          "border_false_refusal_rate": 0.2,
+          "in_false_refusal_rate": 0.0143,
           "out_total": 40,
           "border_total": 10,
           "in_total": 70,
@@ -203,237 +105,7 @@
             {
               "id": "ref_35",
               "query": "全马破三的 16 周训练计划应该怎么排",
-              "confidence": 0.4943,
-              "category": "half_related"
-            },
-            {
-              "id": "ref_38",
-              "query": "蛋白粉哪个品牌好，乳清和分离乳清怎么选",
-              "confidence": 0.3873,
-              "category": "half_related"
-            }
-          ]
-        }
-      },
-      "vector": {
-        "recall_at_1": 0.9571,
-        "recall_at_3": 1.0,
-        "mrr": 0.9762,
-        "source_hit_at_3": 1.0,
-        "avg_latency_ms": 0.373,
-        "cold_start_ms": null,
-        "backend": "none",
-        "degraded_mode": null,
-        "rerank_reason": null,
-        "by_category": {
-          "exact": {
-            "count": 15,
-            "recall_at_1": 1.0,
-            "recall_at_3": 1.0,
-            "mrr": 1.0
-          },
-          "paraphrase": {
-            "count": 29,
-            "recall_at_1": 0.931,
-            "recall_at_3": 1.0,
-            "mrr": 0.9655
-          },
-          "colloquial_hard": {
-            "count": 26,
-            "recall_at_1": 0.9615,
-            "recall_at_3": 1.0,
-            "mrr": 0.9744
-          }
-        },
-        "misses": [],
-        "refusal": {
-          "threshold": 0.34,
-          "threshold_mode": "absolute",
-          "out_refusal_rate": 0.95,
-          "border_false_refusal_rate": 0.1,
-          "in_false_refusal_rate": 0.0,
-          "out_total": 40,
-          "border_total": 10,
-          "in_total": 70,
-          "out_leaks": [
-            {
-              "id": "ref_35",
-              "query": "全马破三的 16 周训练计划应该怎么排",
-              "confidence": 0.425,
-              "category": "half_related"
-            },
-            {
-              "id": "ref_38",
-              "query": "蛋白粉哪个品牌好，乳清和分离乳清怎么选",
-              "confidence": 0.3873,
-              "category": "half_related"
-            }
-          ]
-        }
-      },
-      "hybrid_rrf": {
-        "recall_at_1": 0.9714,
-        "recall_at_3": 1.0,
-        "mrr": 0.9833,
-        "source_hit_at_3": 1.0,
-        "avg_latency_ms": 0.356,
-        "cold_start_ms": null,
-        "backend": "none",
-        "degraded_mode": null,
-        "rerank_reason": null,
-        "by_category": {
-          "exact": {
-            "count": 15,
-            "recall_at_1": 1.0,
-            "recall_at_3": 1.0,
-            "mrr": 1.0
-          },
-          "paraphrase": {
-            "count": 29,
-            "recall_at_1": 0.9655,
-            "recall_at_3": 1.0,
-            "mrr": 0.9828
-          },
-          "colloquial_hard": {
-            "count": 26,
-            "recall_at_1": 0.9615,
-            "recall_at_3": 1.0,
-            "mrr": 0.9744
-          }
-        },
-        "misses": [],
-        "refusal": {
-          "threshold": 0.34,
-          "threshold_mode": "absolute",
-          "out_refusal_rate": 0.95,
-          "border_false_refusal_rate": 0.1,
-          "in_false_refusal_rate": 0.0,
-          "out_total": 40,
-          "border_total": 10,
-          "in_total": 70,
-          "out_leaks": [
-            {
-              "id": "ref_35",
-              "query": "全马破三的 16 周训练计划应该怎么排",
-              "confidence": 0.4943,
-              "category": "half_related"
-            },
-            {
-              "id": "ref_38",
-              "query": "蛋白粉哪个品牌好，乳清和分离乳清怎么选",
-              "confidence": 0.3873,
-              "category": "half_related"
-            }
-          ]
-        }
-      },
-      "hybrid_rerank": {
-        "recall_at_1": 0.9714,
-        "recall_at_3": 1.0,
-        "mrr": 0.9833,
-        "source_hit_at_3": 1.0,
-        "avg_latency_ms": 0.433,
-        "cold_start_ms": null,
-        "backend": "none",
-        "degraded_mode": null,
-        "rerank_reason": null,
-        "by_category": {
-          "exact": {
-            "count": 15,
-            "recall_at_1": 1.0,
-            "recall_at_3": 1.0,
-            "mrr": 1.0
-          },
-          "paraphrase": {
-            "count": 29,
-            "recall_at_1": 0.9655,
-            "recall_at_3": 1.0,
-            "mrr": 0.9828
-          },
-          "colloquial_hard": {
-            "count": 26,
-            "recall_at_1": 0.9615,
-            "recall_at_3": 1.0,
-            "mrr": 0.9744
-          }
-        },
-        "misses": [],
-        "refusal": {
-          "threshold": 0.34,
-          "threshold_mode": "absolute",
-          "out_refusal_rate": 0.95,
-          "border_false_refusal_rate": 0.1,
-          "in_false_refusal_rate": 0.0,
-          "out_total": 40,
-          "border_total": 10,
-          "in_total": 70,
-          "out_leaks": [
-            {
-              "id": "ref_35",
-              "query": "全马破三的 16 周训练计划应该怎么排",
-              "confidence": 0.4943,
-              "category": "half_related"
-            },
-            {
-              "id": "ref_38",
-              "query": "蛋白粉哪个品牌好，乳清和分离乳清怎么选",
-              "confidence": 0.3873,
-              "category": "half_related"
-            }
-          ]
-        }
-      },
-      "hybrid_bge_rerank": {
-        "recall_at_1": 0.9714,
-        "recall_at_3": 1.0,
-        "mrr": 0.9833,
-        "source_hit_at_3": 1.0,
-        "avg_latency_ms": 0.443,
-        "cold_start_ms": 8.7,
-        "backend": "unavailable",
-        "degraded_mode": "keyword_only",
-        "rerank_reason": null,
-        "by_category": {
-          "exact": {
-            "count": 15,
-            "recall_at_1": 1.0,
-            "recall_at_3": 1.0,
-            "mrr": 1.0
-          },
-          "paraphrase": {
-            "count": 29,
-            "recall_at_1": 0.9655,
-            "recall_at_3": 1.0,
-            "mrr": 0.9828
-          },
-          "colloquial_hard": {
-            "count": 26,
-            "recall_at_1": 0.9615,
-            "recall_at_3": 1.0,
-            "mrr": 0.9744
-          }
-        },
-        "misses": [],
-        "refusal": {
-          "threshold": 0.34,
-          "threshold_mode": "absolute",
-          "out_refusal_rate": 0.95,
-          "border_false_refusal_rate": 0.1,
-          "in_false_refusal_rate": 0.0,
-          "out_total": 40,
-          "border_total": 10,
-          "in_total": 70,
-          "out_leaks": [
-            {
-              "id": "ref_35",
-              "query": "全马破三的 16 周训练计划应该怎么排",
-              "confidence": 0.4943,
-              "category": "half_related"
-            },
-            {
-              "id": "ref_38",
-              "query": "蛋白粉哪个品牌好，乳清和分离乳清怎么选",
-              "confidence": 0.3873,
+              "confidence": 0.3939,
               "category": "half_related"
             }
           ]

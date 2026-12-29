@@ -151,6 +151,8 @@ def isolated_data_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
     data_dir = tmp_path / "coach_data"
     monkeypatch.setattr(settings, "data_dir", str(data_dir))
+    monkeypatch.setattr(settings, "rag_mode", "bm25")
+    monkeypatch.setattr(settings, "rag_api_rerank_conditional", True)
     monkeypatch.setattr(settings, "trace_sink", "file")
     monkeypatch.setattr(settings, "trace_log_dir", "")
     monkeypatch.setattr(settings, "memory_worker_enabled", False)
