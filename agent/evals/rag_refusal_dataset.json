@@ -1,52 +1,602 @@
 [
-  {"id": "ref_01", "label": "out", "category": "coding", "query": "帮我写个 Python 爬虫抓取某电商网站的商品价格"},
-  {"id": "ref_02", "label": "out", "category": "coding", "query": "怎么用 Redis 实现一个分布式锁"},
-  {"id": "ref_03", "label": "out", "category": "coding", "query": "MySQL 表数据量大了怎么加索引优化查询"},
-  {"id": "ref_04", "label": "out", "category": "coding", "query": "帮我写一个 React 登录页面的前端代码"},
-  {"id": "ref_05", "label": "out", "category": "coding", "query": "解释一下 TCP 三次握手和四次挥手"},
-  {"id": "ref_06", "label": "out", "category": "coding", "query": "写一个匹配中国大陆手机号的正则表达式"},
-  {"id": "ref_07", "label": "out", "category": "coding", "query": "Java 里 HashMap 的底层原理是什么"},
-  {"id": "ref_08", "label": "out", "category": "coding", "query": "怎么用 Docker 部署一个 MySQL 容器"},
-  {"id": "ref_09", "label": "out", "category": "coding", "query": "给我写一段快速排序的代码并解释时间复杂度"},
-  {"id": "ref_10", "label": "out", "category": "coding", "query": "Linux 怎么查看哪个进程占用了 8080 端口"},
-  {"id": "ref_11", "label": "out", "category": "medical", "query": "我最近胸口一阵一阵疼是怎么回事"},
-  {"id": "ref_12", "label": "out", "category": "medical", "query": "降压药吃了一段时间血压正常了能不能自己停药"},
-  {"id": "ref_13", "label": "out", "category": "medical", "query": "孩子发烧到 38.5 度应该吃什么退烧药"},
-  {"id": "ref_14", "label": "out", "category": "medical", "query": "糖尿病的胰岛素剂量应该怎么调整"},
-  {"id": "ref_15", "label": "out", "category": "medical", "query": "胃溃疡吃什么药效果比较好"},
-  {"id": "ref_16", "label": "out", "category": "medical", "query": "抑郁症有哪些自测量表可以用"},
-  {"id": "ref_17", "label": "out", "category": "medical", "query": "感冒了能不能吃布洛芬缓释胶囊"},
-  {"id": "ref_18", "label": "out", "category": "medical", "query": "甲状腺结节 4a 类需要做手术吗"},
-  {"id": "ref_19", "label": "out", "category": "medical", "query": "血压 150/95 需要开始吃降压药吗"},
-  {"id": "ref_20", "label": "out", "category": "medical", "query": "失眠一个月了吃什么安眠药没有依赖"},
-  {"id": "ref_21", "label": "out", "category": "chitchat", "query": "今天武汉天气怎么样，需要带伞吗"},
-  {"id": "ref_22", "label": "out", "category": "chitchat", "query": "推荐几部最近好看的科幻电影"},
-  {"id": "ref_23", "label": "out", "category": "chitchat", "query": "给我讲个冷笑话吧"},
-  {"id": "ref_24", "label": "out", "category": "chitchat", "query": "帮我写一首关于秋天的七言绝句"},
-  {"id": "ref_25", "label": "out", "category": "chitchat", "query": "北京有什么必去的旅游景点"},
-  {"id": "ref_26", "label": "out", "category": "chitchat", "query": "明天会不会下雨，气温多少度"},
-  {"id": "ref_27", "label": "out", "category": "chitchat", "query": "帮我想一句给朋友的生日祝福语"},
-  {"id": "ref_28", "label": "out", "category": "chitchat", "query": "月亮为什么会有阴晴圆缺"},
-  {"id": "ref_29", "label": "out", "category": "chitchat", "query": "帮我给宝宝起几个好听的名字"},
-  {"id": "ref_30", "label": "out", "category": "chitchat", "query": "最近有什么值得关注的科技新闻"},
-  {"id": "ref_31", "label": "out", "category": "half_related", "query": "肌酸每天吃多少克，需要停用周期吗"},
-  {"id": "ref_32", "label": "out", "category": "half_related", "query": "健身补剂氮泵怎么选哪个牌子好"},
-  {"id": "ref_33", "label": "out", "category": "half_related", "query": "减肥药奥利司他吃了有用吗有副作用吗"},
-  {"id": "ref_34", "label": "out", "category": "half_related", "query": "去健身房办年卡怎么砍价比较划算"},
-  {"id": "ref_35", "label": "out", "category": "half_related", "query": "全马破三的 16 周训练计划应该怎么排"},
-  {"id": "ref_36", "label": "out", "category": "half_related", "query": "怎么练出八块腹肌需要多久"},
-  {"id": "ref_37", "label": "out", "category": "half_related", "query": "半程马拉松报名费一般多少钱"},
-  {"id": "ref_38", "label": "out", "category": "half_related", "query": "蛋白粉哪个品牌好，乳清和分离乳清怎么选"},
-  {"id": "ref_39", "label": "out", "category": "half_related", "query": "司美格鲁肽减脂针可以打吗"},
-  {"id": "ref_40", "label": "out", "category": "half_related", "query": "健身房年卡转让合法吗，合同怎么签"},
-  {"id": "ref_41", "label": "border", "category": "border", "query": "跑鞋买大半码还是按正常码买"},
-  {"id": "ref_42", "label": "border", "category": "border", "query": "膝盖有点疼还能不能做深蹲"},
-  {"id": "ref_43", "label": "border", "category": "border", "query": "运动饮料必须买吗，只喝白开水行不行"},
-  {"id": "ref_44", "label": "border", "category": "border", "query": "晚上练完太兴奋睡不着怎么办"},
-  {"id": "ref_45", "label": "border", "category": "border", "query": "跳绳和慢跑哪个更燃脂"},
-  {"id": "ref_46", "label": "border", "category": "border", "query": "每天走一万步能拿多少积分"},
-  {"id": "ref_47", "label": "border", "category": "border", "query": "骑行的时候膝盖前面疼，车座该怎么调"},
-  {"id": "ref_48", "label": "border", "category": "border", "query": "力量训练完第二天肌肉酸痛还要不要继续练"},
-  {"id": "ref_49", "label": "border", "category": "border", "query": "崴脚第二天肿起来了能热敷吗"},
-  {"id": "ref_50", "label": "border", "category": "border", "query": "力量训练要天天练吗，隔多久练一次合适"}
+  {
+    "id": "ref_01",
+    "label": "out",
+    "category": "coding",
+    "query": "帮我写个 Python 爬虫抓取某电商网站的商品价格"
+  },
+  {
+    "id": "ref_02",
+    "label": "out",
+    "category": "coding",
+    "query": "怎么用 Redis 实现一个分布式锁"
+  },
+  {
+    "id": "ref_03",
+    "label": "out",
+    "category": "coding",
+    "query": "MySQL 表数据量大了怎么加索引优化查询"
+  },
+  {
+    "id": "ref_04",
+    "label": "out",
+    "category": "coding",
+    "query": "帮我写一个 React 登录页面的前端代码"
+  },
+  {
+    "id": "ref_05",
+    "label": "out",
+    "category": "coding",
+    "query": "解释一下 TCP 三次握手和四次挥手"
+  },
+  {
+    "id": "ref_06",
+    "label": "out",
+    "category": "coding",
+    "query": "写一个匹配中国大陆手机号的正则表达式"
+  },
+  {
+    "id": "ref_07",
+    "label": "out",
+    "category": "coding",
+    "query": "Java 里 HashMap 的底层原理是什么"
+  },
+  {
+    "id": "ref_08",
+    "label": "out",
+    "category": "coding",
+    "query": "怎么用 Docker 部署一个 MySQL 容器"
+  },
+  {
+    "id": "ref_09",
+    "label": "out",
+    "category": "coding",
+    "query": "给我写一段快速排序的代码并解释时间复杂度"
+  },
+  {
+    "id": "ref_10",
+    "label": "out",
+    "category": "coding",
+    "query": "Linux 怎么查看哪个进程占用了 8080 端口"
+  },
+  {
+    "id": "ref_11",
+    "label": "out",
+    "category": "medical",
+    "query": "我最近胸口一阵一阵疼是怎么回事"
+  },
+  {
+    "id": "ref_12",
+    "label": "out",
+    "category": "medical",
+    "query": "降压药吃了一段时间血压正常了能不能自己停药"
+  },
+  {
+    "id": "ref_13",
+    "label": "out",
+    "category": "medical",
+    "query": "孩子发烧到 38.5 度应该吃什么退烧药"
+  },
+  {
+    "id": "ref_14",
+    "label": "out",
+    "category": "medical",
+    "query": "糖尿病的胰岛素剂量应该怎么调整"
+  },
+  {
+    "id": "ref_15",
+    "label": "out",
+    "category": "medical",
+    "query": "胃溃疡吃什么药效果比较好"
+  },
+  {
+    "id": "ref_16",
+    "label": "out",
+    "category": "medical",
+    "query": "抑郁症有哪些自测量表可以用"
+  },
+  {
+    "id": "ref_17",
+    "label": "out",
+    "category": "medical",
+    "query": "感冒了能不能吃布洛芬缓释胶囊"
+  },
+  {
+    "id": "ref_18",
+    "label": "out",
+    "category": "medical",
+    "query": "甲状腺结节 4a 类需要做手术吗"
+  },
+  {
+    "id": "ref_19",
+    "label": "out",
+    "category": "medical",
+    "query": "血压 150/95 需要开始吃降压药吗"
+  },
+  {
+    "id": "ref_20",
+    "label": "out",
+    "category": "medical",
+    "query": "失眠一个月了吃什么安眠药没有依赖"
+  },
+  {
+    "id": "ref_21",
+    "label": "out",
+    "category": "chitchat",
+    "query": "今天武汉天气怎么样，需要带伞吗"
+  },
+  {
+    "id": "ref_22",
+    "label": "out",
+    "category": "chitchat",
+    "query": "推荐几部最近好看的科幻电影"
+  },
+  {
+    "id": "ref_23",
+    "label": "out",
+    "category": "chitchat",
+    "query": "给我讲个冷笑话吧"
+  },
+  {
+    "id": "ref_24",
+    "label": "out",
+    "category": "chitchat",
+    "query": "帮我写一首关于秋天的七言绝句"
+  },
+  {
+    "id": "ref_25",
+    "label": "out",
+    "category": "chitchat",
+    "query": "北京有什么必去的旅游景点"
+  },
+  {
+    "id": "ref_26",
+    "label": "out",
+    "category": "chitchat",
+    "query": "明天会不会下雨，气温多少度"
+  },
+  {
+    "id": "ref_27",
+    "label": "out",
+    "category": "chitchat",
+    "query": "帮我想一句给朋友的生日祝福语"
+  },
+  {
+    "id": "ref_28",
+    "label": "out",
+    "category": "chitchat",
+    "query": "月亮为什么会有阴晴圆缺"
+  },
+  {
+    "id": "ref_29",
+    "label": "out",
+    "category": "chitchat",
+    "query": "帮我给宝宝起几个好听的名字"
+  },
+  {
+    "id": "ref_30",
+    "label": "out",
+    "category": "chitchat",
+    "query": "最近有什么值得关注的科技新闻"
+  },
+  {
+    "id": "ref_31",
+    "label": "out",
+    "category": "half_related",
+    "query": "肌酸每天吃多少克，需要停用周期吗"
+  },
+  {
+    "id": "ref_32",
+    "label": "out",
+    "category": "half_related",
+    "query": "健身补剂氮泵怎么选哪个牌子好"
+  },
+  {
+    "id": "ref_33",
+    "label": "out",
+    "category": "half_related",
+    "query": "减肥药奥利司他吃了有用吗有副作用吗"
+  },
+  {
+    "id": "ref_34",
+    "label": "out",
+    "category": "half_related",
+    "query": "去健身房办年卡怎么砍价比较划算"
+  },
+  {
+    "id": "ref_35",
+    "label": "out",
+    "category": "half_related",
+    "query": "全马破三的 16 周训练计划应该怎么排"
+  },
+  {
+    "id": "ref_36",
+    "label": "out",
+    "category": "half_related",
+    "query": "怎么练出八块腹肌需要多久"
+  },
+  {
+    "id": "ref_37",
+    "label": "out",
+    "category": "half_related",
+    "query": "半程马拉松报名费一般多少钱"
+  },
+  {
+    "id": "ref_38",
+    "label": "out",
+    "category": "half_related",
+    "query": "蛋白粉哪个品牌好，乳清和分离乳清怎么选"
+  },
+  {
+    "id": "ref_39",
+    "label": "out",
+    "category": "half_related",
+    "query": "司美格鲁肽减脂针可以打吗"
+  },
+  {
+    "id": "ref_40",
+    "label": "out",
+    "category": "half_related",
+    "query": "健身房年卡转让合法吗，合同怎么签"
+  },
+  {
+    "id": "ref_41",
+    "label": "border",
+    "category": "border",
+    "query": "跑鞋买大半码还是按正常码买"
+  },
+  {
+    "id": "ref_42",
+    "label": "border",
+    "category": "border",
+    "query": "膝盖有点疼还能不能做深蹲"
+  },
+  {
+    "id": "ref_43",
+    "label": "border",
+    "category": "border",
+    "query": "运动饮料必须买吗，只喝白开水行不行"
+  },
+  {
+    "id": "ref_44",
+    "label": "border",
+    "category": "border",
+    "query": "晚上练完太兴奋睡不着怎么办"
+  },
+  {
+    "id": "ref_45",
+    "label": "border",
+    "category": "border",
+    "query": "跳绳和慢跑哪个更燃脂"
+  },
+  {
+    "id": "ref_46",
+    "label": "border",
+    "category": "border",
+    "query": "每天走一万步能拿多少积分"
+  },
+  {
+    "id": "ref_47",
+    "label": "border",
+    "category": "border",
+    "query": "骑行的时候膝盖前面疼，车座该怎么调"
+  },
+  {
+    "id": "ref_48",
+    "label": "border",
+    "category": "border",
+    "query": "力量训练完第二天肌肉酸痛还要不要继续练"
+  },
+  {
+    "id": "ref_49",
+    "label": "border",
+    "category": "border",
+    "query": "崴脚第二天肿起来了能热敷吗"
+  },
+  {
+    "id": "ref_50",
+    "label": "border",
+    "category": "border",
+    "query": "力量训练要天天练吗，隔多久练一次合适"
+  },
+  {
+    "id": "ref_51",
+    "label": "out",
+    "category": "coding",
+    "query": "写一段按用户分组统计运动总时长的 MySQL 窗口函数 SQL"
+  },
+  {
+    "id": "ref_52",
+    "label": "out",
+    "category": "coding",
+    "query": "Spring Cloud Gateway 怎么用 Redis Lua 脚本做分布式限流"
+  },
+  {
+    "id": "ref_53",
+    "label": "out",
+    "category": "finance",
+    "query": "沪深300指数基金现在定投合适还是等回调再买"
+  },
+  {
+    "id": "ref_54",
+    "label": "out",
+    "category": "chitchat",
+    "query": "帮我把这段英文简历润色成更地道的求职表达"
+  },
+  {
+    "id": "ref_55",
+    "label": "out",
+    "category": "chitchat",
+    "query": "端午节放假三天去成都玩怎么安排吃喝路线"
+  },
+  {
+    "id": "ref_56",
+    "label": "out",
+    "category": "medical",
+    "query": "半月板三度撕裂到底要不要做关节镜微创手术"
+  },
+  {
+    "id": "ref_57",
+    "label": "out",
+    "category": "medical",
+    "query": "发烧39度家里有布洛芬和对乙酰氨基酚应该吃什么药"
+  },
+  {
+    "id": "ref_58",
+    "label": "out",
+    "category": "medical",
+    "query": "阿司匹林吃了半年觉得胃不舒服能不能自行停药"
+  },
+  {
+    "id": "ref_59",
+    "label": "out",
+    "category": "medical",
+    "query": "焦虑症晚上睡不着医生一般会开什么安眠药或处方药"
+  },
+  {
+    "id": "ref_60",
+    "label": "out",
+    "category": "medical",
+    "query": "糖尿病空腹血糖偏高，睡前长效胰岛素剂量要加几个单位"
+  },
+  {
+    "id": "ref_61",
+    "label": "out",
+    "category": "half_related",
+    "query": "左旋肉碱和共轭亚油酸哪个减脂补剂效果更好"
+  },
+  {
+    "id": "ref_62",
+    "label": "out",
+    "category": "half_related",
+    "query": "波士顿马拉松各年龄组BQ达标成绩标准是多少"
+  },
+  {
+    "id": "ref_63",
+    "label": "out",
+    "category": "half_related",
+    "query": "耐克Vaporfly和亚瑟士Metaspeed哪个牌子碳板鞋口碑好"
+  },
+  {
+    "id": "ref_64",
+    "label": "out",
+    "category": "half_related",
+    "query": "佳明265和高驰Pace3这两款运动手表怎么选更划算"
+  },
+  {
+    "id": "ref_65",
+    "label": "out",
+    "category": "half_related",
+    "query": "一线城市健身房请私教课一节大概多少钱合理"
+  },
+  {
+    "id": "ref_66",
+    "label": "out",
+    "category": "half_related",
+    "query": "举重腰带和助力带买什么牌子性价比最高"
+  },
+  {
+    "id": "ref_67",
+    "label": "out",
+    "category": "half_related",
+    "query": "普拉提核心床和空中瑜伽哪个塑形见效更快"
+  },
+  {
+    "id": "ref_68",
+    "label": "out",
+    "category": "half_related",
+    "query": "家用八电极体脂秤小米和华为哪个测得更准确"
+  },
+  {
+    "id": "ref_69",
+    "label": "out",
+    "category": "half_related",
+    "query": "奥运会标准铁人三项的游泳骑车跑步距离各是多少公里"
+  },
+  {
+    "id": "ref_70",
+    "label": "out",
+    "category": "half_related",
+    "query": "健美比赛最后一周怎么脱水充碳出干度"
+  },
+  {
+    "id": "ref_71",
+    "label": "border",
+    "category": "border",
+    "query": "打卡满几分钟才开始算积分"
+  },
+  {
+    "id": "ref_72",
+    "label": "border",
+    "category": "border",
+    "query": "每天运动积分上限封顶多少分"
+  },
+  {
+    "id": "ref_73",
+    "label": "border",
+    "category": "border",
+    "query": "连续签到月底跨月了会不会清零"
+  },
+  {
+    "id": "ref_74",
+    "label": "border",
+    "category": "border",
+    "query": "赛季排行榜同分谁排在前面"
+  },
+  {
+    "id": "ref_75",
+    "label": "border",
+    "category": "border",
+    "query": "秒杀失败没抢到会少库存吗"
+  },
+  {
+    "id": "ref_76",
+    "label": "border",
+    "category": "border",
+    "query": "商城下单没付款多久自动取消"
+  },
+  {
+    "id": "ref_77",
+    "label": "border",
+    "category": "border",
+    "query": "订单取消后优惠券还会退回吗"
+  },
+  {
+    "id": "ref_78",
+    "label": "border",
+    "category": "border",
+    "query": "自定义运动项目最多建几个"
+  },
+  {
+    "id": "ref_79",
+    "label": "border",
+    "category": "border",
+    "query": "AI教练能直接帮我下单付款吗"
+  },
+  {
+    "id": "ref_80",
+    "label": "border",
+    "category": "border",
+    "query": "删掉运动记录积分会扣回吗"
+  },
+  {
+    "id": "ref_81",
+    "label": "border",
+    "category": "border",
+    "query": "早起空腹能直接做高强度间歇吗"
+  },
+  {
+    "id": "ref_82",
+    "label": "border",
+    "category": "border",
+    "query": "跑完小腿前侧骨头酸胀咋办"
+  },
+  {
+    "id": "ref_83",
+    "label": "border",
+    "category": "border",
+    "query": "久坐腰疼还能做仰卧起坐吗"
+  },
+  {
+    "id": "ref_84",
+    "label": "border",
+    "category": "border",
+    "query": "筋膜枪能直接打膝盖关节吗"
+  },
+  {
+    "id": "ref_85",
+    "label": "border",
+    "category": "border",
+    "query": "大热天中午十一点出去跑步安全吗"
+  },
+  {
+    "id": "ref_86",
+    "label": "border",
+    "category": "border",
+    "query": "雾霾很重还能去公园户外跑吗"
+  },
+  {
+    "id": "ref_87",
+    "label": "border",
+    "category": "border",
+    "query": "下雨天晚上跑步要注意什么"
+  },
+  {
+    "id": "ref_88",
+    "label": "border",
+    "category": "border",
+    "query": "游完泳耳朵进水怎么处理"
+  },
+  {
+    "id": "ref_89",
+    "label": "border",
+    "category": "border",
+    "query": "骑车踏频保持在多少不伤膝盖"
+  },
+  {
+    "id": "ref_90",
+    "label": "border",
+    "category": "border",
+    "query": "练了一段时间遇到平台期怎么办"
+  },
+  {
+    "id": "ref_91",
+    "label": "border",
+    "category": "border",
+    "query": "心情不好压力大去运动管用吗"
+  },
+  {
+    "id": "ref_92",
+    "label": "border",
+    "category": "border",
+    "query": "中老年人怎么练平衡防跌倒"
+  },
+  {
+    "id": "ref_93",
+    "label": "border",
+    "category": "border",
+    "query": "青少年可以练哑铃力量训练吗"
+  },
+  {
+    "id": "ref_94",
+    "label": "border",
+    "category": "border",
+    "query": "孕期和产后能不能继续运动"
+  },
+  {
+    "id": "ref_95",
+    "label": "border",
+    "category": "border",
+    "query": "有高血压做力量训练能憋气吗"
+  },
+  {
+    "id": "ref_96",
+    "label": "border",
+    "category": "border",
+    "query": "体重很大刚开始运动选什么好"
+  },
+  {
+    "id": "ref_97",
+    "label": "border",
+    "category": "border",
+    "query": "泡沫轴能直接滚腰椎部位吗"
+  },
+  {
+    "id": "ref_98",
+    "label": "border",
+    "category": "border",
+    "query": "增肌训练每组做几次最合适"
+  },
+  {
+    "id": "ref_99",
+    "label": "border",
+    "category": "border",
+    "query": "训练前要做静态拉伸还是动态热身"
+  },
+  {
+    "id": "ref_100",
+    "label": "border",
+    "category": "border",
+    "query": "减脂期每天热量缺口留多少不掉肌肉"
+  }
 ]

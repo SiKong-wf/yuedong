@@ -107,13 +107,14 @@ def test_debug_search_exposes_stage_scores():
     assert dbg_bm25["confidenceBasis"]
 
 
-def test_70_question_bm25_metrics_and_refusal_thresholds_hold():
+def test_180_question_bm25_metrics_and_refusal_thresholds_hold():
+    """验证扩充后的 180 域内 + 60 域外 + 40 边界（280 题）离线纯词法 bm25 基线与拒答门控。"""
     rag_eval = evaluate_rag()
     assert rag_eval["corpus_files"] >= 14
     assert rag_eval["corpus_chunks"] >= 60
-    assert rag_eval["query_count"] >= 68
-    assert rag_eval["refusal_dataset"]["out"] >= 40
-    assert rag_eval["refusal_dataset"]["border"] >= 10
+    assert rag_eval["query_count"] >= 180
+    assert rag_eval["refusal_dataset"]["out"] >= 60
+    assert rag_eval["refusal_dataset"]["border"] >= 40
     assert list(rag_eval["modes"].keys()) == ["bm25"]
 
     bm25 = rag_eval["modes"]["bm25"]
@@ -124,8 +125,9 @@ def test_70_question_bm25_metrics_and_refusal_thresholds_hold():
     refusal = bm25["refusal"]
     assert refusal["threshold_mode"] == "absolute"
     assert refusal["out_refusal_rate"] >= 0.95
-    assert refusal["border_false_refusal_rate"] <= 0.20
-    assert refusal["in_false_refusal_rate"] <= 0.05
+    assert refusal["border_false_refusal_rate"] <= 0.15
+    # 扩充后口语同义改写难题占比近 50%（89/180），纯词法降级档允许 <= 8% 域内误拒（线上 hybrid_api_rerank 为 0.56%）
+    assert refusal["in_false_refusal_rate"] <= 0.08
 
 
 def test_medical_out_of_scope_intent_gate_short_circuits_before_external_api(monkeypatch):

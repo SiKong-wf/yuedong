@@ -781,5 +781,1225 @@
     "expected_sources": [
       "mall-and-seckill.md"
     ]
+  },
+  {
+    "id": "rag_71",
+    "category": "colloquial_hard",
+    "query": "AI教练能直接帮我下单买鞋或者提交打卡吗",
+    "expected_chunk_ids": [
+      "faq.md#ai-教练能做什么-不能做什么-可直接执行与需要点确认卡的操作"
+    ],
+    "expected_sources": [
+      "faq.md"
+    ]
+  },
+  {
+    "id": "rag_72",
+    "category": "paraphrase",
+    "query": "哪些动作AI教练可以直接执行不用弹确认卡片",
+    "expected_chunk_ids": [
+      "faq.md#ai-教练能做什么-不能做什么-可直接执行与需要点确认卡的操作"
+    ],
+    "expected_sources": [
+      "faq.md"
+    ]
+  },
+  {
+    "id": "rag_73",
+    "category": "colloquial_hard",
+    "query": "每人最多能自己建多少个运动项目",
+    "expected_chunk_ids": [
+      "faq.md#我的运动项目怎么新增-改名或删除-每人最多-50-项-有记录只能停用"
+    ],
+    "expected_sources": [
+      "faq.md"
+    ]
+  },
+  {
+    "id": "rag_74",
+    "category": "paraphrase",
+    "query": "已经打过卡的自定义运动为什么删不掉只能停用",
+    "expected_chunk_ids": [
+      "faq.md#我的运动项目怎么新增-改名或删除-每人最多-50-项-有记录只能停用"
+    ],
+    "expected_sources": [
+      "faq.md"
+    ]
+  },
+  {
+    "id": "rag_75",
+    "category": "colloquial_hard",
+    "query": "跑步前不能做静态拉伸吗为什么非得动态热身",
+    "expected_chunk_ids": [
+      "flexibility-recovery.md#热身和拉伸怎么区分-训练前动态热身-训练后静态拉伸",
+      "running-training.md#跑步前怎么热身-跑后怎么冷身-动态热身与静态拉伸流程"
+    ],
+    "expected_sources": [
+      "flexibility-recovery.md",
+      "running-training.md"
+    ]
+  },
+  {
+    "id": "rag_76",
+    "category": "paraphrase",
+    "query": "静态拉伸和动态热身各自安排在训练的哪个阶段",
+    "expected_chunk_ids": [
+      "flexibility-recovery.md#热身和拉伸怎么区分-训练前动态热身-训练后静态拉伸"
+    ],
+    "expected_sources": [
+      "flexibility-recovery.md"
+    ]
+  },
+  {
+    "id": "rag_77",
+    "category": "colloquial_hard",
+    "query": "泡沫轴能不能直接压在腰椎骨头上滚",
+    "expected_chunk_ids": [
+      "flexibility-recovery.md#泡沫轴怎么放松肌肉-滚动时长-力度与禁忌部位"
+    ],
+    "expected_sources": [
+      "flexibility-recovery.md"
+    ]
+  },
+  {
+    "id": "rag_78",
+    "category": "paraphrase",
+    "query": "用泡沫轴放松大腿小腿每个部位滚几分钟力度多大",
+    "expected_chunk_ids": [
+      "flexibility-recovery.md#泡沫轴怎么放松肌肉-滚动时长-力度与禁忌部位"
+    ],
+    "expected_sources": [
+      "flexibility-recovery.md"
+    ]
+  },
+  {
+    "id": "rag_79",
+    "category": "colloquial_hard",
+    "query": "上班族天天坐电脑前胸椎和髋部发紧怎么拉开活动度",
+    "expected_chunk_ids": [
+      "flexibility-recovery.md#久坐髋踝胸椎僵硬怎么练-每天-5-10-分钟活动度动作"
+    ],
+    "expected_sources": [
+      "flexibility-recovery.md"
+    ]
+  },
+  {
+    "id": "rag_80",
+    "category": "paraphrase",
+    "query": "每天花5到10分钟改善髋踝胸椎僵硬推荐练什么动作",
+    "expected_chunk_ids": [
+      "flexibility-recovery.md#久坐髋踝胸椎僵硬怎么练-每天-5-10-分钟活动度动作"
+    ],
+    "expected_sources": [
+      "flexibility-recovery.md"
+    ]
+  },
+  {
+    "id": "rag_81",
+    "category": "colloquial_hard",
+    "query": "刚扭伤48小时内该冰敷还是热敷，练完第二天酸痛呢",
+    "expected_chunk_ids": [
+      "flexibility-recovery.md#冷敷还是热敷-急性扭伤-48-小时-延迟性酸痛与按摩枪时机",
+      "injury-prevention.md#崴脚了怎么处理-踝关节扭伤-48-小时原则与康复"
+    ],
+    "expected_sources": [
+      "flexibility-recovery.md",
+      "injury-prevention.md"
+    ]
+  },
+  {
+    "id": "rag_82",
+    "category": "paraphrase",
+    "query": "延迟性肌肉酸痛能不能热敷或者什么时候适合用按摩枪",
+    "expected_chunk_ids": [
+      "flexibility-recovery.md#冷敷还是热敷-急性扭伤-48-小时-延迟性酸痛与按摩枪时机"
+    ],
+    "expected_sources": [
+      "flexibility-recovery.md"
+    ]
+  },
+  {
+    "id": "rag_83",
+    "category": "colloquial_hard",
+    "query": "休息日是不是彻底躺平不动最好还是散散步拉伸",
+    "expected_chunk_ids": [
+      "flexibility-recovery.md#休息日该完全不动吗-主动恢复-睡眠与疲劳降级"
+    ],
+    "expected_sources": [
+      "flexibility-recovery.md"
+    ]
+  },
+  {
+    "id": "rag_84",
+    "category": "paraphrase",
+    "query": "身体很疲劳时休息日怎么做主动恢复和强度降级",
+    "expected_chunk_ids": [
+      "flexibility-recovery.md#休息日该完全不动吗-主动恢复-睡眠与疲劳降级"
+    ],
+    "expected_sources": [
+      "flexibility-recovery.md"
+    ]
+  },
+  {
+    "id": "rag_85",
+    "category": "colloquial_hard",
+    "query": "碳板竞速鞋适合平时每天慢跑当主力鞋穿吗",
+    "expected_chunk_ids": [
+      "gear-selection.md#跑鞋怎么选-缓震慢跑鞋-碳板竞速鞋与支撑稳定鞋的区别"
+    ],
+    "expected_sources": [
+      "gear-selection.md"
+    ]
+  },
+  {
+    "id": "rag_86",
+    "category": "colloquial_hard",
+    "query": "跑步脚肿顶脚趾黑趾甲是不是鞋码买小了什么时候试鞋准",
+    "expected_chunk_ids": [
+      "gear-selection.md#跑鞋尺码怎么选-比日常鞋大半码到一码-宽楦与试穿时机"
+    ],
+    "expected_sources": [
+      "gear-selection.md"
+    ]
+  },
+  {
+    "id": "rag_87",
+    "category": "paraphrase",
+    "query": "脚背高宽脚选跑鞋要注意宽楦和留多大空隙",
+    "expected_chunk_ids": [
+      "gear-selection.md#跑鞋尺码怎么选-比日常鞋大半码到一码-宽楦与试穿时机"
+    ],
+    "expected_sources": [
+      "gear-selection.md"
+    ]
+  },
+  {
+    "id": "rag_88",
+    "category": "colloquial_hard",
+    "query": "护膝日常慢跑有必要一直戴吗新手买多重哑铃合适",
+    "expected_chunk_ids": [
+      "gear-selection.md#护膝-筋膜枪-瑜伽垫和哑铃怎么选-作用-用法与禁忌"
+    ],
+    "expected_sources": [
+      "gear-selection.md"
+    ]
+  },
+  {
+    "id": "rag_89",
+    "category": "colloquial_hard",
+    "query": "想三个月瘦二十斤目标太虚了怎么用SMART拆成过程目标",
+    "expected_chunk_ids": [
+      "habit-psychology.md#运动目标怎么定-smart-原则与过程目标示例"
+    ],
+    "expected_sources": [
+      "habit-psychology.md"
+    ]
+  },
+  {
+    "id": "rag_90",
+    "category": "exact",
+    "query": "运动目标的SMART原则怎么定过程目标有哪些例子",
+    "expected_chunk_ids": [
+      "habit-psychology.md#运动目标怎么定-smart-原则与过程目标示例"
+    ],
+    "expected_sources": [
+      "habit-psychology.md"
+    ]
+  },
+  {
+    "id": "rag_91",
+    "category": "colloquial_hard",
+    "query": "减脂和配速卡住两个月纹丝不动了要不要减量一周",
+    "expected_chunk_ids": [
+      "habit-psychology.md#运动平台期怎么突破-换刺激-查睡眠饮食与减量一周"
+    ],
+    "expected_sources": [
+      "habit-psychology.md"
+    ]
+  },
+  {
+    "id": "rag_92",
+    "category": "paraphrase",
+    "query": "遇到训练平台期应该怎么换刺激并排查饮食睡眠",
+    "expected_chunk_ids": [
+      "habit-psychology.md#运动平台期怎么突破-换刺激-查睡眠饮食与减量一周"
+    ],
+    "expected_sources": [
+      "habit-psychology.md"
+    ]
+  },
+  {
+    "id": "rag_93",
+    "category": "colloquial_hard",
+    "query": "老是三分钟热度断练几天就想放弃怎么重新捡起来",
+    "expected_chunk_ids": [
+      "habit-psychology.md#怎么才能坚持运动-习惯叠加-记录反馈与允许中断"
+    ],
+    "expected_sources": [
+      "habit-psychology.md"
+    ]
+  },
+  {
+    "id": "rag_94",
+    "category": "paraphrase",
+    "query": "什么是习惯叠加，怎么利用打卡反馈养成长期运动习惯",
+    "expected_chunk_ids": [
+      "habit-psychology.md#怎么才能坚持运动-习惯叠加-记录反馈与允许中断"
+    ],
+    "expected_sources": [
+      "habit-psychology.md"
+    ]
+  },
+  {
+    "id": "rag_95",
+    "category": "colloquial_hard",
+    "query": "工作压力山大焦虑得睡不着做多大强度有氧能解压",
+    "expected_chunk_ids": [
+      "habit-psychology.md#压力大或心情差怎么运动-中等强度有氧与何时寻求专业帮助"
+    ],
+    "expected_sources": [
+      "habit-psychology.md"
+    ]
+  },
+  {
+    "id": "rag_96",
+    "category": "paraphrase",
+    "query": "情绪持续低落多久单靠运动不行需要寻求专业心理帮助",
+    "expected_chunk_ids": [
+      "habit-psychology.md#压力大或心情差怎么运动-中等强度有氧与何时寻求专业帮助"
+    ],
+    "expected_sources": [
+      "habit-psychology.md"
+    ]
+  },
+  {
+    "id": "rag_97",
+    "category": "colloquial_hard",
+    "query": "上下楼梯膝盖前面隐隐作痛是不是髌股疼痛该停跑吗",
+    "expected_chunk_ids": [
+      "injury-prevention.md#跑步膝盖疼怎么办-髌股疼痛-髂胫束与低冲击替代动作"
+    ],
+    "expected_sources": [
+      "injury-prevention.md"
+    ]
+  },
+  {
+    "id": "rag_98",
+    "category": "colloquial_hard",
+    "query": "穿薄底鞋跑完小腿迎面骨酸痛是不是胫骨夹板",
+    "expected_chunk_ids": [
+      "injury-prevention.md#小腿前侧痛怎么办-胫骨夹板减量-冰敷与恢复"
+    ],
+    "expected_sources": [
+      "injury-prevention.md"
+    ]
+  },
+  {
+    "id": "rag_99",
+    "category": "paraphrase",
+    "query": "胫骨夹板小腿前侧痛怎么减量冰敷恢复",
+    "expected_chunk_ids": [
+      "injury-prevention.md#小腿前侧痛怎么办-胫骨夹板减量-冰敷与恢复"
+    ],
+    "expected_sources": [
+      "injury-prevention.md"
+    ]
+  },
+  {
+    "id": "rag_100",
+    "category": "colloquial_hard",
+    "query": "走路踩空脚脖子扭伤肿了48小时内怎么处理能揉吗",
+    "expected_chunk_ids": [
+      "injury-prevention.md#崴脚了怎么处理-踝关节扭伤-48-小时原则与康复",
+      "flexibility-recovery.md#冷敷还是热敷-急性扭伤-48-小时-延迟性酸痛与按摩枪时机"
+    ],
+    "expected_sources": [
+      "injury-prevention.md",
+      "flexibility-recovery.md"
+    ]
+  },
+  {
+    "id": "rag_101",
+    "category": "paraphrase",
+    "query": "踝关节扭伤消肿后怎么循序渐进做脚踝康复",
+    "expected_chunk_ids": [
+      "injury-prevention.md#崴脚了怎么处理-踝关节扭伤-48-小时原则与康复"
+    ],
+    "expected_sources": [
+      "injury-prevention.md"
+    ]
+  },
+  {
+    "id": "rag_102",
+    "category": "colloquial_hard",
+    "query": "下背老是酸痛能做仰卧起坐或者大重量硬拉吗",
+    "expected_chunk_ids": [
+      "injury-prevention.md#久坐腰酸怎么练-下背劳损防护与核心替代"
+    ],
+    "expected_sources": [
+      "injury-prevention.md"
+    ]
+  },
+  {
+    "id": "rag_103",
+    "category": "paraphrase",
+    "query": "腰椎不舒服练核心为什么推荐死虫式和鸟狗式替代",
+    "expected_chunk_ids": [
+      "injury-prevention.md#久坐腰酸怎么练-下背劳损防护与核心替代"
+    ],
+    "expected_sources": [
+      "injury-prevention.md"
+    ]
+  },
+  {
+    "id": "rag_104",
+    "category": "colloquial_hard",
+    "query": "运动中关节突然卡住交锁或者剧烈刺痛必须马上去医院吗",
+    "expected_chunk_ids": [
+      "injury-prevention.md#哪些情况必须停止运动并就医-红旗信号清单与-ai-教练边界"
+    ],
+    "expected_sources": [
+      "injury-prevention.md"
+    ]
+  },
+  {
+    "id": "rag_105",
+    "category": "colloquial_hard",
+    "query": "85折优惠券和满减立减券一笔订单能叠加一起用吗",
+    "expected_chunk_ids": [
+      "mall-and-seckill.md#优惠券有哪几种-立减券-折扣券怎么算与叠加规则",
+      "mall-and-seckill.md#优惠券怎么领-怎么用-先领券再下单-每单一张与取消退券"
+    ],
+    "expected_sources": [
+      "mall-and-seckill.md"
+    ]
+  },
+  {
+    "id": "rag_106",
+    "category": "colloquial_hard",
+    "query": "领券中心抢到的券怎么在下单时抵扣，一单限用几张",
+    "expected_chunk_ids": [
+      "mall-and-seckill.md#优惠券怎么领-怎么用-先领券再下单-每单一张与取消退券"
+    ],
+    "expected_sources": [
+      "mall-and-seckill.md"
+    ]
+  },
+  {
+    "id": "rag_107",
+    "category": "colloquial_hard",
+    "query": "抢秒杀手速太快提示2秒冷却怎么回事，排队中要等吗",
+    "expected_chunk_ids": [
+      "mall-and-seckill.md#限时秒杀怎么抢-排队中-queuing-结果查询与-2-秒冷却"
+    ],
+    "expected_sources": [
+      "mall-and-seckill.md"
+    ]
+  },
+  {
+    "id": "rag_108",
+    "category": "paraphrase",
+    "query": "秒杀返回FAILED通常有哪些原因，超过每人限购会扣库存吗",
+    "expected_chunk_ids": [
+      "mall-and-seckill.md#秒杀失败是什么原因-库存不足-超过限购与库存自动回补"
+    ],
+    "expected_sources": [
+      "mall-and-seckill.md"
+    ]
+  },
+  {
+    "id": "rag_109",
+    "category": "colloquial_hard",
+    "query": "秒杀没抢成功显示的库存会不会被白白锁住不回补",
+    "expected_chunk_ids": [
+      "mall-and-seckill.md#秒杀失败是什么原因-库存不足-超过限购与库存自动回补"
+    ],
+    "expected_sources": [
+      "mall-and-seckill.md"
+    ]
+  },
+  {
+    "id": "rag_110",
+    "category": "colloquial_hard",
+    "query": "普通商城订单和秒杀订单没付款分别过多少分钟自动关闭",
+    "expected_chunk_ids": [
+      "mall-and-seckill.md#订单怎么支付-超时会自动关闭吗-模拟支付-普通-30-分钟与秒杀-15-分钟"
+    ],
+    "expected_sources": [
+      "mall-and-seckill.md"
+    ]
+  },
+  {
+    "id": "rag_111",
+    "category": "colloquial_hard",
+    "query": "早起空腹直接去跑高强度间歇容易低血糖吗跑前吃根香蕉行不行",
+    "expected_chunk_ids": [
+      "nutrition-hydration.md#训练前吃什么-进食时机-碳水选择与避免空腹高强度"
+    ],
+    "expected_sources": [
+      "nutrition-hydration.md"
+    ]
+  },
+  {
+    "id": "rag_112",
+    "category": "paraphrase",
+    "query": "运动前提前多久进食，正餐和加餐怎么选碳水",
+    "expected_chunk_ids": [
+      "nutrition-hydration.md#训练前吃什么-进食时机-碳水选择与避免空腹高强度"
+    ],
+    "expected_sources": [
+      "nutrition-hydration.md"
+    ]
+  },
+  {
+    "id": "rag_113",
+    "category": "colloquial_hard",
+    "query": "跑长距离大汗淋漓光喝白开水够吗多久补一口水",
+    "expected_chunk_ids": [
+      "nutrition-hydration.md#运动中怎么补水防抽筋-每-15-20-分钟-100-150-毫升与电解质"
+    ],
+    "expected_sources": [
+      "nutrition-hydration.md"
+    ]
+  },
+  {
+    "id": "rag_114",
+    "category": "exact",
+    "query": "运动中每隔15到20分钟补水多少毫升，什么时候补电解质",
+    "expected_chunk_ids": [
+      "nutrition-hydration.md#运动中怎么补水防抽筋-每-15-20-分钟-100-150-毫升与电解质"
+    ],
+    "expected_sources": [
+      "nutrition-hydration.md"
+    ]
+  },
+  {
+    "id": "rag_115",
+    "category": "colloquial_hard",
+    "query": "撸完铁黄金窗口期吃鸡蛋鸡胸肉补多少克蛋白合适",
+    "expected_chunk_ids": [
+      "nutrition-hydration.md#训练后吃什么补蛋白-30-90-分钟恢复窗口与-20-30-克蛋白质"
+    ],
+    "expected_sources": [
+      "nutrition-hydration.md"
+    ]
+  },
+  {
+    "id": "rag_116",
+    "category": "exact",
+    "query": "训练后30到90分钟恢复窗口怎么补充蛋白质和碳水",
+    "expected_chunk_ids": [
+      "nutrition-hydration.md#训练后吃什么补蛋白-30-90-分钟恢复窗口与-20-30-克蛋白质"
+    ],
+    "expected_sources": [
+      "nutrition-hydration.md"
+    ]
+  },
+  {
+    "id": "rag_117",
+    "category": "colloquial_hard",
+    "query": "减脂期是不是饿着不吃碳水节食瘦得最快会不会掉基础代谢",
+    "expected_chunk_ids": [
+      "nutrition-hydration.md#减脂期怎么吃不掉肌肉-300-500-千卡热量缺口与蛋白质摄入"
+    ],
+    "expected_sources": [
+      "nutrition-hydration.md"
+    ]
+  },
+  {
+    "id": "rag_118",
+    "category": "paraphrase",
+    "query": "既想刷脂又想保住肌肉，热量缺口300到500千卡怎么配合蛋白",
+    "expected_chunk_ids": [
+      "nutrition-hydration.md#减脂期怎么吃不掉肌肉-300-500-千卡热量缺口与蛋白质摄入"
+    ],
+    "expected_sources": [
+      "nutrition-hydration.md"
+    ]
+  },
+  {
+    "id": "rag_119",
+    "category": "colloquial_hard",
+    "query": "长期睡眠不足每天只睡5小时继续高强度训练有哪些过度训练征兆",
+    "expected_chunk_ids": [
+      "nutrition-hydration.md#睡眠和恢复有什么关系-7-9-小时睡眠与过度训练信号"
+    ],
+    "expected_sources": [
+      "nutrition-hydration.md"
+    ]
+  },
+  {
+    "id": "rag_120",
+    "category": "paraphrase",
+    "query": "为什么说7到9小时睡眠决定超量恢复，晨脉升高说明什么",
+    "expected_chunk_ids": [
+      "nutrition-hydration.md#睡眠和恢复有什么关系-7-9-小时睡眠与过度训练信号"
+    ],
+    "expected_sources": [
+      "nutrition-hydration.md"
+    ]
+  },
+  {
+    "id": "rag_121",
+    "category": "colloquial_hard",
+    "query": "怎么判断自己是不是在轻松跑，节奏跑和间歇跑心率差多少",
+    "expected_chunk_ids": [
+      "running-training.md#跑步配速和心率区间怎么分-轻松跑-节奏跑与间歇跑强度"
+    ],
+    "expected_sources": [
+      "running-training.md"
+    ]
+  },
+  {
+    "id": "rag_122",
+    "category": "exact",
+    "query": "跑步配速和心率区间怎么划分，轻松跑节奏跑间歇跑区别",
+    "expected_chunk_ids": [
+      "running-training.md#跑步配速和心率区间怎么分-轻松跑-节奏跑与间歇跑强度"
+    ],
+    "expected_sources": [
+      "running-training.md"
+    ]
+  },
+  {
+    "id": "rag_123",
+    "category": "colloquial_hard",
+    "query": "周末拉长距离慢跑LSD每次跑多久，一周跑几次合适",
+    "expected_chunk_ids": [
+      "running-training.md#轻松跑和长距离慢跑怎么练-每次时长-每周频率与增量"
+    ],
+    "expected_sources": [
+      "running-training.md"
+    ]
+  },
+  {
+    "id": "rag_124",
+    "category": "paraphrase",
+    "query": "长距离慢跑时长和每周跑量频率怎么逐步增加",
+    "expected_chunk_ids": [
+      "running-training.md#轻松跑和长距离慢跑怎么练-每次时长-每周频率与增量"
+    ],
+    "expected_sources": [
+      "running-training.md"
+    ]
+  },
+  {
+    "id": "rag_125",
+    "category": "colloquial_hard",
+    "query": "速度课比如间歇跑和节奏跑能连续两天硬怼吗要隔多久",
+    "expected_chunk_ids": [
+      "running-training.md#间歇跑和节奏跑怎么安排-每周-1-2-次-间隔-48-小时与训练示例"
+    ],
+    "expected_sources": [
+      "running-training.md"
+    ]
+  },
+  {
+    "id": "rag_126",
+    "category": "paraphrase",
+    "query": "每周安排1到2次间歇跑或节奏跑有哪些经典训练示例",
+    "expected_chunk_ids": [
+      "running-training.md#间歇跑和节奏跑怎么安排-每周-1-2-次-间隔-48-小时与训练示例"
+    ],
+    "expected_sources": [
+      "running-training.md"
+    ]
+  },
+  {
+    "id": "rag_127",
+    "category": "colloquial_hard",
+    "query": "步频太低落地在身体太前面容易震伤膝盖吗该调到多少",
+    "expected_chunk_ids": [
+      "running-training.md#跑步步频和跑姿要注意什么-170-180-步频与落地点"
+    ],
+    "expected_sources": [
+      "running-training.md"
+    ]
+  },
+  {
+    "id": "rag_128",
+    "category": "exact",
+    "query": "跑步170到180步频和落地点跑姿有什么讲究",
+    "expected_chunk_ids": [
+      "running-training.md#跑步步频和跑姿要注意什么-170-180-步频与落地点"
+    ],
+    "expected_sources": [
+      "running-training.md"
+    ]
+  },
+  {
+    "id": "rag_129",
+    "category": "colloquial_hard",
+    "query": "刚跑完5公里能直接原地蹲下不动吗怎么冷身放松",
+    "expected_chunk_ids": [
+      "running-training.md#跑步前怎么热身-跑后怎么冷身-动态热身与静态拉伸流程"
+    ],
+    "expected_sources": [
+      "running-training.md"
+    ]
+  },
+  {
+    "id": "rag_130",
+    "category": "exact",
+    "query": "跑步前动态热身和跑后冷身静态拉伸标准流程是什么",
+    "expected_chunk_ids": [
+      "running-training.md#跑步前怎么热身-跑后怎么冷身-动态热身与静态拉伸流程"
+    ],
+    "expected_sources": [
+      "running-training.md"
+    ]
+  },
+  {
+    "id": "rag_131",
+    "category": "colloquial_hard",
+    "query": "爸妈六十多岁在家锻炼怎么练肌力和单脚站立防摔倒",
+    "expected_chunk_ids": [
+      "special-groups.md#中老年人怎么运动-每周-150-分钟有氧与-2-3-次力量和平衡"
+    ],
+    "expected_sources": [
+      "special-groups.md"
+    ]
+  },
+  {
+    "id": "rag_132",
+    "category": "exact",
+    "query": "中老年人每周150分钟有氧和力量平衡训练怎么安排",
+    "expected_chunk_ids": [
+      "special-groups.md#中老年人怎么运动-每周-150-分钟有氧与-2-3-次力量和平衡"
+    ],
+    "expected_sources": [
+      "special-groups.md"
+    ]
+  },
+  {
+    "id": "rag_133",
+    "category": "colloquial_hard",
+    "query": "初中生练哑铃力量会不会影响长高每天该活动多久",
+    "expected_chunk_ids": [
+      "special-groups.md#青少年怎么运动-每天-60-分钟中高强度与力量训练注意"
+    ],
+    "expected_sources": [
+      "special-groups.md"
+    ]
+  },
+  {
+    "id": "rag_134",
+    "category": "paraphrase",
+    "query": "未成年人青少年参与抗阻力量训练要注意哪些安全原则",
+    "expected_chunk_ids": [
+      "special-groups.md#青少年怎么运动-每天-60-分钟中高强度与力量训练注意"
+    ],
+    "expected_sources": [
+      "special-groups.md"
+    ]
+  },
+  {
+    "id": "rag_135",
+    "category": "colloquial_hard",
+    "query": "怀宝宝了还能散步做运动吗生完孩子多久能恢复锻炼",
+    "expected_chunk_ids": [
+      "special-groups.md#孕期和产后能运动吗-产科评估-每周-150-分钟与禁忌信号"
+    ],
+    "expected_sources": [
+      "special-groups.md"
+    ]
+  },
+  {
+    "id": "rag_136",
+    "category": "paraphrase",
+    "query": "孕期和产后运动前要做产科评估吗出现什么禁忌信号立刻停",
+    "expected_chunk_ids": [
+      "special-groups.md#孕期和产后能运动吗-产科评估-每周-150-分钟与禁忌信号"
+    ],
+    "expected_sources": [
+      "special-groups.md"
+    ]
+  },
+  {
+    "id": "rag_137",
+    "category": "colloquial_hard",
+    "query": "血压偏高的人做力量训练能憋气发力吗，糖尿病人怎么防低血糖",
+    "expected_chunk_ids": [
+      "special-groups.md#高血压-糖尿病等慢病人群怎么运动-憋气禁忌与低血糖防护"
+    ],
+    "expected_sources": [
+      "special-groups.md"
+    ]
+  },
+  {
+    "id": "rag_138",
+    "category": "paraphrase",
+    "query": "高血压和糖尿病患者科学锻炼有哪些安全红线",
+    "expected_chunk_ids": [
+      "special-groups.md#高血压-糖尿病等慢病人群怎么运动-憋气禁忌与低血糖防护"
+    ],
+    "expected_sources": [
+      "special-groups.md"
+    ]
+  },
+  {
+    "id": "rag_139",
+    "category": "colloquial_hard",
+    "query": "两百斤大基数新手想减肥每周掉多少斤健康先做什么有氧",
+    "expected_chunk_ids": [
+      "special-groups.md#体重较大的人怎么开始运动-低冲击有氧与每周减重-0-5-1-公斤"
+    ],
+    "expected_sources": [
+      "special-groups.md"
+    ]
+  },
+  {
+    "id": "rag_140",
+    "category": "paraphrase",
+    "query": "大体重人群起步运动为什么推荐低冲击有氧而不是直接狂跑",
+    "expected_chunk_ids": [
+      "special-groups.md#体重较大的人怎么开始运动-低冲击有氧与每周减重-0-5-1-公斤"
+    ],
+    "expected_sources": [
+      "special-groups.md"
+    ]
+  },
+  {
+    "id": "rag_141",
+    "category": "colloquial_hard",
+    "query": "跑了25分钟能拿几分，单次填7小时行不行",
+    "expected_chunk_ids": [
+      "sport-rules.md#运动积分怎么算-一天最多能拿多少分-每满-10-分钟-1-分-单次最长-6-小时"
+    ],
+    "expected_sources": [
+      "sport-rules.md"
+    ]
+  },
+  {
+    "id": "rag_142",
+    "category": "colloquial_hard",
+    "query": "刚打卡了8分钟为什么一分没加，或者异步延迟多久到账",
+    "expected_chunk_ids": [
+      "sport-rules.md#运动后积分为什么没涨-不足-10-分钟-日上限-100-分与异步延迟"
+    ],
+    "expected_sources": [
+      "sport-rules.md"
+    ]
+  },
+  {
+    "id": "rag_143",
+    "category": "paraphrase",
+    "query": "把错误运动记录删除后积分冲正扣回，当日100分额度会退还吗",
+    "expected_chunk_ids": [
+      "sport-rules.md#运动记录填错了或删掉了-积分会扣回吗-删除冲正-退还当日额度与重新提交"
+    ],
+    "expected_sources": [
+      "sport-rules.md"
+    ]
+  },
+  {
+    "id": "rag_144",
+    "category": "colloquial_hard",
+    "query": "打卡时间写错了想删掉重填，扣完分还能重新攒满今天上限吗",
+    "expected_chunk_ids": [
+      "sport-rules.md#运动记录填错了或删掉了-积分会扣回吗-删除冲正-退还当日额度与重新提交"
+    ],
+    "expected_sources": [
+      "sport-rules.md"
+    ]
+  },
+  {
+    "id": "rag_145",
+    "category": "colloquial_hard",
+    "query": "每天签到给几分，月初1号连签是不是从第1天重新算",
+    "expected_chunk_ids": [
+      "sport-rules.md#每日签到怎么加分-连签-7-14-28-天奖-10-20-40-分-跨月清零"
+    ],
+    "expected_sources": [
+      "sport-rules.md"
+    ]
+  },
+  {
+    "id": "rag_146",
+    "category": "paraphrase",
+    "query": "赛季排行榜两个人积分一样时怎么排先后顺序",
+    "expected_chunk_ids": [
+      "sport-rules.md#赛季排行榜怎么排名-为什么看不到我-同分规则与删除记录修正"
+    ],
+    "expected_sources": [
+      "sport-rules.md"
+    ]
+  },
+  {
+    "id": "rag_147",
+    "category": "colloquial_hard",
+    "query": "删掉一条运动记录后赛季总榜名次会跟着往下调吗",
+    "expected_chunk_ids": [
+      "sport-rules.md#赛季排行榜怎么排名-为什么看不到我-同分规则与删除记录修正"
+    ],
+    "expected_sources": [
+      "sport-rules.md"
+    ]
+  },
+  {
+    "id": "rag_148",
+    "category": "colloquial_hard",
+    "query": "健身房练力量最基础的推拉蹲髋铰链分别对应哪些经典动作",
+    "expected_chunk_ids": [
+      "strength-training.md#力量训练有哪些基础动作模式-深蹲-髋铰链-推-拉与核心"
+    ],
+    "expected_sources": [
+      "strength-training.md"
+    ]
+  },
+  {
+    "id": "rag_149",
+    "category": "exact",
+    "query": "力量训练的深蹲髋铰链推拉和核心基础动作模式有哪些",
+    "expected_chunk_ids": [
+      "strength-training.md#力量训练有哪些基础动作模式-深蹲-髋铰链-推-拉与核心"
+    ],
+    "expected_sources": [
+      "strength-training.md"
+    ]
+  },
+  {
+    "id": "rag_150",
+    "category": "colloquial_hard",
+    "query": "练肌耐力、增肌和冲最大力量每组分别做几次，RPE怎么看",
+    "expected_chunk_ids": [
+      "strength-training.md#力量训练做几组几次-肌耐力-增肌-最大力量的次数与-rpe"
+    ],
+    "expected_sources": [
+      "strength-training.md"
+    ]
+  },
+  {
+    "id": "rag_151",
+    "category": "paraphrase",
+    "query": "力量训练目标不同时组数次数和主观疲劳度RPE怎么配",
+    "expected_chunk_ids": [
+      "strength-training.md#力量训练做几组几次-肌耐力-增肌-最大力量的次数与-rpe"
+    ],
+    "expected_sources": [
+      "strength-training.md"
+    ]
+  },
+  {
+    "id": "rag_152",
+    "category": "colloquial_hard",
+    "query": "哑铃觉得轻松了是直接翻倍加重还是先加次数再小幅加重",
+    "expected_chunk_ids": [
+      "strength-training.md#力量训练怎么渐进加重量-先加次数再加-2-5-5-重量"
+    ],
+    "expected_sources": [
+      "strength-training.md"
+    ]
+  },
+  {
+    "id": "rag_153",
+    "category": "paraphrase",
+    "query": "抗阻训练渐进超负荷每次重量增幅控制在百分之几安全",
+    "expected_chunk_ids": [
+      "strength-training.md#力量训练怎么渐进加重量-先加次数再加-2-5-5-重量"
+    ],
+    "expected_sources": [
+      "strength-training.md"
+    ]
+  },
+  {
+    "id": "rag_154",
+    "category": "colloquial_hard",
+    "query": "零基础刚开始练器械选全身分化还是上下肢分化一周练几天",
+    "expected_chunk_ids": [
+      "strength-training.md#力量训练怎么排课-新手全身训练与上下肢分化示例"
+    ],
+    "expected_sources": [
+      "strength-training.md"
+    ]
+  },
+  {
+    "id": "rag_155",
+    "category": "exact",
+    "query": "新手力量训练全身训练和上下肢分化课表怎么排",
+    "expected_chunk_ids": [
+      "strength-training.md#力量训练怎么排课-新手全身训练与上下肢分化示例"
+    ],
+    "expected_sources": [
+      "strength-training.md"
+    ]
+  },
+  {
+    "id": "rag_156",
+    "category": "colloquial_hard",
+    "query": "推胸深蹲发力时该吸气还是呼气，出现什么痛感要立刻停",
+    "expected_chunk_ids": [
+      "strength-training.md#力量训练怎么避免受伤-呼吸-护具与立即停止信号"
+    ],
+    "expected_sources": [
+      "strength-training.md"
+    ]
+  },
+  {
+    "id": "rag_157",
+    "category": "paraphrase",
+    "query": "力量训练防受伤的呼吸节奏、护具使用和止损信号是什么",
+    "expected_chunk_ids": [
+      "strength-training.md#力量训练怎么避免受伤-呼吸-护具与立即停止信号"
+    ],
+    "expected_sources": [
+      "strength-training.md"
+    ]
+  },
+  {
+    "id": "rag_158",
+    "category": "colloquial_hard",
+    "query": "游完泳耳朵进水嗡嗡响怎么弄出来，新手下水前热身多久",
+    "expected_chunk_ids": [
+      "swim-cycle-rope.md#游泳新手要注意什么-热身-时长-抽筋与耳进水处理"
+    ],
+    "expected_sources": [
+      "swim-cycle-rope.md"
+    ]
+  },
+  {
+    "id": "rag_159",
+    "category": "exact",
+    "query": "游泳新手热身时长、腿抽筋自救和耳朵进水怎么处理",
+    "expected_chunk_ids": [
+      "swim-cycle-rope.md#游泳新手要注意什么-热身-时长-抽筋与耳进水处理"
+    ],
+    "expected_sources": [
+      "swim-cycle-rope.md"
+    ]
+  },
+  {
+    "id": "rag_160",
+    "category": "colloquial_hard",
+    "query": "骑公路车或者动感单车膝盖前侧发紧是不是车座太低，脚蹬多快好",
+    "expected_chunk_ids": [
+      "swim-cycle-rope.md#骑行座高和踏频怎么调-膝盖角度-25-35-踏频-80-90"
+    ],
+    "expected_sources": [
+      "swim-cycle-rope.md"
+    ]
+  },
+  {
+    "id": "rag_161",
+    "category": "paraphrase",
+    "query": "骑行时脚踏到底膝盖弯曲多少度合适，踏频保持在多少",
+    "expected_chunk_ids": [
+      "swim-cycle-rope.md#骑行座高和踏频怎么调-膝盖角度-25-35-踏频-80-90"
+    ],
+    "expected_sources": [
+      "swim-cycle-rope.md"
+    ]
+  },
+  {
+    "id": "rag_162",
+    "category": "colloquial_hard",
+    "query": "跳绳需要跳很高吗前脚掌落地还是全脚掌，新手一次跳几分钟",
+    "expected_chunk_ids": [
+      "swim-cycle-rope.md#跳绳怎么跳不伤膝-正确姿势-新手时长与进阶"
+    ],
+    "expected_sources": [
+      "swim-cycle-rope.md"
+    ]
+  },
+  {
+    "id": "rag_163",
+    "category": "exact",
+    "query": "跳绳不伤膝盖的正确姿势、新手时长和进阶方法",
+    "expected_chunk_ids": [
+      "swim-cycle-rope.md#跳绳怎么跳不伤膝-正确姿势-新手时长与进阶"
+    ],
+    "expected_sources": [
+      "swim-cycle-rope.md"
+    ]
+  },
+  {
+    "id": "rag_164",
+    "category": "colloquial_hard",
+    "query": "不想每天光跑步太枯燥，搭配游泳骑行和力量一周怎么轮着练",
+    "expected_chunk_ids": [
+      "swim-cycle-rope.md#跑步-游泳-骑行和力量怎么交叉安排-每周-2-3-种运动交替"
+    ],
+    "expected_sources": [
+      "swim-cycle-rope.md"
+    ]
+  },
+  {
+    "id": "rag_165",
+    "category": "paraphrase",
+    "query": "每周交替安排2到3种有氧和力量交叉训练有什么好处怎么排",
+    "expected_chunk_ids": [
+      "swim-cycle-rope.md#跑步-游泳-骑行和力量怎么交叉安排-每周-2-3-种运动交替"
+    ],
+    "expected_sources": [
+      "swim-cycle-rope.md"
+    ]
+  },
+  {
+    "id": "rag_166",
+    "category": "colloquial_hard",
+    "query": "刚起步健身能天天猛冲吗，10%跑量原则和交替训练怎么回事",
+    "expected_chunk_ids": [
+      "training-guide.md#新手训练要遵守哪些原则-每周增量不超过-10-交替训练与热身"
+    ],
+    "expected_sources": [
+      "training-guide.md"
+    ]
+  },
+  {
+    "id": "rag_167",
+    "category": "colloquial_hard",
+    "query": "给我个新手周一到周日现成的训练安排参考一下",
+    "expected_chunk_ids": [
+      "training-guide.md#新手一周训练怎么排-周一到周日示例课表"
+    ],
+    "expected_sources": [
+      "training-guide.md"
+    ]
+  },
+  {
+    "id": "rag_168",
+    "category": "exact",
+    "query": "新手一周训练示例课表周一到周日每天练什么",
+    "expected_chunk_ids": [
+      "training-guide.md#新手一周训练怎么排-周一到周日示例课表"
+    ],
+    "expected_sources": [
+      "training-guide.md"
+    ]
+  },
+  {
+    "id": "rag_169",
+    "category": "colloquial_hard",
+    "query": "为了拿赛季榜名次每天硬凑满100分容易受伤吗该怎么合理冲榜",
+    "expected_chunk_ids": [
+      "training-guide.md#想冲榜该怎么安排训练-别为积分超量训练-每天保留有效记录"
+    ],
+    "expected_sources": [
+      "training-guide.md"
+    ]
+  },
+  {
+    "id": "rag_170",
+    "category": "colloquial_hard",
+    "query": "夏天大中午十一点出去户外跑会不会中暑，哪些是热射病征兆",
+    "expected_chunk_ids": [
+      "weather-environment.md#高温高湿天怎么运动-避开-10-00-16-00-补水与热病征兆"
+    ],
+    "expected_sources": [
+      "weather-environment.md"
+    ]
+  },
+  {
+    "id": "rag_171",
+    "category": "exact",
+    "query": "高温高湿天避开几点户外运动，怎么补水和识别热病征兆",
+    "expected_chunk_ids": [
+      "weather-environment.md#高温高湿天怎么运动-避开-10-00-16-00-补水与热病征兆"
+    ],
+    "expected_sources": [
+      "weather-environment.md"
+    ]
+  },
+  {
+    "id": "rag_172",
+    "category": "colloquial_hard",
+    "query": "零下几度出门跑步穿厚羽绒服行吗，三层穿衣法怎么搭防结冰",
+    "expected_chunk_ids": [
+      "weather-environment.md#冬天户外运动怎么穿-三层穿衣法-延长热身与结冰防滑"
+    ],
+    "expected_sources": [
+      "weather-environment.md"
+    ]
+  },
+  {
+    "id": "rag_173",
+    "category": "paraphrase",
+    "query": "冬季户外跑步三层穿衣原则、热身时间和路面防滑注意什么",
+    "expected_chunk_ids": [
+      "weather-environment.md#冬天户外运动怎么穿-三层穿衣法-延长热身与结冰防滑"
+    ],
+    "expected_sources": [
+      "weather-environment.md"
+    ]
+  },
+  {
+    "id": "rag_174",
+    "category": "colloquial_hard",
+    "query": "空气质量差重度污染还能出去夜跑吗超过多少AQI该转室内",
+    "expected_chunk_ids": [
+      "weather-environment.md#雾霾天还能户外运动吗-aqi-分级与室内替代"
+    ],
+    "expected_sources": [
+      "weather-environment.md"
+    ]
+  },
+  {
+    "id": "rag_175",
+    "category": "exact",
+    "query": "雾霾天AQI空气质量分级标准和室内替代运动方案",
+    "expected_chunk_ids": [
+      "weather-environment.md#雾霾天还能户外运动吗-aqi-分级与室内替代"
+    ],
+    "expected_sources": [
+      "weather-environment.md"
+    ]
+  },
+  {
+    "id": "rag_176",
+    "category": "colloquial_hard",
+    "query": "下小雨或者天黑后出门跑步要带反光条吗怎么选路线防滑",
+    "expected_chunk_ids": [
+      "weather-environment.md#雨天和夜跑要注意什么-防滑-反光装备与路线报备"
+    ],
+    "expected_sources": [
+      "weather-environment.md"
+    ]
+  },
+  {
+    "id": "rag_177",
+    "category": "paraphrase",
+    "query": "雨天路滑和夜间户外跑步如何做好防滑、反光与安全报备",
+    "expected_chunk_ids": [
+      "weather-environment.md#雨天和夜跑要注意什么-防滑-反光装备与路线报备"
+    ],
+    "expected_sources": [
+      "weather-environment.md"
+    ]
+  },
+  {
+    "id": "rag_178",
+    "category": "colloquial_hard",
+    "query": "190斤扁平足刚开始练，选缓震鞋还是稳定支撑鞋",
+    "expected_chunk_ids": [
+      "gear-selection.md#跑鞋怎么选-缓震慢跑鞋-碳板竞速鞋与支撑稳定鞋的区别"
+    ],
+    "expected_sources": [
+      "gear-selection.md"
+    ]
+  },
+  {
+    "id": "rag_179",
+    "category": "colloquial_hard",
+    "query": "抢购秒杀商品时一直转圈排队没出结果，取消了券退不退",
+    "expected_chunk_ids": [
+      "mall-and-seckill.md#限时秒杀怎么抢-排队中-queuing-结果查询与-2-秒冷却",
+      "mall-and-seckill.md#优惠券怎么领-怎么用-先领券再下单-每单一张与取消退券"
+    ],
+    "expected_sources": [
+      "mall-and-seckill.md"
+    ]
+  },
+  {
+    "id": "rag_180",
+    "category": "colloquial_hard",
+    "query": "晚上刚加完班熬夜睡眠差，明天休息日还硬拉高强度间歇吗",
+    "expected_chunk_ids": [
+      "nutrition-hydration.md#睡眠和恢复有什么关系-7-9-小时睡眠与过度训练信号",
+      "flexibility-recovery.md#休息日该完全不动吗-主动恢复-睡眠与疲劳降级"
+    ],
+    "expected_sources": [
+      "nutrition-hydration.md",
+      "flexibility-recovery.md"
+    ]
   }
 ]

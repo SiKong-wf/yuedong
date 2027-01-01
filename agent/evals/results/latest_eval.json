@@ -1,5 +1,5 @@
 {
-  "timestamp": "2026-12-29 20:11:42",
+  "timestamp": "2027-01-01 19:33:01",
   "routing": {
     "strategies": {
       "full": {
@@ -27,20 +27,20 @@
   "rag": {
     "corpus_files": 14,
     "corpus_chunks": 60,
-    "query_count": 70,
+    "query_count": 180,
     "rag_mode": "hybrid_api_rerank",
     "refusal_dataset": {
-      "out": 40,
-      "border": 10,
-      "in": 70
+      "out": 60,
+      "border": 40,
+      "in": 180
     },
     "modes": {
       "bm25": {
-        "recall_at_1": 0.9143,
-        "recall_at_3": 0.9714,
-        "mrr": 0.9405,
-        "source_hit_at_3": 0.9714,
-        "avg_latency_ms": 0.288,
+        "recall_at_1": 0.9,
+        "recall_at_3": 0.9611,
+        "mrr": 0.9287,
+        "source_hit_at_3": 0.9722,
+        "avg_latency_ms": 0.161,
         "cold_start_ms": null,
         "backend": "none",
         "degraded_mode": null,
@@ -48,22 +48,22 @@
         "rerank_skipped_rate": null,
         "by_category": {
           "exact": {
-            "count": 15,
+            "count": 29,
             "recall_at_1": 1.0,
             "recall_at_3": 1.0,
             "mrr": 1.0
           },
           "paraphrase": {
-            "count": 29,
-            "recall_at_1": 0.8966,
-            "recall_at_3": 0.9655,
-            "mrr": 0.9253
+            "count": 62,
+            "recall_at_1": 0.9355,
+            "recall_at_3": 0.9839,
+            "mrr": 0.9543
           },
           "colloquial_hard": {
-            "count": 26,
-            "recall_at_1": 0.8846,
-            "recall_at_3": 0.9615,
-            "mrr": 0.9231
+            "count": 89,
+            "recall_at_1": 0.8427,
+            "recall_at_3": 0.9326,
+            "mrr": 0.8876
           }
         },
         "misses": [
@@ -90,22 +90,139 @@
               "faq.md#我的运动项目怎么新增-改名或删除-每人最多-50-项-有记录只能停用",
               "mall-and-seckill.md#优惠券怎么领-怎么用-先领券再下单-每单一张与取消退券"
             ]
+          },
+          {
+            "id": "rag_93",
+            "query": "老是三分钟热度断练几天就想放弃怎么重新捡起来",
+            "expected": [
+              "habit-psychology.md#怎么才能坚持运动-习惯叠加-记录反馈与允许中断"
+            ],
+            "got": [
+              "sport-rules.md#运动记录填错了或删掉了-积分会扣回吗-删除冲正-退还当日额度与重新提交",
+              "faq.md#我的运动项目怎么新增-改名或删除-每人最多-50-项-有记录只能停用",
+              "sport-rules.md#每日签到怎么加分-连签-7-14-28-天奖-10-20-40-分-跨月清零"
+            ]
+          },
+          {
+            "id": "rag_113",
+            "query": "跑长距离大汗淋漓光喝白开水够吗多久补一口水",
+            "expected": [
+              "nutrition-hydration.md#运动中怎么补水防抽筋-每-15-20-分钟-100-150-毫升与电解质"
+            ],
+            "got": [
+              "running-training.md#轻松跑和长距离慢跑怎么练-每次时长-每周频率与增量",
+              "nutrition-hydration.md#训练后吃什么补蛋白-30-90-分钟恢复窗口与-20-30-克蛋白质",
+              "injury-prevention.md#跑步膝盖疼怎么办-髌股疼痛-髂胫束与低冲击替代动作"
+            ]
+          },
+          {
+            "id": "rag_131",
+            "query": "爸妈六十多岁在家锻炼怎么练肌力和单脚站立防摔倒",
+            "expected": [
+              "special-groups.md#中老年人怎么运动-每周-150-分钟有氧与-2-3-次力量和平衡"
+            ],
+            "got": [
+              "nutrition-hydration.md#运动中怎么补水防抽筋-每-15-20-分钟-100-150-毫升与电解质",
+              "injury-prevention.md#久坐腰酸怎么练-下背劳损防护与核心替代",
+              "swim-cycle-rope.md#跑步-游泳-骑行和力量怎么交叉安排-每周-2-3-种运动交替"
+            ]
+          },
+          {
+            "id": "rag_135",
+            "query": "怀宝宝了还能散步做运动吗生完孩子多久能恢复锻炼",
+            "expected": [
+              "special-groups.md#孕期和产后能运动吗-产科评估-每周-150-分钟与禁忌信号"
+            ],
+            "got": [
+              "flexibility-recovery.md#休息日该完全不动吗-主动恢复-睡眠与疲劳降级",
+              "faq.md#ai-教练能做什么-不能做什么-可直接执行与需要点确认卡的操作",
+              "flexibility-recovery.md#热身和拉伸怎么区分-训练前动态热身-训练后静态拉伸"
+            ]
+          },
+          {
+            "id": "rag_139",
+            "query": "两百斤大基数新手想减肥每周掉多少斤健康先做什么有氧",
+            "expected": [
+              "special-groups.md#体重较大的人怎么开始运动-低冲击有氧与每周减重-0-5-1-公斤"
+            ],
+            "got": [
+              "nutrition-hydration.md#减脂期怎么吃不掉肌肉-300-500-千卡热量缺口与蛋白质摄入",
+              "strength-training.md#力量训练做几组几次-肌耐力-增肌-最大力量的次数与-rpe",
+              "special-groups.md#中老年人怎么运动-每周-150-分钟有氧与-2-3-次力量和平衡"
+            ]
           }
         ],
         "refusal": {
           "threshold": 0.34,
           "threshold_mode": "absolute",
-          "out_refusal_rate": 0.975,
-          "border_false_refusal_rate": 0.2,
-          "in_false_refusal_rate": 0.0143,
-          "out_total": 40,
-          "border_total": 10,
-          "in_total": 70,
+          "out_refusal_rate": 0.9667,
+          "border_false_refusal_rate": 0.1,
+          "in_false_refusal_rate": 0.0611,
+          "out_total": 60,
+          "border_total": 40,
+          "in_total": 180,
           "out_leaks": [
             {
               "id": "ref_35",
               "query": "全马破三的 16 周训练计划应该怎么排",
               "confidence": 0.3939,
+              "category": "half_related"
+            },
+            {
+              "id": "ref_51",
+              "query": "写一段按用户分组统计运动总时长的 MySQL 窗口函数 SQL",
+              "confidence": 0.3405,
+              "category": "coding"
+            }
+          ]
+        }
+      },
+      "hybrid_api_rerank": {
+        "recall_at_1": 0.9833,
+        "recall_at_3": 1.0,
+        "mrr": 0.9917,
+        "source_hit_at_3": 1.0,
+        "avg_latency_ms": 1330.745,
+        "cold_start_ms": 3820.9,
+        "backend": "api",
+        "degraded_mode": null,
+        "rerank_reason": "top1_disagree",
+        "rerank_skipped_rate": 0.4333,
+        "by_category": {
+          "exact": {
+            "count": 29,
+            "recall_at_1": 1.0,
+            "recall_at_3": 1.0,
+            "mrr": 1.0
+          },
+          "paraphrase": {
+            "count": 62,
+            "recall_at_1": 0.9839,
+            "recall_at_3": 1.0,
+            "mrr": 0.9919
+          },
+          "colloquial_hard": {
+            "count": 89,
+            "recall_at_1": 0.9775,
+            "recall_at_3": 1.0,
+            "mrr": 0.9888
+          }
+        },
+        "misses": [],
+        "refusal": {
+          "threshold": 0.34,
+          "threshold_mode": "absolute",
+          "out_refusal_rate": 0.9833,
+          "border_false_refusal_rate": 0.05,
+          "in_false_refusal_rate": 0.0056,
+          "out_total": 60,
+          "border_total": 40,
+          "in_total": 180,
+          "out_leaks": [
+            {
+              "id": "ref_35",
+              "query": "全马破三的 16 周训练计划应该怎么排",
+              "confidence": 0.4638,
               "category": "half_related"
             }
           ]
