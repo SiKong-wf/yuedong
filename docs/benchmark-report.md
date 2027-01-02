@@ -65,7 +65,7 @@
 | 测试用例 | 覆盖场景与注入条件 | 验证结果 |
 |---|---|---|
 | **60 用户抢 20 库存 + 3 并发库存重建交错** | 初始库存 20 件，60 个不同用户线程 `CountDownLatch` 同步抢购，同时穿插 3 个并发线程反复执行 `rebuildInventory` | **PASS** — 恰好 20 人成功、40 人售罄，DB 与 Redis 最终余量均为 0，验证并发重建绝不丢失排队预扣 |
-| **售罄标记下的幂等重试与防篡改** | 库存归零并置本地 2 秒售罄标记后，已中单用户携原 `requestId` 重试；同 `requestId` 更换活动/数量重放 | **PASS** — 原参数仅查 Redis 幂等键（0 DB）复用原订单号；篡改参数精准拦截 `409 CONFLICT` |
+| **售罄挡板下的幂等重试与防篡改** | 库存归零并置本地 2 秒首次售罄时间戳挡板后，已中单用户携原有效 `pt1.*` 防伪令牌重试；同 `requestId` 更换活动/数量重放 | **PASS** — 验签通过且落在售罄时间窗内的原参数请求仅查 Redis 幂等键（0 DB）复用原订单号；未签名/超时/篡改参数精准拦截（`409 CONFLICT` / 售罄挡板） |
 | **崩溃窗口僵尸在途预扣自愈** | 模拟 Redis 预扣成功但未发 MQ 宕机，超时 2 分钟后执行 `PurchaseLedger.repairs()` | **PASS** — `purchase_sweep_pending.lua` 自动扫出标 `FAILED + dirty=1`，经 `inventory_replace.lua` 按库绝对值回补库存与限购名额 |
 | **5 份 Lua 脚本边界返回码全覆盖** | 覆盖 `purchase_reserve / inventory_replace / purchase_complete / purchase_fail_receipt / purchase_sweep_pending` 全部返回码 | **PASS** — 全部集成测试通过（0 失败） |
 
@@ -83,9 +83,10 @@ java -Xms512m -Xmx1024m -XX:+UseG1GC "-Dfile.encoding=UTF-8" -jar yuedong-produc
 $env:YD_INTEGRATION='true'; $env:YD_REDIS_INTEGRATION='true'
 mvn -pl yuedong-product -am test "-Dtest=PurchaseLedgerConcurrencyTest,PurchaseLuaScriptTest" "-Dsurefire.failIfNoSpecifiedTests=false"
 
-# 3. 运行 AI 教练全套单测、无状态并发压测与真机 Eval（详见 docs/eval-report.md）
+# 3. 运行 AI 教练全套单测、无状态并发压测与评测（详见 docs/eval-report.md）
 cd agent
 uv run --extra ops pytest -q
 uv run python scripts/bench_stateless_concurrency.py
-uv run python -m evals.run_eval --live
+uv run python -m evals.run_eval --rag --routing          # 280 题离线 RAG + 工具延迟加载（加 --include-api 含百炼混合精排）
+uv run python -m evals.run_eval --live                   # 真实 DeepSeek 端到端评测
 ```

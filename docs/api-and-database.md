@@ -34,7 +34,7 @@ SQL 脚本清单：
 | `board_refresh` | 榜单异步刷新补偿队列：`season_id`, `user_id`, `version`, `updated_at`（记录写库成功但更新 ZSet 失败的当前赛季用户） | PK `(season_id, user_id)` · IDX `idx_refresh(updated_at)` |
 | `sport_season` | 赛季定义：`name`, `begin_date`, `end_date`, `status`(`0未开始/1进行中/2已结束`)；缺省按自然月懒创建 | PK `(id)` · UK `uk_name` · IDX `idx_date` |
 | `user_season_points` | **用户赛季积分汇总表**：`season_id`, `user_id`, `points`(净积分), `update_time`；与账本同事务增量维护，替代大流水 `GROUP BY` 支撑毫秒级建榜与 Redis 降级查榜 | PK `(season_id, user_id)` · **覆盖索引** `idx_season_rank(season_id, points DESC, user_id ASC)` |
-| `sport_points_record` | **不可变积分唯一账本**：`biz_key`(`sport:{id}/sign:{date}/adjust:{id}`), `points_type`(`1运动/2签到/4冲正或0分墓碑`), `points`, `season_id`, `biz_date`（已移除旧 `idx_season_user_points` 降低写放大） | PK `(id)` · UK `uk_user_biz` · **覆盖索引** `idx_user_date_type_points` · IDX `idx_sport_record` |
+| `sport_points_record` | **不可变积分唯一账本**：`biz_key`(`sport:{id}/sign:{date}/adjust:{id}`), `points_type`(`1运动/2签到/3连续签到奖励/4冲正或0分墓碑`), `points`, `season_id`, `biz_date`（已移除旧 `idx_season_user_points` 降低写放大） | PK `(id)` · UK `uk_user_biz` · **覆盖索引** `idx_user_date_type_points` · IDX `idx_sport_record` |
 | `sport_sign_record` | 每日签到持久化审计表（BitMap 回填与对账源，仅留当月，每日 04:20 分批清理历史） | PK `(id)` · UK `uk_user_date(user_id, sign_date)` · IDX `idx_sign_date` |
 | `sport_board` | 历史赛季 Top 100 **不可变归档快照**（同分按 `user_id ASC` 决胜；归档后不再重写，也不再回查 `user_season_points`） | PK `(id)` · UK `uk_season_user` · IDX `idx_season_rank` |
 
@@ -71,7 +71,7 @@ SQL 脚本清单：
 ### 积分、签到与赛季榜单服务
 | 方法 | 网关路径 | 鉴权 | 核心语义 |
 |---|---|---|---|
-| `GET` | `/api/points/today` · `/api/points/records/page` · `/sport-points` | USER | 当日净积分汇总（覆盖索引）、账本分页、按运动记录 ID 批量反查得分 |
+| `GET` | `/api/points/today` · `/api/points/records/page` · `/api/points/records/sport-points` | USER | 当日净积分汇总（覆盖索引）、账本分页、按运动记录 ID 批量反查得分 |
 | `POST/GET` | `/api/sign-records` | USER | BitMap 原子防重签到（基础 1 分 + 连签 7/14/28 天阶梯奖）/ `BITFIELD` 查整月日历 |
 | `GET` | `/api/boards/total` · `/total/my-rank` · `/seasons` | PUBLIC | 实时 ZSet 榜（故障降级 `user_season_points`）与归档赛季不可变 Top 100 快照查询 |
 | `GET/POST/PUT` | `/api/admin/seasons[/{id}/close]` | ADMIN | 赛季列表、新建赛季、手动归档关闭（固化不可变 Top 100 并清旧 ZSet） |

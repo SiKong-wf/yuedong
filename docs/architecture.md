@@ -67,7 +67,7 @@
 
 ## 4. RabbitMQ 消息拓扑（3 大 Java 异步域）
 
-全平台共 **7 个 Exchange、9 个持久化 Queue**，关闭无限重入队（`default-requeue-rejected=false`），全部配置显式 DLX：
+全平台共 **7 个 Exchange、10 个持久化 Queue**，关闭无限重入队（`default-requeue-rejected=false`），全部配置显式 DLX：
 
 | 消息域 | 主交换机 & RoutingKey | 业务 / 延迟队列 | 死信 / 到期目标 | 可靠性机制 |
 |---|---|---|---|---|
@@ -84,6 +84,8 @@
 |---|---|---|---|---|
 | `yuedong-sport` | `OutboxTask#relay` | 每 `2s` | `READ COMMITTED` 短事务 `FOR UPDATE SKIP LOCKED` + `claim_token` 校验 | 回收超时租约，批量无阻塞认领后立即放锁，异步分发并共享 5s 窗口收集 Confirm 后单条 SQL 批量置已发 |
 | `yuedong-sport` | `OutboxTask#cleanup` | 每日 `05:00` | 分批删 (`limit 1000`) | 清理 7 天前已发记录，巡检 `status=2` 彻底失败行告警 |
+| `yuedong-sport` | `OutboxHealthCheck#check` | 每 `10m`（`0 */10 * * * ?`） | 只读巡检（无锁） | 监控 `mq_outbox` 最老待发滞留时长（>120s）与当日失败数，整点输出存活心跳 |
+| `yuedong-points` | `DlqHealthCheck#check` | 每 `10m`（`:05` 错峰） | 只读巡检（无锁） | 巡检运动计分两个死信队列积压（非 0 即告警），每小时 `:05` 输出存活心跳 |
 | `yuedong-points` | `BoardService#flushBoardChanges` | 每 `1s` | `RedisLock` + 版本 `acknowledge` | 消费 `board_refresh` 待刷新项，按库净积分覆盖 `ZADD` 补偿同步失败的榜单变更 |
 | `yuedong-points` | `BoardService#rebuildCurrentSeason` | 每日 `03:00` | `RedisLock (5m)` | 扫 `user_season_points` 主键核对并原子 `RENAME` 重建当前赛季榜 |
 | `yuedong-points` | `SignReconcileService#reconcileDaily` | 每日 `03:20` | `RedisLock (10m)` | 游标扫描当月签到审计表，单向修补残缺 BitMap |
@@ -93,10 +95,9 @@
 | `yuedong-product` | `SeckillService#closeExpiredActivities` | 每 `60s` | CAS (`1→2`) | 自动下线已过 `end_time` 秒杀活动并清缓存 |
 | `yuedong-product` | `CouponService#closeExpiredCoupons` | 每 `60s` | CAS (`2→4`) | 下线过期券模板并批量推进过期用户券为 `status=3` |
 | `yuedong-product` | `OrderService#cancelTimeoutOrders` | 每 `5m` | 游标 + 单笔事务 + CAS | 兜底取消满 30 分钟未支付订单，退库存与 CAS 退券 |
-| `yuedong-product` | `ProductBloomFilterService#scheduledRebuild` | 每周日 `03:00` | `Redisson` 分布式锁 | 双版本构建并原子切换商品详情布隆过滤器，清理旧版本防误判率膨胀 |
+| `yuedong-product` | `ProductBloomFilterService#rebuildWeekly` | 每周日 `03:00` | `Redisson` 分布式锁 | 双版本构建并原子切换商品详情布隆过滤器，清理旧版本防误判率膨胀 |
 | `yuedong-coach` | `lifecycle.lifecycle_worker_loop` | 每 `300s` 脏队列 + `30m` 扫漏 + 每日冷扫 | Redis 分布式锁 + `Semaphore(4)` + 单用户 60s 熔断 | 增量消费 Redis 脏用户执行两阶段 Map-Reduce 记忆整理，定期扫漏补齐与低峰分批冷扫退休/清理 |
 
-自定义健康探针：
-- `yuedong-sport` `OutboxHealthCheck`（监控最老待发滞留秒数与当日失败数）
-- `yuedong-points` `DlqHealthCheck`（监控计分死信队列积压）
-- `yuedong-coach` `GET /agent/health`（`draining=True` 或 MySQL 不可用时返 `503`）与 `GET /agent/pulse`
+健康探针接口：
+- Java 各微服务仅暴露 Spring Boot Actuator `GET /actuator/health` 与 `/actuator/info`（关闭其余敏感端点）；
+- `yuedong-coach` 提供 `GET /agent/health`（`draining=True` 或 MySQL 不可用时返 `503`）与零 Token 开场脉搏 `GET /agent/pulse`。

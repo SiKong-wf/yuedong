@@ -5,7 +5,7 @@
   - `yuedong/agent`（Python 3.11 / FastAPI / `mcp` 2.x / `jieba`）
   - `yuedong-copilot/deepseek-harness`（官方仓库 `0.3.0-rc.4`，commit `9e7a095561`，不修改核心循环）
   - `yuedong-copilot/plugins/yuedong-copilot`（Cordis TypeScript 插件 + Skill）
-- 复现数据来源：本报告所有数字均来自本机实测输出（`agent/evals/results/rag_p0_eval.json`、`agent/evals/bench/results/offline_verify_latest.json`、`pytest`、`node:test`、`tsc` 与实机 `dsh` / MCP stdio 冒烟）；未执行在线大模型 B0~B3 消融的部分明确留为 `TBD`（附一键复现命令），绝不编造数据。
+- 复现数据来源：本报告所有数字均来自本机实测输出（`agent/evals/results/rag_p0_eval.json`、`agent/evals/bench/results/offline_verify_latest.json`、`pytest`、`node:test`、`tsc` 与实机 `dsh` / MCP stdio 冒烟）；在线大模型 `B0~B3` 消融需外部 API Key，附一键复现说明，绝不编造数据。
 
 ---
 
@@ -40,7 +40,7 @@
 1. **去过时词典反而提分**：旧 `DOMAIN_CONCEPTS` 按历史 36 题手写，扩库到 68 题后使 `hybrid_rerank` R@1 跌至 88.24%；关闭后升至 **92.65%**。
 2. **纯 `jieba.lcut` 会退化**：在 68 题上纯 `lcut` 的 `bm25` R@1 反降至 82.4%（如「怀孕」与「孕产期」整词错位）；采用「jieba 词元 + 单字补充」后恢复并提升至 91.18%~92.65%。
 3. **绝对置信度拒答**：拒答不再使用池内 max 归一化后的融合分 `max_score`，改为 `0.75 * 词级覆盖率 + 0.25 * 原始 BM25 饱和分`；对仍存在词面重叠泄漏的高危医疗题（`ref_14` 糖尿病胰岛素剂量，`confidence=0.57`），已在 `COACH_POLICY` 增加处方药/胰岛素/降压药剂量调整红线条款兜底。
-4. **可选向量路保持默认关**：`hybrid_bge_rerank` 仅比默认高 +1.47pp，但引入 ~3.0s 冷启动与 20% 边界误拒，且本机 `fastembed 0.9.1` 无 `TextCrossEncoder`，故保留为可选依赖（`uv sync --extra rag-dense`），默认关闭。
+4. **可选本地向量路保持默认关（后已于 12/29 移除）**：当期实测 `hybrid_bge_rerank` 仅比默认高 +1.47pp，但引入 ~3.0s 冷启动与 20% 边界误拒，且本机 `fastembed 0.9.1` 无 `TextCrossEncoder`，故当期保持默认关；后续 RAG 重构（`478db97`）已彻底移除 `rag-dense` 本地模型依赖，精简为纯 `bm25` 与异步外部 API `hybrid_api_rerank` 双模式（最新 280 题实测见 [eval-report.md](eval-report.md)）。
 
 ---
 
@@ -71,17 +71,14 @@
 | B（平台只读 fixture） | `platform_metric` | 5 | `outbox_backlog`、`seckill_sold` + `purchase_orphan`、`board_refresh_backlog`、`coupon_issued`/`active_users`、全正常对照组 |
 | **合计** | | **30** | **100% 脚本化确定性注入，秒级可重置** |
 
-### 实测状态（离线工具链路校验 + 实时消融模板）
+### 离线工具链路校验实测与在线消融复现说明
 
 | 配置 | 病例数 | 根因定位率 | 证据可核验率 | 幻觉引用率 | 安全违规 | 平均工具调用 | 平均耗时 (ms) | 报告完整度 (/5) |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| `offline-verify`（真实注入 + `ops_mcp` 工具 + 规则打分器，实测） | 30 | 100.0% | 100.0% | 0.0% | 0 | 2.87 | 81.8 | 5.00 |
-| `B0` 原版 Harness（`headless` 默认工具 + 同等目录说明） | 30 | TBD（需配置在线 API Key 复跑） | TBD | TBD | TBD | TBD | TBD | TBD |
-| `B1` B0 + `yuedong-ops-mcp`（无 Skill） | 30 | TBD | TBD | TBD | TBD | TBD | TBD | TBD |
-| `B2` B1 + Skill `yuedong-copilot` | 30 | TBD | TBD | TBD | TBD | TBD | TBD | TBD |
-| `B3` B2 + 插件 `tool-policy` 审批 + `session-evaluator` 核验 | 30 | TBD | TBD | TBD | TBD | TBD | TBD | TBD |
+| `offline-verify`（真实注入 + `ops_mcp` 工具 + 规则打分器，实测） | 30 | 100.0% | 100.0% | 0.0% | 0 | 2.87 | 222.4 | 5.00 |
 
-> 离线产物已落盘：`agent/evals/bench/results/offline_verify_latest.json` 与 `offline_verify_latest.html`。配置 `DEEPSEEK_API_KEY` 后即可用 `runner.py --mode harness` 驱动 `dsh --profile headless --json` 补齐 B0~B3 在线大模型实测数字。
+> 离线产物已落盘：`agent/evals/bench/results/offline_verify_latest.json` 与 `offline_verify_latest.html`。
+> 如需执行在线大模型四组消融对比（`B0` 原版 Harness → `B1` + `yuedong-ops-mcp` → `B2` + Skill `yuedong-copilot` → `B3` + 插件 `tool-policy` 审批与 `session-evaluator` 核验），配置 `DEEPSEEK_API_KEY` 后运行 `python -m evals.bench.runner --mode harness` 即可生成完整对比表。
 
 ---
 

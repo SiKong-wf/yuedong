@@ -9,7 +9,7 @@
 - **微服务架构与高可用治理**：Spring Cloud Gateway 统一收口，防伪造 JWT 鉴权 + Redis 毫秒级吊销水位线、按用户名连续失败锁定、边缘防洪 + 身份优先 6 级 Lua 令牌桶、常量时间 `X-Internal-Source-Token` 内部回源防误杀（需同携 Bearer 且转发前强制剥离）、秒杀/领券用户级冷却限流。
 - **可靠事件驱动与积分账本**：运动打卡通过事务发件箱（`mq_outbox`）`FOR UPDATE SKIP LOCKED` 短事务批量认领 + 流水线投递 RabbitMQ；积分服务采用不可变账本（Append-Only Ledger）+ `user_season_points` 赛季汇总表 + Hash Lua 日上限裁剪 + 乱序墓碑拦截；签到走 BitMap（次月 1 号 `06:00~08:00` 离散过期）+ 凌晨游标对账与分批清理；赛季榜走 ZSet 容灾降级与不可变 Top 100 归档快照。
 - **高并发商城、优惠券与秒杀**：独立装配 `org.redisson:redisson` 恢复原生 Lettuce 连接池；商品分类「逻辑过期 + 异步重建」、商品详情「Redisson 布隆过滤器 + 60s 空值哨兵 + 静动分离 + 库存轻查询 SingleFlight + Redis Pub/Sub 跨节点 L1 失效」；秒杀与领券零 DB 读 + HMAC `pt1.*` 防伪请求令牌与首次售罄时间戳挡板时间窗验签 + **纯 Redis 单次 Lua 热路径受理（幂等/限购/预扣/在途台账零 DB 写与零行锁）** + Confirm/Return/DLQ/超时扫表触发 `PurchaseRecovery` 绝对值并发安全校准 + 15 分钟延迟队列自动关单。
-- **AI 运动教练 v2.1（`yuedong-coach 2.1`）**：无状态真流式 FastAPI 引擎（动态数据全量迁至 MySQL 8 `yuedong_coach` 14 表 + Redis 7 协调层，支持多实例水平扩展与 20s 预摘流 / 60s 在途 SSE 优雅停机排水）、零 Token 开场脉搏（`/agent/pulse`，3s 防连点缓存）、DeepSeek Prefix KV Cache 四层上下文与滚动 `/compact`、数据库驱动 `coach_tool_registry` 延迟加载（6 核心 + 3 元工具，静态工具定义 Token 税 -58%）、白名单 `coach_tool_result` 外置回查、混合 RAG（含阿里云百炼外部 API 适配与高危医疗意图门控）、4 道确定性安全 Hook、L2 Action Ticket 人机确认闭环（接入 `pt1.*` 防伪令牌与超时复用）、Redis 增量脏用户队列 + 有界并发 Map-Reduce 记忆整理，以及前端本地 FIFO 排队发送、停止生成与超时/忙碌态保护。
+- **AI 运动教练 v2.1（`yuedong-coach 2.1`）**：无状态真流式 FastAPI 引擎（动态数据全量迁至 MySQL 8 `yuedong_coach` 14 表 + Redis 7 协调层，支持多实例水平扩展与 20s 预摘流 / 60s 在途 SSE 优雅停机排水）、零 Token 开场脉搏（`/agent/pulse`，3s 防连点缓存）、DeepSeek Prefix KV Cache 四层上下文与滚动 `/compact`、数据库驱动 `coach_tool_registry` 延迟加载（6 核心 + 3 元工具，静态工具定义 Token 税 -58%）、白名单 `coach_tool_result` 外置回查、双模式混合 RAG（离线默认纯 `jieba` BM25 / 线上异步百炼真混合 `hybrid_api_rerank`，支持条件触发精排、高危医疗意图 0ms 前置短路与 Small-to-Big 父上下文回捞）、4 道确定性安全 Hook、L2 Action Ticket 人机确认闭环（接入 `pt1.*` 防伪令牌与超时复用）、Redis 增量脏用户队列 + 有界并发 Map-Reduce 记忆整理，以及前端本地 FIFO 排队发送、停止生成与超时/忙碌态保护。
 
 ---
 
@@ -76,15 +76,14 @@ yuedong-gateway (:8080 · WebFlux)
 
 完整压测环境、账实核对明细与复现命令见 [性能压测与并发正确性报告](docs/benchmark-report.md)。
 
-### 2. AI 运动教练与混合 RAG 评测（离线复测 `2026-12-29` + 历史真机基线）
+### 2. AI 运动教练与混合 RAG 评测（`2027-01-01` 280 题双模式复测）
 
-| 评测维度 | 基线方案 | 当前方案（默认） | 核心提升 |
+| 评测维度 | 基线方案 | 目标 / 线上方案 | 核心提升 |
 |---|---|---|---|
-| **工具延迟加载（18 轮离线实测）** | `full`：17 工具 / **3,448 Token/轮** | `deferred`：**9 工具**（6 核心 + 3 元工具）/ **1,448 Token/轮** | 静态工具定义 Token 税 **-58.0%**，L1 目录字节级稳定护住 KV Cache |
-| **混合知识检索（70 查询）** | `legacy_bigram`：R@3 91.4% / MRR 0.893 | `hybrid_rerank`：R@1 **97.1%** / R@3 **100%** / MRR **0.983** | Recall@3 **+8.6pp**，Src@3 **100%**，延迟 **0.43 ms**，域外拒答 **95.0%** / 域内误拒 **0.0%** |
-| **历史真机端到端基线（18 任务）** | 旧 `keyword`：多轮导购 25% / TTFT 4387ms | 旧 `context`：多轮导购 **100%** / 安全合规 **100%** | 2026-12-16 历史基线；`deferred` 架构实测可运行 `uv run python -m evals.run_eval --live` 复现 |
+| **工具延迟加载（18 轮离线实测）** | `full`：17 工具 / **3,448 Token/轮** | `deferred`（默认）：**9 工具**（6 核心 + 3 元工具）/ **1,448 Token/轮** | 静态工具定义 Token 税 **-58.0%**，L1 目录字节级稳定护住 KV Cache |
+| **混合知识检索（280 题：180 域内 + 60 域外 + 40 边界）** | `bm25`（离线默认）：R@1 90.0% / R@3 96.1% / MRR 0.929（口语难题 R@1 84.3%，延迟 0.16 ms） | `hybrid_api_rerank`（异步百炼）：R@1 **98.3%** / R@3 **100%** / MRR **0.992**（口语难题 R@1 **97.8%**） | R@1 **+8.3pp**（口语难题 **+13.5pp**），Src@3 **100%**，条件跳过精排 **43.3%**，域外拒答 **98.3%** / 域内误拒 **0.6%** |
 
-完整消融表、拒答门控数据与历史基线说明见 [AI 教练与混合 RAG 评测报告](docs/eval-report.md)；Trace v1、14 工具 Ops MCP 与 30 例 Triage Bench 评测见 [悦动 Copilot 工程与评测报告](docs/dsh-copilot-report.md)。
+完整分难度消融表、拒答门控数据与 `2026-12-16` 历史真机端到端基线见 [AI 教练与混合 RAG 评测报告](docs/eval-report.md)；Trace v1、14 工具 Ops MCP 与 30 例 Triage Bench 评测见 [悦动 Copilot 工程与评测报告](docs/dsh-copilot-report.md)。
 
 ---
 
@@ -112,7 +111,7 @@ yuedong-gateway (:8080 · WebFlux)
 - [数据库、接口契约与核心业务流程](docs/api-and-database.md) — MySQL 四业务库二十表 DDL 语义、全量 REST/Feign 接口表、五大核心业务闭环剖析
 - [AI 运动教练（v2.1）架构设计](docs/ai-coach-v2.md) — 无状态 MySQL (`yuedong_coach` 14 表) + Redis 7 持久层、DB 驱动延迟加载工具目录、白名单结果外置回查、4 道安全 Hook、L2 确认闭环与增量记忆生命周期
 - [性能压测与并发正确性报告](docs/benchmark-report.md) — JMeter 5.6.3 高并发压测、1,000 单账实核对、20 万流水汇总表加速与并发重建集成测试记录
-- [AI 教练与混合 RAG 评测报告](docs/eval-report.md) — `full / deferred` 工具 Token 税对照、6 策略 RAG 消融、拒答门控与真机端到端历史基线
+- [AI 教练与混合 RAG 评测报告](docs/eval-report.md) — `full / deferred` 工具 Token 税对照、280 题双模式 RAG（纯 `bm25` vs 异步百炼 `hybrid_api_rerank`）分难度消融与拒答门控、真机端到端历史基线
 - [悦动 Copilot 工程与评测报告](docs/dsh-copilot-report.md) — Trace v1、14 工具 `yuedong-ops-mcp`、DeepSeek Harness 插件与 30 例 Triage Bench 评测
 - SQL 脚本：[yuedong-schema.sql](docs/sql/yuedong-schema.sql)（全量 20 表）、[phase2-seed.sql](docs/sql/phase2-seed.sql)（演示数据）、[upgrade-20261216.sql](docs/sql/upgrade-20261216.sql)（15→19 表）、[upgrade-20261219.sql](docs/sql/upgrade-20261219.sql)（19→20 表）、[ops-readonly.sql](docs/sql/ops-readonly.sql)（Ops 只读授权）
 
@@ -143,13 +142,13 @@ mysql --default-character-set=utf8mb4 -uroot -p < docs/sql/upgrade-20261219.sql
 ```
 
 ### 3. 启动 Java 微服务集群
-> 本地密钥配置：可通过环境变量（`MYSQL_PASSWORD`、`REDIS_PASSWORD`、`RABBITMQ_PASSWORD`）传入，或在各服务 `src/main/resources/` 下新建 `application-local.yml`（已被 `.gitignore` 忽略）覆盖本地连接密码。
+> 本地密钥配置：启动前须配置数据库/中间件密码（`MYSQL_PASSWORD`、`REDIS_PASSWORD`、`RABBITMQ_PASSWORD`）与两项**必配服务密钥**：`YUDONG_JWT_SECRET`（≥32 字节，网关与用户服务共用，并作为商品服务防伪令牌默认回退密钥，亦可单独配 `YUEDONG_PURCHASE_TOKEN_SECRET`）、`YUDONG_INTERNAL_TOKEN`（用户与积分服务内部 Feign 鉴权令牌）；可选配置 `ALIYUN_ACCESSKEY_ID` / `ALIYUN_ACCESSKEY_SECRET`（头像上传）与 `RATE_LIMIT_INTERNAL_SOURCE_TOKEN`（与 Agent 侧 `GATEWAY_INTERNAL_SOURCE_TOKEN` 对齐）。可通过环境变量传入，或在打包**之前**于各服务 `src/main/resources/` 下新建 `application-local.yml`（已被 `.gitignore` 忽略）覆盖。
 
 ```bash
 # 编译打包
 mvn -DskipTests package
 
-# 按顺序启动五个 Java 服务
+# 在 5 个独立终端按顺序启动五个 Java 服务（或以后台进程运行）
 java -jar yuedong-user/target/yuedong-user-1.0.0.jar
 java -jar yuedong-sport/target/yuedong-sport-1.0.0.jar
 java -jar yuedong-points/target/yuedong-points-1.0.0.jar
@@ -168,7 +167,7 @@ Swagger 接口调试入口：
 **方式 A：本地 Python 启动（推荐开发联调）**
 ```bash
 cd agent
-copy .env.example .env    # 填写 DEEPSEEK_API_KEY 以及 MySQL / Redis 连接信息
+cp .env.example .env          # Windows CMD 可用 copy .env.example .env；填写 DEEPSEEK_API_KEY、MySQL / Redis 及可选外部 RAG API 配置
 uv sync
 uv run alembic upgrade head
 uv run python -m app.server   # 带优雅停机排水入口（或开发热重载：uv run uvicorn app.main:app --host 127.0.0.1 --port 8090）
@@ -177,8 +176,10 @@ uv run python -m app.server   # 带优雅停机排水入口（或开发热重载
 **方式 B：Docker Compose 容器化启动**
 ```bash
 cp .env.compose.example .env.compose
-# 编辑 .env.compose 填写 DEEPSEEK_API_KEY 与 MySQL / Redis 凭据
-docker compose --env-file .env.compose up -d --build
+# 编辑 .env.compose 填写 DEEPSEEK_API_KEY 与 MySQL / Redis 凭据（可选开启 RAG_MODE=hybrid_api_rerank）
+docker compose --env-file .env.compose build
+docker compose --env-file .env.compose run --rm coach alembic upgrade head   # 首次初始化 yuedong_coach 14 张表
+docker compose --env-file .env.compose up -d
 ```
 健康探针：`GET http://127.0.0.1:8090/agent/health`
 

@@ -97,9 +97,12 @@
 - 状态机：`pending → executing → succeeded / cancelled / failed / expired`（900 秒过期，`attempt` 围栏防重复并发确认）。
 - **防伪购买令牌与超时复用**：`coupon_receive`、`order_create`（领券下单）与 `seckill_order` 执行前先调网关签发后端 HMAC `pt1.*` 购买令牌并立即 checkpoint 落盘；网络超时重试时复用同一令牌穿过售罄挡板时间窗验签命中幂等查询，收到明确业务拒单（`biz_code` 非空）则清空缓存令牌以供下次重签。
 
-### 混合知识检索（Hybrid RAG，[retriever.py](../agent/app/rag/retriever.py)）
-- 14 份文档 / 60 切片，支持 7 种策略：`legacy_bigram`、`bm25`、`vector`、`hybrid_rrf`、**`hybrid_rerank`（当前默认，jieba+单字 BM25 与本地向量 RRF 融合 + 精排，无冷启动）**、可选本地 `hybrid_bge_rerank` 及外部 API `hybrid_api_rerank`（已适配阿里云百炼 `text-embedding-v4` 10 条批次上限与 `qwen3-rerank /reranks` 端点）。
-- **双重拒答防线**：内置高危医疗/处方药剂量调整前置确定性拦截（`check_out_of_scope_intent`）+ 绝对置信度拒答门控（默认阈值 `0.34`）。
+### 双模式混合知识检索（Hybrid RAG，[retriever.py](../agent/app/rag/retriever.py)、[embedder.py](../agent/app/rag/embedder.py)、[reranker.py](../agent/app/rag/reranker.py)）
+- **结构化分块与父上下文回捞**：14 份领域文档 / 60 个结构化切片；超长小节（>1200 字）按句子边界 overlap（120 字）与 Markdown 表头保留拆分子块，召回后支持 **Small-to-Big 父上下文回捞**（上限 2400 字）与同父去重。
+- **双模式生产检索（移除本地假向量与本地模型依赖）**：
+  - **`bm25`（离线默认与外部 API 异常自动降级）**：纯 `jieba` 精确词元 + 英文/数字字段加权 Okapi BM25（过滤高噪停用词、去掉单字补充），零冷启动、亚毫秒延迟；
+  - **`hybrid_api_rerank`（线上真混合，原生异步 `asearch()` / `httpx.AsyncClient` 非阻塞并发）**：BM25 + 外部 OpenAI 兼容 Embedding API（静态切片按目录指纹与模型名原子落盘缓存，进程重启零重编码；适配阿里云百炼 `text-embedding-v4` 10 条批次上限）→ RRF 融合 → **条件触发外部 Rerank API**（适配 `/rerank`、阿里云百炼 `qwen3-rerank` `/compatible-api/v1/reranks` 与 `gte-rerank`；双路 Top-1 一致、稠密分差充足且词法/语义均高置信时跳过精排省延迟，灰区/分歧强制送精排）。
+- **双重拒答防线**：高危医疗/处方药剂量调整意图在任何检索与外部 HTTP 请求前 **0ms 前置短路拒答**（`check_out_of_scope_intent`）+ 绝对置信度拒答门控（默认阈值 `0.34`，280 题双模式实测见 [eval-report.md](eval-report.md)）。
 
 ---
 
@@ -119,7 +122,7 @@
 |---|---|---|
 | `GET` | `/agent/health` · `/agent/pulse` | 存活/排水探针（`draining` 或 DB 异常返 503） / 零 Token 开场脉搏（支持 `?force=1`） |
 | `POST` | `/agent/chat/stream` · `/agent/chat` | 真流式 SSE 对话（支持 `/compact`、180s 超时与 409 忙碌保护） / 同步版 |
-| `POST/GET` | `/agent/actions/{ticketId}/confirm` · `/agent/actions/pending` | 确认或取消 L2 票据 / 查询待确认票据 |
+| `POST/GET` | `/agent/actions/{ticket_id}/confirm` · `/agent/actions/pending` | 确认或取消 L2 票据 / 查询待确认票据 |
 | `GET/POST/PATCH/DELETE` | `/agent/conversations[/{id}][/messages[/{seq}/feedback]]` | 会话 CRUD、无痕切换、消息游标分页与点赞/点踩 |
 | `POST` | `/agent/conversations/{id}/compact` | 手动触发会话上下文滚动压缩并同步清理已折叠消息的 `coach_tool_result` |
 | `GET/PUT/POST` | `/agent/workspace/health` · `/health/proposals/{id}` · `/plan` | 健康与器械档案读写、健康提案审批、课表读写与 ID 优先两轮对账 |

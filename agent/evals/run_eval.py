@@ -1,10 +1,10 @@
 """悦动 AI 运动教练自动化评测框架（离线 RAG 消融 + 多轮路由评测 + 真实大模型端到端对比）。
 
 用法（在 agent/ 目录下运行）：
-    # 1. 仅跑离线 RAG 多策略消融 + 多轮工具路由评测（零 API 成本，约 1 秒）
+    # 1. 仅跑离线 RAG（纯 bm25；加 --include-api 含外部混合精排）+ 多轮工具延迟加载评测
     uv run python -m evals.run_eval --rag --routing
 
-    # 2. 跑真实 DeepSeek 端到端评测（含 full / keyword / context 三组消融）并输出报告
+    # 2. 跑真实 DeepSeek 端到端评测（默认 full / deferred 两组对照）并输出报告
     uv run python -m evals.run_eval --rag --routing --live --report ../docs/eval-report.md
 """
 
@@ -839,7 +839,7 @@ async def main_async(args: argparse.Namespace) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="悦动 AI 运动教练评测脚本")
-    parser.add_argument("--rag", action="store_true", help="运行 RAG 5 策略消融评测")
+    parser.add_argument("--rag", action="store_true", help="运行双模式 RAG（纯 bm25；加 --include-api 含外部混合精排）评测")
     parser.add_argument("--include-api", action="store_true", help="在 RAG 评测中包含外部 Embedding/Rerank API 模式")
     parser.add_argument("--routing", action="store_true", help="运行多轮工具路由离线评测")
     parser.add_argument("--live", action="store_true", help="运行真实大模型端到端评测")
